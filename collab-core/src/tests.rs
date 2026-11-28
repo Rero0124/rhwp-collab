@@ -1805,19 +1805,83 @@ fn layout_verdict_follows_the_upstream_render_diff_gate() {
 }
 
 #[test]
-fn layout_check_catches_the_line_cache_marker_relayout_s2_does_not_see() {
+fn layout_check_passes_the_marker_relayout_once_managed_line_caches_are_off() {
     // multi-table-001(업스트림 샘플, 읽기만): 본문 구역을 모델에서 다시 쓰면 업스트림 저장기가 `/RhwpLineSegTags`(업스트림 #8939)에
     // 그 구역을 rhwp 관리 줄 캐시로 표지하고, 다시 읽으면 표 칸 줄을 지금 메트릭으로 다시 잰다 — 한/글이 저장한 줄 높이 대신 rhwp 값.
-    // 2쪽 표 칸 글줄 높이가 4.41px 줄어든다(이 스트림만 지우면 0px, 2026-11-28 다시 잼 — 처음 적은 글자 모양 attr 비트는 원인이 아님).
-    // 왕복 점검(S2)은 조판을 보지 않아 통과다 — 배치 점검이 잡는다. 업스트림이 고치면 이 시험을 고친다.
-    let mut c = CollabCore::new(DocumentCore::from_bytes(&sample("samples/multi-table-001.hwp")).unwrap());
-    let s2 = c.roundtrip_check().unwrap();
-    assert_eq!(s2["ok"], true, "{s2}");
-    let v = c.layout_check().unwrap().expect("배치 점검 경고");
-    assert_eq!(v["pages"], serde_json::json!([2, 2]));
-    assert_eq!(v["worstPage"], 2);
-    assert!(v["maxDisp"].as_f64().unwrap() > 4.0, "{v}");
-    let _ = &mut c;
+    // 2쪽 표 칸 글줄 높이가 4.41px 줄어든다(7단계 B 의 배치 경고 원인, 업스트림 #9566). 공동편집(정본 워커 — wasm)은 8단계 E2-b (2′)
+    // 부터 관리 줄 캐시를 꺼(`managed_line_cache_off`) 다시 재지 않으므로 배치 점검이 통과한다. 꺼지 않으면(업스트림 동작) 여전히 경고다.
+    // 왕복 점검(S2)은 조판을 보지 않아 어느 쪽이든 통과다. 업스트림이 고치면 두 번째 부분을 고친다.
+    // 끔·켬은 문서를 읽기 전에 정한다 — 읽을 때 만든 조판(렌더 정규화)이 그 값을 따른다
+    for off in [true, false] {
+        let _mode = ManagedLineCacheOff::set(off);
+        let c = CollabCore::new(DocumentCore::from_bytes(&sample("samples/multi-table-001.hwp")).unwrap());
+        let s2 = c.roundtrip_check().unwrap();
+        assert_eq!(s2["ok"], true, "{s2}");
+        if off {
+            assert_eq!(c.layout_check().unwrap(), None, "공동편집(관리 줄 캐시 끔)에서는 배치가 같다");
+            continue;
+        }
+        let v = c.layout_check().unwrap().expect("업스트림 동작에서는 배치 점검 경고");
+        assert_eq!(v["pages"], serde_json::json!([2, 2]));
+        assert_eq!(v["worstPage"], 2);
+        assert!(v["maxDisp"].as_f64().unwrap() > 4.0, "{v}");
+    }
+}
+
+/// 8단계 E2-b (2′): 이 시험 스레드에서 관리 줄 캐시를 끄거나 켜고, 끝나면 되돌린다(wasm 의 공동편집 엔진은 늘 끔, 네이티브 기본은 켬).
+struct ManagedLineCacheOff(bool);
+impl ManagedLineCacheOff {
+    fn set(off: bool) -> Self {
+        Self(set_managed_line_cache_off(off))
+    }
+}
+impl Drop for ManagedLineCacheOff {
+    fn drop(&mut self) {
+        set_managed_line_cache_off(self.0);
+    }
+}
+
+#[test]
+fn managed_line_cache_off_makes_edit_order_irrelevant() {
+    // 패치 0001 의 owns_section_line_cache 조건을 지키는 시험(그 주석에 이름이 있다). 표지가 있는 두 구역 문서(구역 1 에 한/글 칸 줄
+    // 값이 남은 표)에서 칸 편집·글 편집 두 순서: 관리 구역이면 첫 칸 편집이 구역 전체 칸 줄을 다시 잰 값으로 모델에 박는데
+    // (업스트림 `materialize_managed_cell_metrics_for_edit`), 그 구역의 원본 바이트가 남아 있을 때만 해서 순서에 따라 모델이 갈린다
+    // (참여자마다 순서가 다르다). 관리 줄 캐시를 끄면 순서와 무관하다.
+    use crate::model::control::Control;
+    let marked = e2_all_sections_from_model(&sample("samples/multi-table-001.hwp"), Some(16));
+    let (tp, ci) = DocumentCore::from_bytes(&marked).unwrap().document.sections[1].paragraphs.iter().enumerate()
+        .find_map(|(p, para)| para.controls.iter().position(|c| matches!(c, Control::Table(_))).map(|ci| (p, ci))).unwrap();
+    let run = |off: bool, cell_first: bool| {
+        let _mode = ManagedLineCacheOff::set(off);
+        let mut d = DocumentCore::from_bytes(&marked).unwrap();
+        assert_eq!((0..2).filter(|&i| d.owns_section_line_cache(i)).count(), if off { 0 } else { 2 });
+        let p = d.document.sections[1].paragraphs.iter().position(|p| p.controls.is_empty() && !p.text.is_empty()).unwrap();
+        let cell = |d: &mut DocumentCore| { d.insert_text_in_cell_native(1, tp, ci, 0, 0, 0, "칸").unwrap(); };
+        let body = |d: &mut DocumentCore| { d.insert_text_native(1, p, 0, "글").unwrap(); };
+        if cell_first { cell(&mut d); body(&mut d); } else { body(&mut d); cell(&mut d); }
+        format!("{:?}", d.document.sections[1].paragraphs)
+    };
+    assert_ne!(run(false, true), run(false, false), "관리 줄 캐시를 켜면(업스트림) 순서에 따라 갈린다 — 결함 재현");
+    assert_eq!(run(true, true), run(true, false), "관리 줄 캐시를 끄면 순서와 무관하다");
+}
+
+#[test]
+fn managed_line_cache_off_keeps_cell_lines_through_edit_save_reopen() {
+    // 패치 0001 의 owns_section_line_cache 조건을 지키는 시험(그 주석에 이름이 있다). multi-table-001(업스트림 샘플, 읽기만)의 1쪽
+    // 문단 하나를 고쳐 저장하고 다시 열면, 관리 구역이 된 그 구역의 손대지 않은 2쪽 표 칸 줄을 업스트림은 다시 잰다(4.41px, #9566).
+    // 관리 줄 캐시를 끄면 편집 세션 화면과 같다(0px — 손대지 않은 칸은 한/글 값, 편집한 문단은 rhwp 가 저장한 값 그대로).
+    use crate::diagnostics::render_geom_diff::diff_render_geometry;
+    let orig = sample("samples/multi-table-001.hwp");
+    let reopened_disp = |off: bool| {
+        let _mode = ManagedLineCacheOff::set(off);
+        let mut d = DocumentCore::from_bytes(&orig).unwrap();
+        let p = e2_text_paras(&d, 0)[0];
+        d.insert_text_native(0, p, 0, "가").unwrap();
+        let reopened = DocumentCore::from_bytes(&d.export_hwp_native().unwrap()).unwrap();
+        diff_render_geometry(&d, &reopened).unwrap().max_disp
+    };
+    assert!(reopened_disp(false) > 4.0, "업스트림 동작은 다시 잰다");
+    assert_eq!(reopened_disp(true), 0.0, "관리 줄 캐시를 끄면 0px");
 }
 
 // ── 8단계 E2: 범위 확인의 적용 전 쪽을 S 설치 전에 만들기 ─────────────────────────────────────
@@ -2060,6 +2124,8 @@ fn range_state_in_another_section_passes_after_a_section_became_rhwp_managed() {
     // 한/글 두 구역 문서에서 구역 1 에 범위 state 를 한 번 보내면 S 의 구역 1 은 rhwp 가 모델에서 쓴 구역(표지)이 되어, 그 뒤로는
     // 편집하지 않아도 내보낼 때마다 칸 줄을 다시 잰다. 그다음 구역 0 의 범위 state 는 보낸 쪽 C 의 구역 1 이 정본과 다르다.
     // 고치기 전에는 정본이 이것을 "범위 밖 구역 1 가 다름"으로 거절했다(보낸 사람은 재동기화 — 편집이 사라진다).
+    // (2′) 부터 공동편집 빌드(wasm)에는 관리 구역이 생기지 않는다. 이 시험은 네이티브 기본(관리 줄 캐시 켬)으로 돌아, 표지가 새어
+    // 들어와 관리 구역이 생길 때를 대비한 E2-b 의 규칙(`keeps_managed_section`)을 지킨다.
     let room = e2b_hancom_two_sections();
     let open = || {
         let mut c = CollabCore::new(DocumentCore::from_bytes(&room).unwrap());
@@ -2105,7 +2171,7 @@ fn range_state_in_another_section_passes_after_a_section_became_rhwp_managed() {
 fn confined_form_edit_passes_in_a_document_with_an_rhwp_managed_section() {
     // D4(좁은 권한 판정)는 이 결함에 닿지 않는다: 좁은 권한 묶음은 state 를 보낼 수 없고(서버 문), check_confined 는 묶음 안에
     // state 적재가 있을 때만 내보내 다시 읽는다 — op 묶음은 스냅샷과 지금 문서를 바로 견준다. 관리 구역 1 이 있는 문서에서
-    // 구역 0 의 누름틀을 채우는 양식 편집이 통과하는지로 그 결론을 고정한다.
+    // 구역 0 의 누름틀을 채우는 양식 편집이 통과하는지로 그 결론을 고정한다(네이티브 기본 — 관리 구역이 있는 상태로).
     let room = {
         let mut d = DocumentCore::from_bytes(&e2b_hancom_two_sections()).unwrap();
         let p = e2_text_paras(&d, 0)[0];

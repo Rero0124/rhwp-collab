@@ -82,6 +82,31 @@ pub fn memo_time_now() -> u64 {
     crate::model::memo_time::now()
 }
 
+// ── 8단계 E2-b (2′): 공동편집 안에서는 rhwp 관리 구역(관리 줄 캐시)을 쓰지 않는다 ─────────────────────────
+
+std::thread_local! {
+    /// 이 스레드(공동편집 엔진)에서 rhwp 관리 구역을 끄는가. wasm 빌드(브라우저 studio·서버 정본 워커·Node 시험 — 모두 공동편집
+    /// 빌드)는 처음부터 켜져 첫 렌더부터 관리 구역이 없다. 네이티브는 꺼져 있다(업스트림 동작 — 시험이 고른다).
+    static MANAGED_LINE_CACHE_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(cfg!(target_arch = "wasm32")) };
+}
+
+/// 업스트림 `owns_section_line_cache` 가 부른다(패치 0001 의 조건 한 줄).
+///
+/// `/RhwpLineSegTags` 표지가 인증한 구역은 rhwp 관리 구역이 되어, 업스트림이 그 구역 표 칸의 줄을 게으르게 다시 잰다 — 다시 열 때
+/// (렌더 `owned_cell_with_current_metrics`), 내보낼 때(`managed_line_cache_updates`), 첫 칸 편집 때
+/// (`materialize_managed_cell_metrics_for_edit` — 모델에 박는다). 셋 다 `owns_section_line_cache` 하나로만 켜지고, 마지막 것은 그
+/// 구역의 원본 바이트가 남아 있을 때만 해서 같은 두 편집도 적용 순서에 따라 모델이 갈린다(참여자마다 순서가 다르다). 공동편집에서는
+/// 이 하나를 꺼 셋을 함께 끈다. 표지 자체(파서가 그 구역의 줄 tag bit 31 을 rhwp 합성 줄로 읽게 하는 뜻)는 그대로 둔다 — 바이트에서
+/// 떼면 rhwp 합성 줄이 한/글 저장 줄로 읽혀 조판이 바뀐다(80168_regulatory_analysis 157 → 156쪽, §기록 E2-b).
+pub fn managed_line_cache_off() -> bool {
+    MANAGED_LINE_CACHE_OFF.with(std::cell::Cell::get)
+}
+
+/// [`managed_line_cache_off`] 를 이 스레드에서 바꾼다(네이티브 시험이 공동편집 엔진을 흉내 낼 때). 되돌릴 값을 돌려준다.
+pub fn set_managed_line_cache_off(off: bool) -> bool {
+    MANAGED_LINE_CACHE_OFF.with(|c| c.replace(off))
+}
+
 /// gzip 머리 (RFC 1952)
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 /// 결과 풀기 상한 — 압축 폭탄으로 메모리를 다 쓰지 않게 한다.
@@ -554,6 +579,11 @@ impl CollabCore {
 
     pub fn snapshot_discard(&mut self, id: u32) {
         self.snapshots.retain(|(sid, _)| *sid != id);
+    }
+
+    /// 8단계 E2-b (2′) 시험·진단: rhwp 관리 구역 수([`managed_line_cache_off`] 가 켜져 있으면 0).
+    pub fn managed_section_count(&self) -> usize {
+        (0..self.inner.document.sections.len()).filter(|&i| self.inner.owns_section_line_cache(i)).count()
     }
 
     pub fn snapshot_count(&self) -> usize {

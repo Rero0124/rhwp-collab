@@ -65,6 +65,12 @@ impl HwpDocument {
         self.export_state().map_err(js_err)
     }
 
+    /// 8단계 E2-b (2′) 시험·진단: rhwp 관리 구역(게으른 칸 줄 다시 재기를 하는 구역) 수. 공동편집 빌드에서는 언제나 0 이다.
+    #[wasm_bindgen(js_name = collabManagedSectionCount)]
+    pub fn collab_managed_section_count(&self) -> u32 {
+        self.managed_section_count() as u32
+    }
+
     /// 텍스트 연산 메타 실측. `phase` 는 `"before"`/`"after"`, `before_json` 은 before 결과(after 때만).
     #[wasm_bindgen(js_name = collabMeasure)]
     pub fn collab_measure(&self, phase: &str, method: &str, args_json: &str, before_json: &str) -> Result<String, JsValue> {

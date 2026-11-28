@@ -14,6 +14,7 @@ import { startServer } from '../server.mjs';
 import { DEFAULT_PKG } from '../canonical.mjs';
 import { LocalDocStore, roomDirName } from '../doc-store.mjs';
 import { ENGINE_FINGERPRINT } from '../../collab-client/src/engine/catalog.ts';
+import { CollabEngine } from '../../collab-client/src/engine/engine.ts';
 
 const wasm = await import(pathToFileURL(`${DEFAULT_PKG}/rhwp.js`).href);
 wasm.initSync({ module: readFileSync(`${DEFAULT_PKG}/rhwp_bg.wasm`) });
@@ -283,6 +284,47 @@ test('긴 기록 welcome 은 나눠 보낸다: welcome(첫 조각) + catchup(con
     assert.deepEqual(got.map((x) => x.seq), [1, 2, 3, 4]);
     await a.close();
     await b.close();
+  } finally {
+    await server.close();
+  }
+});
+
+test('8단계 E2-b (2′): 저장소에 관리 구역 표지(/RhwpLineSegTags)가 든 기준점이 남은 방 — 같은 엔진·옛 엔진 모두 다시 띄우면 관리 구역 없이 열고, 참여자가 기준점 + 기록을 재생한 digest = 정본', async () => {
+  // 표지가 든 기준점: multi-table-001(업스트림 샘플, 읽기만)의 구역 0 을 문단 16 에서 나눠 rhwp 로 저장한 것. 기록에는 표가 있는
+  // 구역 1 의 칸 편집 — 관리 구역이면 첫 칸 편집이 구역 전체 칸 줄을 다시 재어 모델에 박는다(순서에 따라 갈림). 공동편집 빌드는 관리
+  // 줄 캐시를 꺼 두므로 표지가 있어도 관리 구역이 생기지 않는다(표지는 그대로 — 파서의 합성 줄 뜻을 지킨다).
+  const src = new wasm.HwpDocument(readFileSync(new URL('../../upstream/rhwp/samples/multi-table-001.hwp', import.meta.url)));
+  src.splitSection(0, 16, 0);
+  const MARKED = Buffer.from(src.exportHwp());
+  src.free();
+  const cellEdit = { kind: 'op', m: 'insertTextInCell', a: [1, 1, 0, 0, 0, 0, '칸'] };
+  const dir = tempDir();
+  const store = new LocalDocStore(dir);
+  for (const [room, engine] of [['m1', ENGINE_FINGERPRINT], ['m2', 'engine-v1']]) {
+    await store.setBase(room, { baseSeq: 0, data: MARKED, engine, generation: 0 });
+    await store.append(room, { seq: 1, clientId: 'A', entries: [cellEdit] });
+  }
+  const server = startServer({ port: 0, log: () => {}, store });
+  await server.ready;
+  const url = `ws://127.0.0.1:${server.port}`;
+  try {
+    for (const room of ['m1', 'm2']) {
+      const c = await client(url, room, 'C');
+      const w = await c.next();
+      assert.equal(w.type, 'welcome', room);
+      // 참여자처럼: 받은 기준점을 열고(studio 열기와 같은 생성자) 기록을 재생
+      const d = new wasm.HwpDocument(gunzipSync(Buffer.from(w.base, 'base64')));
+      assert.equal(d.collabManagedSectionCount(), 0, `${room}: 관리 구역 없음`);
+      const engine = new CollabEngine({ onLocal() {}, onWarn() {} });
+      engine.attach(d);
+      if (w.log.length) engine.replayAll(w.log);
+      await server.settle(room);
+      const canon = (await server.rooms.get(room).canonical.digest()).digest;
+      assert.equal(d.collabDigest(), canon, `${room}: 참여자 digest = 정본`);
+      engine.detach();
+      d.free();
+      await c.close();
+    }
   } finally {
     await server.close();
   }

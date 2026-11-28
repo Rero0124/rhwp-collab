@@ -4,7 +4,9 @@
 // 환경과 무관한지 보려고 보내는 쪽을 서로 다른 브라우저 엔진으로 섞는다(Chromium·WebKit·Firefox).
 //
 // 문서: multi-table-001(업스트림 샘플, 읽기만)의 구역 0 을 문단 16 에서 나눠 rhwp 로 저장한 것(Node 에서 만들어 파일로 방을
-// 만든다 — 저장소에 두지 않는다). 두 구역 모두 rhwp 관리 구역이고 한/글이 저장한 칸 줄 값이 남아 있다.
+// 만든다 — 저장소에 두지 않는다). 두 구역 모두 표지가 있고 한/글이 저장한 칸 줄 값이 남아 있다. E2-b (2′) 부터 공동편집 빌드는
+// 관리 줄 캐시를 꺼 두어 표지가 있어도 관리 구역이 생기지 않는다 — 모든 탭의 관리 구역 수가 0 인지도 본다. 고치기 전(E2-b 이전)
+// 에는 구역 0 덧말이 거절되어 보낸 탭만 재동기화됐다(§기록 E2-b).
 // 순서: A(Chromium) 구역 1 덧말 → B(WebKit) 구역 0 덧말 → C(Firefox) 구역 1 덧말 → A 구역 0 덧말. 매번 모든 탭 digest 일치,
 // 재동기화 0, 보낸 쪽이 자기 범위 표시를 붙였고(stateHints.hinted), 처음부터 붙어 있던 관찰자가 받은 방송의 state 4 개 모두
 // 범위 표시가 있다(서버가 받아 기록했다). 각 탭과 Node 의 dpi 도 적는다.
@@ -124,6 +126,9 @@ try {
     });
     ws.once('open', () => ws.send(JSON.stringify({ type: 'hello', room, clientId: `watch-${Date.now()}`, name: 'watch', engine: ENGINE_FINGERPRINT })));
   });
+
+  const managed = await Promise.all(tabs.map((t) => t.evaluate(() => window.__wasm.borrowDocumentHandle().collabManagedSectionCount())));
+  record('E2-b (2′): 표지가 든 방 문서에서도 모든 탭의 관리 구역 수 0(첫 렌더부터)', managed.every((n) => n === 0), `관리 구역 ${managed.join('/')}`);
 
   const steps = [[0, 1], [1, 0], [2, 1], [0, 0]].map(([t, sec]) => [tabs[t % tabs.length], sec]);
   for (const [k, [page, sec]] of steps.entries()) {

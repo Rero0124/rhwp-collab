@@ -42,6 +42,24 @@ index a336a515..822c9c59 100644
      let mut lost = 0;
      for (key, &cnt) in orig {
          let have = rt.get(key).copied().unwrap_or(0);
+diff --git a/src/document_core/commands/document.rs b/src/document_core/commands/document.rs
+index dd3e6cc5..6ef30634 100644
+--- a/src/document_core/commands/document.rs
++++ b/src/document_core/commands/document.rs
+@@ -2718,6 +2718,13 @@ impl DocumentCore {
+     }
+ 
+     pub(crate) fn owns_section_line_cache(&self, index: usize) -> bool {
++        // cc-rhwp 공동편집(collab-core 8단계 E2-b (2′)): 관리 구역의 게으른 다시 재기(렌더·내보내기·첫 칸 편집)를 이 하나로 끈다.
++        // 업스트림을 올릴 때 이 조건이 빠지거나 이 함수를 거치지 않는 다시 재기가 생기면 다음 두 시험이 깨진다:
++        // collab::tests::managed_line_cache_off_makes_edit_order_irrelevant,
++        // collab::tests::managed_line_cache_off_keeps_cell_lines_through_edit_save_reopen
++        if crate::collab::managed_line_cache_off() {
++            return false;
++        }
+         self.effective_layout_profile()
+             .hwp5_stored_pagination_layout()
+             && self
 diff --git a/src/document_core/mod.rs b/src/document_core/mod.rs
 index d47217e2..f6f03075 100644
 --- a/src/document_core/mod.rs

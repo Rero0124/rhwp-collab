@@ -17,6 +17,15 @@
  */
 import { classify } from './classify.ts';
 import { base64ToBytes, bytesToBase64, decodeArgs, encodeArgs, UnencodableArgument } from './codec.ts';
+
+/** 8단계 E8: 높이 표지를 잴 때만 쓰는 인자 인코딩(기록할 수 없는 인자면 빈 배열 — 표지 없음). */
+const encodeArgsSafe = (args: readonly unknown[]): unknown[] => {
+  try {
+    return encodeArgs(args);
+  } catch {
+    return [];
+  }
+};
 import type { CatalogEntry } from './types.ts';
 
 /** 기록 하나 (§3 기록 형태). */
@@ -91,6 +100,8 @@ export interface EngineDoc {
   collabStateRecipe?(section: number, lo: number, n: number, baseSnapshotId?: number): number;
   /** 7단계 A 시험용: 살아 있는 자체 스냅샷 수 */
   collabSnapshotCount?(): number;
+  /** 8단계 E8: 기록이 고치는 문단들의 높이 표지(앞뒤로 재어 달라졌으면 `meta.shift`). 잴 수 없으면 빈 문자열 */
+  collabParaExtent?(recJson: string, catalogJson: string): string;
   /** 8단계 E1: 되감기 직전 — 확정 스냅샷 길이 이상 서식 항목을 떠 둔다 */
   collabRenumKeep?(confirmedSnapshotId: number): number;
   /** 8단계 E1: 확정분을 다시 얹은 뒤 — 옛 기준(목록 길이)을 적는다 */
@@ -282,6 +293,8 @@ const callMethod = (doc: EngineDoc, name: string, args: unknown[]): unknown => {
 export class CollabEngine {
   private doc: EngineDoc | null = null;
   private snapshot: number | null = null;
+  /** 8단계 E8: 기록 중 rhwp 배치 괄호 깊이(beginBatch/endBatch) */
+  private batchDepth = 0;
   private acked: Entry[] = [];
   private unconfirmed: Entry[] = [];
   /** 4단계: `unconfirmed` 와 같은 자리의 로컬 번호들(보내지 않은 state 를 새 state 가 덮으면 번호가 모인다). */
@@ -439,6 +452,9 @@ export class CollabEngine {
     const doc = this.doc;
     if (!doc || target !== doc || this.replaying) return invoke();
     const info = this.classifyFn(name);
+    // 8단계 E8: 배치 괄호 안에서는 줄 세로 위치를 끝에 다시 잇는다 — 그 안의 기록은 높이 변화를 잴 수 없어 바꾼 것으로 본다
+    if (name === 'beginBatch') this.batchDepth += 1;
+    else if (name === 'endBatch') this.batchDepth = Math.max(0, this.batchDepth - 1);
     if (info.sync === 'none' || info.sync === 'local') return invoke();
     // 5단계 D4 권한 문: 기록 여부와 상관없이(재동기화 중에도) 공유 문서의 편집 호출을 코어에 닿기 전에 판정한다.
     if (this.scope) {
@@ -476,6 +492,8 @@ export class CollabEngine {
       throw error;
     }
 
+    // 8단계 E8: 글자·서식 op 는 고치는 문단의 높이 표지를 앞뒤로 잰다(빠른 경로가 높이를 바꾼 기록을 뒤 문단 전체로 본다)
+    const extentBefore = info.sync === 'op' && (info.conc === 'text' || info.conc === 'neutral') ? this.extentOf(doc, { kind: 'op', m: name, a: encodeArgsSafe(args) }) : '';
     // 7단계 A: state 가 될 호출은 바로 전에 자체 스냅샷을 떠 둔다 — 호출 뒤 범위 표시를 구한다. 뜨지 못하면 표시 없이.
     // 이 스냅샷은 어떤 경로에서든(성공·실패·예외) 이 호출 안에서 버린다.
     const pre = info.sync === 'state' || info.sync === 'watch' ? this.preSnapshot(doc) : null;
@@ -524,6 +542,7 @@ export class CollabEngine {
         }
       }
       if (entry.kind === 'op' && ctx) entry.ctx = ctx;
+      if (entry.kind === 'op' && extentBefore !== '') this.markShift(doc, entry, extentBefore);
       if (entry.kind === 'op' && parasBefore !== null) entry.meta = { ...(entry.meta ?? {}), pd: doc.getParagraphCount(footSec) - parasBefore };
     }
 
@@ -926,7 +945,10 @@ export class CollabEngine {
           if (e.kind === 'state' && e.range && typeof e.recipe === 'number') this.regenerate(doc, e);
           else {
             if (keep !== null && e.kind === 'op') this.renumArgs(doc, keep, e);
+            // 8단계 E8: 새 문서 위에서 높이 변화를 다시 잰다(보정으로 효과가 달라졌을 수 있다)
+            const before = e.kind === 'op' ? this.extentOf(doc, e) : '';
             this.applyEntry(doc, e);
+            if (e.kind === 'op' && before !== '') this.markShift(doc, e, before);
           }
           kept.push(e);
           keptLids.push(lidsOf(i));
@@ -978,6 +1000,28 @@ export class CollabEngine {
   private renumKeep(doc: EngineDoc): number | null {
     if (!doc.collabRenumKeep || !doc.collabRenumBase || this.snapshot === null) return null;
     return doc.collabRenumKeep(this.snapshot);
+  }
+
+  /** 8단계 E8: 글자·neutral op 가 고치는 문단의 높이 표지(보조가 없거나 잴 수 없으면 빈 문자열). */
+  private extentOf(doc: EngineDoc, e: Entry): string {
+    if (e.kind !== 'op' || !doc.collabParaExtent) return '';
+    const info = this.classifyFn(e.m);
+    if (info.sync !== 'op' || (info.conc !== 'text' && info.conc !== 'neutral')) return '';
+    try {
+      return doc.collabParaExtent(JSON.stringify(e), this.catalogFor([e]));
+    } catch {
+      return '';
+    }
+  }
+
+  /** 8단계 E8: 적용 뒤 높이 표지가 달라졌거나 배치 괄호 안이면 `meta.shift`(아니면 뗀다). */
+  private markShift(doc: EngineDoc, e: Extract<Entry, { kind: 'op' }>, before: string): void {
+    const shift = this.batchDepth > 0 || this.extentOf(doc, e) !== before;
+    if (shift) e.meta = { ...(e.meta ?? {}), shift: true };
+    else if (e.meta && 'shift' in e.meta) {
+      delete e.meta.shift;
+      if (Object.keys(e.meta).length === 0) delete e.meta;
+    }
   }
 
   /** 8단계 E1: op 의 번호 인자를 지금 문서에 맞춘다(고친 인자로 다시 보낸다). 찾지 못하면 던진다 — 재적용 실패로 버린다. */

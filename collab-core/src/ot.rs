@@ -1163,8 +1163,16 @@ fn fast_block<T>(why: &str) -> Result<T, Conflict> {
 /// R11: 기록이 고치는 본문 문단 범위(그 기록이 만들어진 상태의 번호). 셀 연산은 표를 품은 본문 문단.
 /// neutral 은 역할(para·anchor·range)의 문단. 문단을 특정할 수 없으면 `None`(문서·구역 전체로 본다).
 /// 문단 수를 바꾸는 연산(나눔·합침·여러 문단 삭제)과 셀 연산은 뒤 문단 전체로 본다(`usize::MAX` 까지) —
-/// 아래 `fast_check_disjoint` 참고.
+/// 아래 `fast_check_disjoint` 참고. 8단계 E8: 문단 높이를 바꾼 기록(`meta.shift`, 기록하는 쪽이 잰다 — [`extent`])도
+/// 뒤 문단 전체로 본다.
 fn touched_paras(rec: &Rec) -> Option<(usize, usize, usize)> {
+    let (sec, a, b) = touched_paras_own(rec)?;
+    let shift = rec.json.get("meta").and_then(|m| m.get("shift")).and_then(Value::as_bool) == Some(true);
+    Some((sec, a, if shift { usize::MAX } else { b }))
+}
+
+/// 기록 자체가 고치는 문단(높이 변화를 보지 않음) — [`extent`] 가 잴 문단을 정할 때도 쓴다.
+fn touched_paras_own(rec: &Rec) -> Option<(usize, usize, usize)> {
     if let Some(t) = &rec.text {
         let (sec, a, b) = match (t, t.space()) {
             (_, Space::Cell { sec, hosts, .. }) => (*sec, hosts[0], usize::MAX),
@@ -1218,6 +1226,11 @@ fn fast_check_disjoint(x: &Rec, y: &Rec) -> Result<(), Conflict> {
 }
 
 /// 원격 `r` 을 미확정 `p` 뒤로 옮긴다.
+///
+/// 8단계 E8: 문단 높이를 바꾸는 편집은 뒤 문단의 줄 세로 위치를 다시 잇는데, 그 계산(`recalculate_section_vpos`)은 저장된
+/// 값으로 경계를 판정하므로 뒤 문단 편집과 순서를 바꾸면 결과가 달라질 수 있다(R5 시드 304: 앞 문단 글자 입력이 줄 높이를
+/// 줄였고, 뒤 문단 입력이 먼저 다시 이은 경우 앞 문단 편집의 다시 잇기가 그 문단 앞에서 멈췄다). 그래서 높이를 바꾼
+/// 기록은 [`touched_paras`] 가 뒤 문단 전체로 본다.
 /// - `Rebase`: 다음 미확정 연산과 캐럿을 옮기는 데만 쓴다. 텍스트끼리만 움직인다.
 /// - `Fast`: 지금 문서(미확정이 이미 적용됨)에 그대로 적용할 R'. 순서에 민감한 쌍은 막는다.
 fn transform_remote(r: &Rec, p: &Rec, catalog: &Value, mode: Mode) -> Result<Vec<Rec>, Conflict> {
@@ -1806,3 +1819,7 @@ pub mod undo_restore;
 // 8단계 E1: 내 미확정이 덧붙인 DocInfo 항목의 번호 다시 매기기(범위 state 재료·op 인자).
 #[path = "renum.rs"]
 pub(crate) mod renum;
+
+// 8단계 E8: 기록이 문단 높이를 바꿨는가를 재는 표지(빠른 경로 판정)와 그 JS 표면.
+#[path = "extent.rs"]
+pub(crate) mod extent;

@@ -822,3 +822,27 @@ fn cell_object_properties_footprint_is_the_cell_paragraph() {
         assert_eq!(miss, Value::Null);
     }
 }
+
+// ── 8단계 E8: 문단 높이를 바꾼 기록은 빠른 경로에서 뒤 문단 전체로 ─────────────────
+
+#[test]
+fn e8_shift_meta_blocks_the_fast_path_for_later_paragraphs() {
+    let shifted = |p: usize, o: usize, t: &str| {
+        let mut r = ins(p, o, t);
+        r["meta"]["shift"] = json!(true);
+        r
+    };
+    // 시드 304 의 모양: 앞 문단(1) 높이를 바꾼 내 입력 vs 뒤 문단(3) 원격 입력
+    let v = rebase(&[shifted(1, 1, "Qyc ")], &[ins(3, 0, "Qa")], &cat(), &Value::Null);
+    assert!(v["fastRemote"].is_null(), "{v}");
+    assert_eq!(v["dropped"], json!([]), "되감기 경로로는 그대로 산다: {v}");
+    // 원격 쪽이 앞 문단 높이를 바꿨어도
+    let v = rebase(&[ins(3, 0, "Q")], &[shifted(0, 0, "x")], &cat(), &Value::Null);
+    assert!(v["fastRemote"].is_null(), "{v}");
+    // 높이를 바꾼 기록이 뒤 문단이면 앞 문단 편집과는 겹치지 않는다(그 뒤만 다시 잇는다)
+    let v = rebase(&[ins(0, 0, "Q")], &[shifted(3, 0, "x")], &cat(), &Value::Null);
+    assert!(!v["fastRemote"].is_null(), "{v}");
+    // 표지가 없으면 지금처럼 빠른 경로
+    let v = rebase(&[ins(1, 1, "Q")], &[ins(3, 0, "Qa")], &cat(), &Value::Null);
+    assert!(!v["fastRemote"].is_null(), "{v}");
+}

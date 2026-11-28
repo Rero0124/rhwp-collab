@@ -100,6 +100,10 @@ export interface EngineDoc {
   collabStateRecipe?(section: number, lo: number, n: number, baseSnapshotId?: number): number;
   /** 7단계 A 시험용: 살아 있는 자체 스냅샷 수 */
   collabSnapshotCount?(): number;
+  /** 8단계 E7: 번호·개요 문단의 번호 문자열을 다시 정한다(쪽 나누기 없이 — 배치 안에서 하나씩 적용할 때와 맞추려고) */
+  collabAssignNumbering?(): void;
+  /** 8단계 E7: 번호·개요 머리를 쓰는 문단이 있는가 */
+  collabHasNumberedParagraphs?(): boolean;
   /** 8단계 E8: 기록이 고치는 문단들의 높이 표지(앞뒤로 재어 달라졌으면 `meta.shift`). 잴 수 없으면 빈 문자열 */
   collabParaExtent?(recJson: string, catalogJson: string): string;
   /** 8단계 E1: 되감기 직전 — 확정 스냅샷 길이 이상 서식 항목을 떠 둔다 */
@@ -295,6 +299,8 @@ export class CollabEngine {
   private snapshot: number | null = null;
   /** 8단계 E8: 기록 중 rhwp 배치 괄호 깊이(beginBatch/endBatch) */
   private batchDepth = 0;
+  /** 8단계 E7: 기록 중 배치 괄호 안의 번호 문단 여부(`null` = 아직 안 봄) */
+  private batchNumbering: { numbered: boolean | null } = { numbered: null };
   private acked: Entry[] = [];
   private unconfirmed: Entry[] = [];
   /** 4단계: `unconfirmed` 와 같은 자리의 로컬 번호들(보내지 않은 state 를 새 state 가 덮으면 번호가 모인다). */
@@ -453,8 +459,10 @@ export class CollabEngine {
     if (!doc || target !== doc || this.replaying) return invoke();
     const info = this.classifyFn(name);
     // 8단계 E8: 배치 괄호 안에서는 줄 세로 위치를 끝에 다시 잇는다 — 그 안의 기록은 높이 변화를 잴 수 없어 바꾼 것으로 본다
-    if (name === 'beginBatch') this.batchDepth += 1;
-    else if (name === 'endBatch') this.batchDepth = Math.max(0, this.batchDepth - 1);
+    if (name === 'beginBatch') {
+      this.batchDepth += 1;
+      this.batchNumbering = { numbered: null };
+    } else if (name === 'endBatch') this.batchDepth = Math.max(0, this.batchDepth - 1);
     if (info.sync === 'none' || info.sync === 'local') return invoke();
     // 5단계 D4 권한 문: 기록 여부와 상관없이(재동기화 중에도) 공유 문서의 편집 호출을 코어에 닿기 전에 판정한다.
     if (this.scope) {
@@ -543,6 +551,8 @@ export class CollabEngine {
       }
       if (entry.kind === 'op' && ctx) entry.ctx = ctx;
       if (entry.kind === 'op' && extentBefore !== '') this.markShift(doc, entry, extentBefore);
+      // 8단계 E7: 배치 괄호(runInBatch) 안 기록 — 받는 쪽은 하나씩 적용하므로 번호 상태를 그때처럼 맞춘다
+      if (this.batchDepth > 0) this.numberInBatch(doc, entry, this.batchNumbering);
       if (entry.kind === 'op' && parasBefore !== null) entry.meta = { ...(entry.meta ?? {}), pd: doc.getParagraphCount(footSec) - parasBefore };
     }
 
@@ -1002,6 +1012,24 @@ export class CollabEngine {
     return doc.collabRenumKeep(this.snapshot);
   }
 
+  /**
+   * 8단계 E7: 배치 괄호 안 기록 하나 뒤 — 번호·개요 문단이 있는 문서면 번호 문자열을 다시 정한다(rhwp 는 쪽 나누기에서 정하는데
+   * 배치 안에서는 미뤄진다 — 그사이 나눈 문단은 번호 폭 없이 줄을 나눈다). 번호 문단이 있는가는 배치를 열고 처음과, 문단 머리를
+   * 바꿀 수 있는 기록(분류표: 구조, `numbering: false` 가 아닌 neutral, state) 뒤에만 다시 본다.
+   */
+  private numberInBatch(doc: EngineDoc, e: Entry, state: { numbered: boolean | null }): void {
+    if (!doc.collabAssignNumbering || !doc.collabHasNumberedParagraphs) return;
+    if (state.numbered === null || this.mayChangeHeads(e)) state.numbered = doc.collabHasNumberedParagraphs();
+    if (state.numbered) doc.collabAssignNumbering();
+  }
+
+  /** 8단계 E7: 문단 머리(번호·개요)를 바꿀 수 있는 기록인가 — 글자 기록·서식 항목 덧붙이기·`numbering: false` neutral 은 아니다. */
+  private mayChangeHeads(e: Entry): boolean {
+    if (e.kind !== 'op') return true;
+    const info = this.classifyFn(e.m);
+    return info.conc === 'structural' || (info.conc === 'neutral' && info.numbering !== false);
+  }
+
   /** 8단계 E8: 글자·neutral op 가 고치는 문단의 높이 표지(보조가 없거나 잴 수 없으면 빈 문자열). */
   private extentOf(doc: EngineDoc, e: Entry): string {
     if (e.kind !== 'op' || !doc.collabParaExtent) return '';
@@ -1156,13 +1184,17 @@ export class CollabEngine {
     this.replaying = true;
     const canBatch = typeof doc.beginBatch === 'function' && typeof doc.endBatch === 'function';
     let open = false;
+    // 8단계 E7: 배치 안에서는 쪽 나누기가 미뤄져 번호 문자열이 정해지지 않는다 — 번호 문단이 있는 문서면 기록마다 다시 정한다
+    let numbering = { numbered: null as boolean | null };
     try {
       for (const batch of batches) {
         for (const e of batch.entries) {
           const needsLayout = e.kind === 'state' || this.classifyFn(e.m).layout === true;
           if (canBatch && needsLayout && open) { doc.endBatch!(); open = false; }
-          if (canBatch && !needsLayout && !open) { doc.beginBatch!(); open = true; }
-          this.applyEntry(doc, structuredClone(e) as Entry);
+          if (canBatch && !needsLayout && !open) { doc.beginBatch!(); open = true; numbering = { numbered: null }; }
+          const applied = structuredClone(e) as Entry;
+          this.applyEntry(doc, applied);
+          if (open) this.numberInBatch(doc, applied, numbering);
         }
       }
     } finally {

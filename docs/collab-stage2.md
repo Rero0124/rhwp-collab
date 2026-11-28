@@ -92,6 +92,7 @@ transport (WebSocket) ──▶ 중계 서버
 | `why` | `state`·`neutral`·`append` 로 바꾼 근거 한 줄 | — |
 | `refs` | 인자 안의 DocInfo 번호(8단계 E1): `{arg, list}` 숫자 인자, `{arg, json}` 그 모양의 JSON 인자 — 되감기 재적용 때 내 미확정이 덧붙인 항목을 가리키면 옮긴 번호로 고친다 | 없음 |
 | `appendUnless` | `append` 인데 그 JSON 인자에 `key` 가 있으면 덧붙이기가 아니다(구조 연산으로 본다 — `createStyle` 의 `index`) | 없음 |
+| `numbering` | `false` 면 이 neutral 은 문단 머리(번호·개요)를 바꾸지 않는다(글자 서식 등, 8단계 E7) — 배치 안 재생에서 번호 문단이 생겼는지 다시 보지 않는다. neutral op 에만 쓴다 | 바꿀 수 있다고 봄 |
 
 판정 규칙:
 

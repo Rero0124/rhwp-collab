@@ -1823,3 +1823,7 @@ pub(crate) mod renum;
 // 8단계 E8: 기록이 문단 높이를 바꿨는가를 재는 표지(빠른 경로 판정)와 그 JS 표면.
 #[path = "extent.rs"]
 pub(crate) mod extent;
+
+// 8단계 E7: 배치 괄호 안에서 번호 문자열을 바로 다시 정하기(묶음 재생 = 하나씩 적용)와 그 JS 표면.
+#[path = "numbering.rs"]
+pub(crate) mod numbering;

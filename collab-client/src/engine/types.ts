@@ -70,6 +70,11 @@ export interface CatalogEntry {
   refs?: readonly RefRole[];
   /** 8단계 E1: `append` 인데 이 JSON 인자에 `key` 가 있으면 덧붙이기가 아니다(구조 연산으로 본다 — `createStyle` 의 `index`). */
   appendUnless?: { arg: number; key: string };
+  /**
+   * 8단계 E7: `false` 면 이 neutral 기록은 문단 머리(번호·개요)를 바꾸지 않는다(글자 서식 등) — 배치 안 재생에서 번호 문단이
+   * 생겼는지 다시 보지 않는다. 없으면 바꿀 수 있다고 본다(새 기능도 안전 쪽).
+   */
+  numbering?: false;
   /** 결과가 조판(쪽 나눔·렌더 위치)에 기댄다. 기록·재생·재적용 직전에 미뤄 둔 조판을 끝낸다. */
   layout?: boolean;
   /** 결과에 영향을 주는 로컬 세션 상태(숨은 입력). */
@@ -96,6 +101,7 @@ export interface CatalogOverride {
   roles?: readonly Role[];
   refs?: readonly RefRole[];
   appendUnless?: { arg: number; key: string };
+  numbering?: false;
   layout?: boolean;
   ctx?: readonly CtxKey[];
   why?: string;

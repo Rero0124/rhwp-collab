@@ -151,6 +151,8 @@ function validateOverride(name, o, params) {
   if (o.appendUnless && o.conc !== 'append') fail(`${where}: appendUnless 는 append 에만 씁니다`);
   if (o.appendUnless && !(Number.isInteger(o.appendUnless.arg) && o.appendUnless.arg >= 0 && o.appendUnless.arg < params.length && typeof o.appendUnless.key === 'string')) fail(`${where}: appendUnless 형식`);
   if (o.refs && ['state', 'local', 'none'].includes(o.sync)) fail(`${where}: refs 는 op 에만 씁니다`);
+  // 8단계 E7: 문단 머리(번호·개요)를 바꾸지 않는다는 표시는 neutral op 에만, false 로만(없으면 바꿀 수 있다고 본다)
+  if (o.numbering !== undefined && (o.numbering !== false || o.conc !== 'neutral' || (o.sync ?? 'op') !== 'op')) fail(`${where}: numbering 은 neutral op 에 false 로만 씁니다`);
   for (const r of o.refs ?? []) {
     const lists = ['charShape', 'paraShape', 'style', 'numbering', 'bullet', 'borderFill', 'tabDef', 'font'];
     const shapes = ['charMods', 'paraMods', 'runs', 'paraMeta', 'cellProps', 'cellBorderFillIds', 'style'];
@@ -207,6 +209,7 @@ for (const name of targets.sort()) {
   if (o.roles) entry.roles = o.roles;
   if (o.refs?.length) entry.refs = o.refs;
   if (o.appendUnless) entry.appendUnless = o.appendUnless;
+  if (o.numbering === false) entry.numbering = false;
   if (o.layout) entry.layout = true;
   if (o.ctx?.length) entry.ctx = o.ctx;
   if (o.perm) entry.perm = o.perm;
@@ -281,6 +284,7 @@ const summary = {
   structural: counts((e) => e.sync === 'op' && e.conc === 'structural'),
   append: counts((e) => e.sync === 'op' && e.conc === 'append'),
   refs: counts((e) => e.sync === 'op' && (e.refs?.length ?? 0) > 0),
+  numberingNo: counts((e) => e.sync === 'op' && e.numbering === false),
   ctx: counts((e) => e.ctx?.length > 0),
   layout: counts((e) => e.layout === true),
   permForm: counts((e) => e.perm === 'form'),

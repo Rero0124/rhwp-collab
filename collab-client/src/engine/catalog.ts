@@ -3,12 +3,12 @@
 import type { CatalogEntry } from './types.ts';
 
 /** 엔진 지문: 업스트림 커밋-패치 해시-보정·기록 코드 해시-분류표 해시. 방의 참여자는 모두 같아야 한다. */
-export const ENGINE_FINGERPRINT = "981ce66b4183-2b61c8b55e65-513bc3dca171-d403cb949c8f";
+export const ENGINE_FINGERPRINT = "981ce66b4183-2b61c8b55e65-7f74f46b8c50-5c4014f1ecd7";
 
 /** studio 합성 메서드(레지스트리에 있으나 export 가 아님). 내부에서 분류표의 export 를 부른다. */
 export const COMPOSED_METHODS: readonly string[] = ["setPageMargin","insertHyperlink","updateHyperlink","replaceHyperlinkText","removeHyperlink"];
 
-/** {"total":314,"op":193,"state":51,"local":1,"none":69,"watch":0,"text":23,"neutral":50,"structural":113,"append":7,"refs":35,"ctx":28,"layout":11,"permForm":6,"permMemo":5,"unreviewed":0} */
+/** {"total":314,"op":193,"state":51,"local":1,"none":69,"watch":0,"text":23,"neutral":50,"structural":113,"append":7,"refs":35,"numberingNo":8,"ctx":28,"layout":11,"permForm":6,"permMemo":5,"unreviewed":0} */
 export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
   "addBookmark": {
     "sync": "op",
@@ -108,6 +108,7 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "json": "charMods"
       }
     ],
+    "numbering": false,
     "why": "글자 모양만 바꾼다(글자 모양 목록에 덧붙일 수 있으나 기존 id 불변)",
     "reviewed": true,
     "reach": "studio"
@@ -158,6 +159,7 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "json": "charMods"
       }
     ],
+    "numbering": false,
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
     "reviewed": true,
     "reach": "studio"
@@ -186,6 +188,7 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "json": "charMods"
       }
     ],
+    "numbering": false,
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
     "reviewed": true,
     "reach": "studio"
@@ -222,6 +225,7 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "json": "charMods"
       }
     ],
+    "numbering": false,
     "why": "머리말·꼬리말 안 글자 모양만 바꾼다(본문 위치 무관)",
     "reviewed": true,
     "reach": "studio"
@@ -3787,6 +3791,7 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "list": "charShape"
       }
     ],
+    "numbering": false,
     "why": "범위의 글자 모양 id 만 바꾼다",
     "reviewed": true,
     "reach": "plugin"
@@ -3817,6 +3822,7 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "list": "charShape"
       }
     ],
+    "numbering": false,
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
     "reviewed": true,
     "reach": "plugin"
@@ -3845,6 +3851,7 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "list": "charShape"
       }
     ],
+    "numbering": false,
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
     "reviewed": true,
     "reach": "plugin"
@@ -3910,6 +3917,7 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "json": "runs"
       }
     ],
+    "numbering": false,
     "why": "셀 안 글자 모양 구간만 바꾼다(JSON 의 오프셋은 셀 안 좌표라 본문 연산과 무관)",
     "reviewed": true,
     "reach": "studio"

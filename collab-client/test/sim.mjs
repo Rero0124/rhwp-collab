@@ -67,7 +67,8 @@ const RANGE_UNDO = flag('range-undo');
 const DOCINFO = flag('docinfo');
 /**
  * --docinfo 에서 번호 머리(문단 번호 켜기)를 빼고 글머리표로 바꾼다(원인 가르기). 번호 머리 문단이 있으면 서버 기록을 묶음
- * 재생(`replayAll`)한 문서가 하나씩 적용한 참여자와 갈리는 일이 있다(8단계 E1 기록 — E1 전 빌드에서도 같다).
+ * 재생(`replayAll`)한 문서가 하나씩 적용한 참여자와 갈리는 일이 있었다(8단계 E1 기록 — E1 전 빌드에서도 같았다). 8단계 E7 에서
+ * 배치 안에서 기록마다 번호를 다시 정해 고쳤다.
  */
 const DOCINFO_NO_NUMBER = flag('no-number');
 /** 7단계 A 비교용: state 기록에 자동 범위 표시를 달지 않는다(처음 문서에만 — S3 의 새 참여자·재시작 문서는 단다) */

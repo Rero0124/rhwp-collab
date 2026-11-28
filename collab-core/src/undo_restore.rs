@@ -692,7 +692,7 @@ fn prefix_digest<T: Serialize>(a: &[T], b: &[T]) -> bool {
 }
 
 /// `base`(적용 전, 정규화) → `now`(적용 뒤)의 변경이 구역 `sec` 의 [lo, lo+before) → [lo, lo+after) 뿐인가.
-fn compare_hint(base: &Document, now: &Document, sec: usize, lo: usize, before: usize, after: usize) -> Result<(), String> {
+pub(crate) fn compare_hint(base: &Document, now: &Document, sec: usize, lo: usize, before: usize, after: usize) -> Result<(), String> {
     // 문서 필드를 빠짐없이 나열한다 — 업스트림이 필드를 더하면 컴파일 오류로 판단을 강제한다.
     let Document {
         header: _,

@@ -235,9 +235,44 @@ export class Server {
     /** 4단계 U3: 정본이 확인해 거절한 범위 표시 / 확인을 거친 범위 표시 state 수 */
     this.rangeRejects = 0;
     this.rangeChecks = 0;
+    /**
+     * 8단계 E2: 범위 표시 확인 방식 — live(기본, 서버와 같다: collabLoadStateHinted) | reload(옛 길) | compare(두 길을 모두
+     * 계산해 E 바이트·판정을 견주고 옛 길의 판정을 쓴다). compare 의 불일치 수와 그 범위 표시
+     */
+    this.rangeCheck = options.rangeCheck ?? 'live';
+    if (!['live', 'reload', 'compare'].includes(this.rangeCheck)) throw new Error(`rangeCheck 는 live | reload | compare 중 하나다 (지금 ${this.rangeCheck})`);
+    this.rangeMismatches = 0;
+    this.rangeMismatchDetails = [];
     this.generations = 0;
     this.restarts = 0;
   }
+  /**
+   * 범위 표시가 붙은 state 를 정본에 읽고 범위 확인 결과를 돌려준다(canonical-worker 의 loadHinted 와 같은 순서). live 는 적재와
+   * 확인을 한 번에(8단계 E2), reload 는 옛 길(스냅샷 → 적재 → 확인), compare 는 두 길을 모두 계산한다.
+   */
+  loadHinted(doc, engine, e) {
+    const range = JSON.stringify(e.range);
+    if (this.rangeCheck === 'reload' || typeof doc.collabLoadStateHinted !== 'function') {
+      const pre = doc.collabSnapshotSave();
+      try {
+        engine.replay([e]);
+        return JSON.parse(doc.collabCheckRangeHint(pre, range));
+      } finally {
+        doc.collabSnapshotDiscard(pre);
+      }
+    }
+    engine.reset(); // engine.replay 가 적재 전에 하는 일
+    if (this.rangeCheck === 'compare') {
+      const v = JSON.parse(doc.collabLoadStateHintedCompare(base64ToBytes(e.data), range));
+      if (v.mismatch !== null) {
+        this.rangeMismatches += 1;
+        if (this.rangeMismatchDetails.length < 20) this.rangeMismatchDetails.push({ mismatch: v.mismatch, range: e.range, ok: v.ok });
+      }
+      return v;
+    }
+    return JSON.parse(doc.collabLoadStateHinted(base64ToBytes(e.data), range));
+  }
+
   /** 정본 문서: 기준점 + 기록 재생(S3-3 복원과 같다) */
   openCanonical() {
     const doc = new wasm.HwpDocument(this.base);
@@ -282,16 +317,10 @@ export class Server {
               }
               if (e.range) {
                 this.rangeChecks += 1;
-                const pre = doc.collabSnapshotSave();
-                try {
-                  engine.replay([e]);
-                  const v = JSON.parse(doc.collabCheckRangeHint(pre, JSON.stringify(e.range)));
-                  if (v.ok !== true) {
-                    this.rangeRejects += 1;
-                    throw new Error(`range: ${v.detail}`);
-                  }
-                } finally {
-                  doc.collabSnapshotDiscard(pre);
+                const v = this.loadHinted(doc, engine, e);
+                if (v.ok !== true) {
+                  this.rangeRejects += 1;
+                  throw new Error(`range: ${v.detail}`);
                 }
                 continue;
               }

@@ -32,6 +32,9 @@ wasm.initSync({ module: readFileSync(`${workerData.pkg}/rhwp_bg.wasm`) });
 const { CollabEngine } = await import(new URL('../collab-client/src/engine/engine.ts', import.meta.url).href);
 const { CATALOG } = await import(new URL('../collab-client/src/engine/catalog.ts', import.meta.url).href);
 
+/** 8단계 E2: 범위 표시 확인 방식 — live(기본) | reload(옛 길). server.mjs 의 COLLAB_RANGE_CHECK → Canonical → workerData */
+const RANGE_CHECK = workerData.rangeCheck === 'reload' ? 'reload' : 'live';
+
 let doc = null;
 let engine = null;
 /** 정본의 원본 형식 계열(열 때 본 바이트로) — 7단계 C 암호를 걸어 내보낼 때 같은 계열로 쓴다. HWP3 는 HWP5 로 나간다. */
@@ -81,6 +84,13 @@ class RangeHintError extends Error {
  * 있는 C 는 S 에서 이미 걸러졌다. C 를 따로 읽던 한 번이 빠진다. 거짓이면 던진다(부른 쪽이 묶음 스냅샷으로 되돌린다).
  */
 function loadHinted(e, bytes) {
+  // 8단계 E2: 적재와 확인을 한 번에 — 적용 전 쪽을 S 를 설치하기 전에 지금 정본에서 만든다(옛 길이 스냅샷을 다시 설치해 문서
+  // 전체를 두 번 다시 조판하던 몫이 빠진다). 판정·오류는 옛 길과 같다. COLLAB_RANGE_CHECK=reload 이거나 보조가 없으면 옛 길.
+  if (RANGE_CHECK === 'live' && typeof doc.collabLoadStateHinted === 'function') {
+    const res = JSON.parse(doc.collabLoadStateHinted(bytes, JSON.stringify(e.range)));
+    if (res.ok !== true) throw new RangeHintError(String(res.detail ?? res.reason ?? ''));
+    return;
+  }
   if (typeof doc.collabCheckRangeHint !== 'function') throw new RangeHintError('collabCheckRangeHint 가 없다');
   const pre = doc.collabSnapshotSave();
   try {

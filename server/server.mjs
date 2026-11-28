@@ -224,6 +224,11 @@ export function startServer({
    * 상한 안에서. 기본 on 의 근거(업스트림 샘플 441개): 더하는 시간 p90 0.65초, 새 시간 초과 0, 경고 2.3% 모두 실제 차이
    */
   roundtripLayout = process.env.COLLAB_ROUNDTRIP_LAYOUT || 'on',
+  /**
+   * 8단계 E2: 정본의 범위 표시 확인 방식 — live(기본: 적용 전 쪽을 S 설치 전에 지금 정본에서 만든다, collabLoadStateHinted) |
+   * reload(옛 길: 스냅샷 → 적재 → 스냅샷을 다시 설치해 내보냄). 문제가 보이면 reload 로 바로 되돌릴 수 있게 남긴다
+   */
+  rangeCheck = process.env.COLLAB_RANGE_CHECK || 'live',
   // 6단계 S3 부품 전용 모드: 바깥 시스템의 iframe 안에서만 쓰인다(허용 출처 목록이 필요하다)
   embedOnly = process.env.COLLAB_EMBED_ONLY === '1',
   embedOrigins = process.env.COLLAB_EMBED_ORIGINS ? process.env.COLLAB_EMBED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean) : [],
@@ -243,6 +248,7 @@ export function startServer({
   if (!['warn', 'block', 'off'].includes(roundtripMode)) throw new Error(`COLLAB_ROUNDTRIP 은 warn | block | off 중 하나다 (지금 ${roundtripMode})`);
   if (!(Number.isFinite(roundtripTimeoutMs) && roundtripTimeoutMs > 0)) throw new Error(`COLLAB_ROUNDTRIP_TIMEOUT_MS 는 양수(ms)다 (지금 ${roundtripTimeoutMs})`);
   if (!['on', 'off'].includes(roundtripLayout)) throw new Error(`COLLAB_ROUNDTRIP_LAYOUT 은 on | off 중 하나다 (지금 ${roundtripLayout})`);
+  if (!['live', 'reload'].includes(rangeCheck)) throw new Error(`COLLAB_RANGE_CHECK 는 live | reload 중 하나다 (지금 ${rangeCheck})`);
   if (!['require', 'optional'].includes(encryptedDownload)) throw new Error(`COLLAB_ENCRYPTED_DOWNLOAD 는 require | optional 중 하나다 (지금 ${encryptedDownload})`);
   if (allowEncrypted) log('경고: COLLAB_ALLOW_ENCRYPTED=1 — 암호 문서로 방을 열면 암호가 풀린 상태로 서버 디스크·모든 참여자·내려받은 파일에 남는다');
   /** @type {Map<string, ReturnType<typeof createRoom>>} */
@@ -315,7 +321,7 @@ export function startServer({
   /** 방을 메모리에 연다(저장소가 있으면 복원을 사슬에 건다). */
   const openRoom = (name) => {
     const room = createRoom(name);
-    if (canonical) room.canonical = new Canonical({ pkg, timeoutMs: canonicalTimeoutMs, log: (m) => log(`[${name}] ${m}`) });
+    if (canonical) room.canonical = new Canonical({ pkg, timeoutMs: canonicalTimeoutMs, rangeCheck, log: (m) => log(`[${name}] ${m}`) });
     rooms.set(name, room);
     log(`[${room.name}] 방 생성${canonical ? ' (정본)' : ''}${store ? ' (저장)' : ''}`);
     if (store) enqueue(room, () => restoreRoom(room));
@@ -911,7 +917,7 @@ export function startServer({
     if (!fits(packed)) throw new HttpError(413, 'too-large', `문서가 메시지 상한 ${maxMessageBytes}바이트를 넘는다`, { limit: maxMessageBytes });
     const name = randomBytes(16).toString('base64url');
     const room = createRoom(name);
-    room.canonical = new Canonical({ pkg, timeoutMs: canonicalTimeoutMs, log: (m) => log(`[${name}] ${m}`) });
+    room.canonical = new Canonical({ pkg, timeoutMs: canonicalTimeoutMs, rangeCheck, log: (m) => log(`[${name}] ${m}`) });
     room.engine = serverEngine;
     let res = await room.canonical.load(packed);
     if (!res.ok && res.encrypted) {

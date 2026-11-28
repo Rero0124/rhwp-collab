@@ -1819,3 +1819,194 @@ fn layout_check_catches_the_line_cache_marker_relayout_s2_does_not_see() {
     assert!(v["maxDisp"].as_f64().unwrap() > 4.0, "{v}");
     let _ = &mut c;
 }
+
+// ── 8단계 E2: 범위 확인의 적용 전 쪽을 S 설치 전에 만들기 ─────────────────────────────────────
+
+/// E2: 적용 전 쪽 E 를 내보낼 때 조판 상태가 실린 자리 수 — [표 높이 키움, 쪽 시작 밀림, 관리 줄 캐시, 다시 짠 표].
+/// 업스트림 `export_hwp_native` 가 읽는 네 가지다. 쪽 시작·다시 짠 표는 지금 정본에서 바로 보고, 표 높이·관리 줄 캐시는 같은
+/// 캐시 비우기로 모델만 쓴 바이트와 E 를 다시 읽어 견준다(표 높이는 표 개체 높이, 관리 줄 캐시는 원본 바이트를 그대로 쓰는
+/// 구역의 칸 줄 정보).
+fn e2_layout_inputs(canon: &mut CollabCore, sent: &DocumentCore) -> [usize; 4] {
+    use crate::model::control::Control;
+    let page_starts = canon.inner.shifted_page_starts().len();
+    let reflowed = usize::from(!canon.inner.render_normalization.text_reflowed_tables.is_empty());
+    let e = canon.export_like_sent(&sent.document, sent.source_format).unwrap();
+    let mut plain = canon.inner.document.clone();
+    let mut kept = Vec::new();
+    for (i, s) in plain.sections.iter_mut().enumerate() {
+        if sent.document.sections.get(i).map(|x| x.raw_stream.as_ref()) != Some(s.raw_stream.as_ref()) {
+            s.raw_stream = None;
+        } else {
+            kept.push(i);
+        }
+    }
+    if plain.doc_info.raw_stream != sent.document.doc_info.raw_stream {
+        plain.doc_info.raw_stream = None;
+    }
+    let plain = crate::serializer::serialize_document(&plain).unwrap();
+    let (a, b) = (DocumentCore::from_bytes(&plain).unwrap(), DocumentCore::from_bytes(&e).unwrap());
+    let (mut grown, mut managed) = (0, 0);
+    for (i, (sa, sb)) in a.document.sections.iter().zip(&b.document.sections).enumerate() {
+        for (pa, pb) in sa.paragraphs.iter().zip(&sb.paragraphs) {
+            for (ca, cb) in pa.controls.iter().zip(&pb.controls) {
+                let (Control::Table(ta), Control::Table(tb)) = (ca, cb) else { continue };
+                grown += usize::from(ta.common.height != tb.common.height);
+                if kept.contains(&i) {
+                    for (xa, xb) in ta.cells.iter().zip(&tb.cells) {
+                        for (qa, qb) in xa.paragraphs.iter().zip(&xb.paragraphs) {
+                            managed += usize::from(format!("{:?}", qa.line_segs) != format!("{:?}", qb.line_segs));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    [grown, page_starts, managed, reflowed]
+}
+
+/// 첫 표가 아닌 본문 글 문단(개체 없음, 3자 이상) 번호들
+fn e2_text_paras(doc: &DocumentCore, sec: usize) -> Vec<usize> {
+    doc.document.sections[sec]
+        .paragraphs
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.controls.is_empty() && p.text.chars().count() > 2)
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// E2 한 사례: 방 문서 `room` 에 정본·보낸 쪽이 같은 op 들(`ops`)을 적용한 뒤, 보낸 쪽이 구역 0 의 글 문단 하나를 고친 state 에
+/// 참인 범위 표시와 거짓 범위 표시(바로 다음 글 문단을 가리킴)를 달아, 정본에서 새 길과 옛 길을 함께 계산한다. E 바이트·판정이
+/// 같아야 하고(mismatch 없음), 새 길만 쓴 정본의 digest 도 옛 길을 마친 정본과 같아야 한다. 조판 상태가 실린 자리 수를 돌려준다.
+fn e2_case(name: &str, room: &[u8], ops: &dyn Fn(&mut DocumentCore)) -> ([usize; 4], Value) {
+    let open = || {
+        let mut c = CollabCore::new(DocumentCore::from_bytes(room).unwrap());
+        c.track_raw_seen();
+        ops(&mut c.inner);
+        c
+    };
+    let mut sender = open();
+    let paras = e2_text_paras(&sender.inner, 0);
+    let (p, q) = (paras[0], paras[1]);
+    sender.inner.insert_text_native(0, p, 0, "범위안").unwrap();
+    let c_bytes = sender.export_state().unwrap();
+    let truth = json!({ "section": 0, "lo": p, "before": 1, "after": 1 });
+    let lie = json!({ "section": 0, "lo": q, "before": 1, "after": 1 });
+
+    let mut canon = open();
+    let s = canon.rewrite_state(&c_bytes).unwrap();
+    let parsed = DocumentCore::from_bytes(&unpack_state(&s).unwrap()).unwrap();
+    let inputs = e2_layout_inputs(&mut canon, &parsed);
+    let mut truth_v = canon.load_state_hinted_compare(&s, &truth).unwrap();
+    assert_eq!(truth_v["mismatch"], Value::Null, "{name} 참인 표시: {truth_v}");
+    truth_v.as_object_mut().unwrap().remove("mismatch");
+
+    let mut fresh = open();
+    let s2 = fresh.rewrite_state(&c_bytes).unwrap();
+    assert_eq!(s2, s, "{name}: 같은 정본 상태에서 다시 쓴 S 가 같아야 한다");
+    assert_eq!(fresh.load_state_hinted(&s2, &truth).unwrap(), truth_v, "{name} 새 길만 쓴 판정");
+    assert_eq!(fresh.digest(), canon.digest(), "{name}: 새 길만 쓴 정본과 옛 길을 마친 정본의 digest");
+
+    let mut liar = open();
+    let s3 = liar.rewrite_state(&c_bytes).unwrap();
+    let v = liar.load_state_hinted_compare(&s3, &lie).unwrap();
+    assert_eq!(v["mismatch"], Value::Null, "{name} 거짓 표시: {v}");
+    assert_eq!(v["ok"], json!(false), "{name} 거짓 표시: {v}");
+    eprintln!("E2 {name}: 조판 상태가 실린 자리 [표 높이, 쪽 시작, 관리 줄 캐시, 다시 짠 표] = {inputs:?}, 참인 표시 판정 {truth_v}");
+    (inputs, truth_v)
+}
+
+/// 구역 전부를 모델에서 쓴 저장본 — 다시 열면 rhwp 가 쓴 구역(`/RhwpLineSegTags` 표지)이 되어 관리 줄 캐시가 켜진다
+fn e2_all_sections_from_model(bytes: &[u8], split_at: Option<usize>) -> Vec<u8> {
+    let mut d = DocumentCore::from_bytes(bytes).unwrap();
+    if let Some(p) = split_at {
+        d.split_section_native(0, p, 0).unwrap();
+    }
+    for s in d.document.sections.iter_mut() {
+        s.raw_stream = None;
+    }
+    d.export_hwp_native().unwrap()
+}
+
+#[test]
+fn load_state_hinted_matches_the_reload_path_where_layout_reaches_the_export() {
+    // 새 길은 적용 전 쪽 E 를 정본이 들고 있던 조판 상태로 내보낸다(옛 길은 스냅샷을 새로 설치해 다시 조판한 상태). 내보내기가
+    // 조판 상태를 읽는 네 가지가 실제로 켜지는 문서·편집에서, 앞에 op 가 여러 개 있을 때도 E 바이트와 판정이 같아야 한다.
+    let long: String = "가나다라마바사아자차카타파하 ".repeat(30);
+    let cell = |p: usize, c: usize| {
+        let long = long.clone();
+        move |d: &mut DocumentCore| {
+            d.insert_text_in_cell_native(0, p, c, 0, 0, 0, &long).unwrap();
+        }
+    };
+    let body = |d: &mut DocumentCore, n: usize| {
+        let q = e2_text_paras(d, 0)[2];
+        for _ in 0..n {
+            d.insert_text_native(0, q, 0, "앞op").unwrap();
+        }
+    };
+    let mut seen = [0usize; 4];
+    let mut verdicts = Vec::new();
+    let mut add = |(x, v): ([usize; 4], Value)| {
+        for (s, n) in seen.iter_mut().zip(x) {
+            *s += n;
+        }
+        verdicts.push(v);
+    };
+    // 글자처럼 취급 표 칸이 자람 + 본문 op 2개
+    let grow = cell(3, 0);
+    add(e2_case("issue1835 표 칸 자람", &sample("samples/issue1835_tac_stale_height.hwp"), &|d| {
+        grow(d);
+        body(d, 2);
+    }));
+    // 표 둘의 칸 자람(다시 짠 표) + 본문 op
+    let (g1, g2) = (cell(1, 0), cell(2, 0));
+    add(e2_case("table-vpos-01 표 둘", &sample("samples/table-vpos-01.hwp"), &|d| {
+        g1(d);
+        g2(d);
+        body(d, 1);
+    }));
+    let g3 = cell(3, 0);
+    add(e2_case("hwp_table_test 표 칸 자람", &sample("samples/hwp_table_test.hwp"), &|d| g3(d)));
+    // rhwp 가 쓴 구역(표지)에서 칸 자람 두 번
+    let g4 = cell(17, 0);
+    add(e2_case("mel-001 rhwp 구역 표 칸", &e2_all_sections_from_model(&sample("samples/mel-001.hwp"), None), &|d| {
+        g4(d);
+        g4(d);
+    }));
+    // 구역을 둘로 나눠 rhwp 가 쓴 뒤 다시 연 문서: 구역 1(표가 있는 쪽, 편집하지 않음)은 rhwp 관리 구역이라 내보낼 때마다 칸 줄을
+    // 지금 메트릭으로 다시 잰다(관리 줄 캐시, 업스트림 #8939). 구역 0 에 글 문단이 하나뿐이라 먼저 둘로 나눠 글 문단 셋을 만든다
+    // (앞 op 가 다섯).
+    let room = e2_all_sections_from_model(&sample("samples/multi-table-001.hwp"), Some(16));
+    let split = |d: &mut DocumentCore| {
+        let p = e2_text_paras(d, 0)[0];
+        d.split_paragraph_native(0, p, 5, None).unwrap();
+        d.split_paragraph_native(0, p + 1, 4, None).unwrap();
+        body(d, 3);
+    };
+    let (managed_case, managed_verdict) = e2_case("multi-table-001 두 구역 관리 줄 캐시", &room, &split);
+    add((managed_case, managed_verdict.clone()));
+    eprintln!("E2 합계 [표 높이, 쪽 시작, 관리 줄 캐시, 다시 짠 표] = {seen:?}, 참인 표시 판정 {verdicts:?}");
+    for (what, i) in [("표 높이", 0), ("쪽 시작", 1), ("다시 짠 표", 3)] {
+        assert!(seen[i] > 0, "조판 상태 {what} 가 실린 사례가 없다 — 비교 문서를 더한다");
+    }
+    // 관리 줄 캐시는 정상 흐름의 E 에 실릴 수 없다: 보낸 쪽 내보내기가 그 구역을 다시 재면 S 의 그 구역 원본 바이트가 정본과
+    // 달라지고, E 는 그 구역의 캐시를 비워 모델에서 쓴다(관리 구역이 아니게 된다 — 원본 바이트가 있어야 관리 구역). 이 사례가 그
+    // 경우다: 보낸 쪽 C 의 구역 1 이 방 문서와 다르고, E 에는 관리 줄 캐시가 실리지 않았다.
+    let c_sec1 = {
+        let mut sender = CollabCore::new(DocumentCore::from_bytes(&room).unwrap());
+        split(&mut sender.inner);
+        let p = e2_text_paras(&sender.inner, 0)[0];
+        sender.inner.insert_text_native(0, p, 0, "범위안").unwrap();
+        DocumentCore::from_bytes(&unpack_state(&sender.export_state().unwrap()).unwrap()).unwrap().document.sections[1].raw_stream.clone()
+    };
+    let room_sec1 = DocumentCore::from_bytes(&room).unwrap().document.sections[1].raw_stream.clone();
+    assert_ne!(c_sec1, room_sec1, "보낸 쪽 내보내기가 편집하지 않은 관리 구역 1 을 다시 쟀다");
+    assert_eq!(managed_case[2], 0);
+    // 그 결과 두 길 모두 참인 표시를 "범위 밖 구역 1 가 다름"으로 거절한다 — 옛 길부터 있던 결함(§기록 E2, 따로 고친다).
+    // 이 시험은 두 길이 같은지만 본다(e2_case). 고치면 이 판정이 ok 가 된다.
+    eprintln!("E2 관리 구역 사례의 참인 표시 판정(두 길 같음): {managed_verdict}");
+    for v in &verdicts[..4] {
+        assert_eq!(v, &json!({ "ok": true }));
+    }
+}

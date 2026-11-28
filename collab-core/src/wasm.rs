@@ -44,6 +44,21 @@ impl HwpDocument {
         self.load_state(bytes).map_err(js_err)
     }
 
+    /// 8단계 E2 서버 정본: 범위 표시가 붙은 결과를 적재하고 범위 밖이 그대로인지 본다(옛 순서 스냅샷 → `collabLoadState` →
+    /// `collabCheckRangeHint` 와 같은 판정). `{"ok":true}` | `{"ok":false,"reason":"range","detail":..}`.
+    #[wasm_bindgen(js_name = collabLoadStateHinted)]
+    pub fn collab_load_state_hinted(&mut self, bytes: &[u8], range_json: &str) -> Result<String, JsValue> {
+        let range = parse(range_json, "range")?;
+        self.load_state_hinted(bytes, &range).map(|v| v.to_string()).map_err(js_err)
+    }
+
+    /// 8단계 E2 비교 모드(시험): 새 길과 옛 길을 모두 계산한다. 옛 길의 판정에 `mismatch`(null | "e" | "verdict")를 더한다.
+    #[wasm_bindgen(js_name = collabLoadStateHintedCompare)]
+    pub fn collab_load_state_hinted_compare(&mut self, bytes: &[u8], range_json: &str) -> Result<String, JsValue> {
+        let range = parse(range_json, "range")?;
+        self.load_state_hinted_compare(bytes, &range).map(|v| v.to_string()).map_err(js_err)
+    }
+
     /// 결과 전송용 내보내기(캐럿을 쓰지 않음). 원본 형식 계열(HWPX→HWPX, 그 밖 → HWP)을 gzip 으로 감싼 바이트.
     #[wasm_bindgen(js_name = collabExportState)]
     pub fn collab_export_state(&self) -> Result<Vec<u8>, JsValue> {

@@ -8,8 +8,10 @@ import { fileURLToPath } from 'node:url';
 export const DEFAULT_PKG = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../upstream/rhwp/pkg');
 
 export class Canonical {
-  constructor({ pkg = DEFAULT_PKG, timeoutMs = 30_000, log = () => {} } = {}) {
+  /** `rangeCheck`: 8단계 E2 범위 표시 확인 방식 live | reload (server.mjs 의 COLLAB_RANGE_CHECK) */
+  constructor({ pkg = DEFAULT_PKG, timeoutMs = 30_000, rangeCheck = 'live', log = () => {} } = {}) {
     this.pkg = pkg;
+    this.rangeCheck = rangeCheck;
     this.timeoutMs = timeoutMs;
     this.log = log;
     this.worker = null;
@@ -20,7 +22,7 @@ export class Canonical {
   }
 
   start() {
-    const worker = new Worker(new URL('./canonical-worker.mjs', import.meta.url), { workerData: { pkg: this.pkg } });
+    const worker = new Worker(new URL('./canonical-worker.mjs', import.meta.url), { workerData: { pkg: this.pkg, rangeCheck: this.rangeCheck } });
     this.worker = worker;
     this.generation += 1;
     worker.on('message', ({ id, ...res }) => {

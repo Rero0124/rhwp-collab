@@ -107,7 +107,8 @@ async function tableThenRangeRestore(E) {
   return { data: Buffer.from(E.doc.collabExportState()).toString('base64'), range: { section: 0, lo: 1, before: 1 + pd, after: 1 } };
 }
 
-test('참인 범위 표시: 기록·방송되고 S1 다시 쓰기 뒤에도 range 가 남는다, 모든 참여자·정본 digest 같음', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, async () => {
+/** 참인 범위 표시 흐름 — 지금 `server` 에서 */
+async function trueHint() {
   const { room } = await makeRoom();
   const W = await client(room, 'W');
   const E = await client(room, 'E');
@@ -128,9 +129,12 @@ test('참인 범위 표시: 기록·방송되고 S1 다시 쓰기 뒤에도 rang
   const texts = Array.from({ length: W.doc.getParagraphCount(0) }, (_, i) => W.doc.getTextRange(0, i, 0, W.doc.getParagraphLength(0, i)));
   assert.deepEqual(texts, ['p0', 'p1', 'p2', 'p3', 'p4'], '표만 빠짐');
   W.close(); E.close();
-});
+}
 
-test('거짓 범위 표시를 단 원시 클라이언트: invalid range, seq 그대로, 방송 없음', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, async () => {
+test('참인 범위 표시: 기록·방송되고 S1 다시 쓰기 뒤에도 range 가 남는다, 모든 참여자·정본 digest 같음', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, trueHint);
+
+/** 거짓 범위 표시 흐름 — 지금 `server` 에서 */
+async function falseHint() {
   const { room } = await makeRoom();
   const W = await client(room, 'W');
   const X = await client(room, 'X');
@@ -150,6 +154,28 @@ test('거짓 범위 표시를 단 원시 클라이언트: invalid range, seq 그
   const ok = await X.ops([{ kind: 'state', data }]);
   assert.equal(ok.type, 'ops');
   W.close(); X.close();
+}
+
+test('거짓 범위 표시를 단 원시 클라이언트: invalid range, seq 그대로, 방송 없음', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, falseHint);
+
+test('8단계 E2: COLLAB_RANGE_CHECK=reload(옛 길)에서도 참인 표시는 지나고 거짓 표시는 range 로 거절한다', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, async () => {
+  // 위 두 시험은 기본(live — 적재와 확인을 한 번에)으로 돈다. 문제가 보일 때 되돌릴 옛 길도 같은 결과를 내야 한다
+  const live = server;
+  const dir = mkdtempSync(path.join(tmpdir(), 'cc-rhwp-u3-reload-'));
+  dirs.push(dir);
+  server = startServer({ port: 0, log: (m) => lines.push(m), delayMs: 0, auth, store: new LocalDocStore(dir), rangeCheck: 'reload' });
+  await server.ready;
+  try {
+    await trueHint();
+    await falseHint();
+  } finally {
+    await server.close();
+    server = live;
+  }
+});
+
+test('8단계 E2: COLLAB_RANGE_CHECK 에 모르는 값이면 서버가 뜨지 않는다', () => {
+  assert.throws(() => startServer({ port: 0, log: () => {}, delayMs: 0, auth, rangeCheck: 'fast' }), /COLLAB_RANGE_CHECK/);
 });
 
 test('범위 표시 모양이 틀리면(다른 키·0 문단) 형식 오류로 거절', async () => {

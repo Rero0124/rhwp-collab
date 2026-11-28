@@ -13,6 +13,9 @@
 //                되돌리기·다시 하기를 섞는다. 범위로 되돌리면 범위 표시가 붙은 state 가 나가고, 미확정 중 원격이 끼면 다시
 //                만든다. 서버는 정본 + S1 다시 쓰기로 범위 표시를 확인한다. 관문: 수렴 + 정본의 범위 표시 거절 0 + 끝에서
 //                복원 재료 0.
+// --range-check live|reload|compare  8단계 E2: 정본의 범위 표시 확인 방식. live(기본, 서버와 같다: 적재와 확인을 한 번에),
+//                reload(옛 길), compare(두 길을 모두 계산해 적용 전 쪽 E 바이트와 판정을 견준다 — 불일치는 실패,
+//                요약 stateHints.rangeMismatches).
 // --realistic    R9 현실 조건: 시간 축 위에서 사람 속도(클라이언트마다 초당 약 5타, 서식·구조 드물게),
 //                편도 50ms(왕복 100ms), 입력 묶음 전송. 분류별 충돌률을 낸다.
 //
@@ -37,6 +40,9 @@ const CLIENTS = arg('clients', 3);
 const FROM = arg('from', 1);
 const VERBOSE = process.argv.includes('--verbose');
 const flag = (name) => process.argv.includes(`--${name}`);
+/** 8단계 E2: 정본의 범위 표시 확인 방식 live(기본) | reload(옛 길) | compare(두 길의 E 바이트·판정을 견줌, 불일치는 실패) */
+const RANGE_CHECK = (() => { const i = process.argv.indexOf('--range-check'); return i >= 0 ? process.argv[i + 1] : 'live'; })();
+const COMPARE = RANGE_CHECK === 'compare';
 const MIX = (() => { const i = process.argv.indexOf('--mix'); return i >= 0 ? process.argv[i + 1] : 'all'; })();
 const VERIFY_FAST = flag('verify-fast');
 const FAST = !flag('no-fast');
@@ -402,7 +408,7 @@ function realisticEdit(r, doc, caret, client) {
 /** R9: 시간 축 시뮬레이션. 클라이언트마다 다음 입력 시각(평균 200ms), 메시지는 편도 50ms 뒤 도착. */
 async function runRealisticSeed(seed, base) {
   const r = prng(seed);
-  const server = new Server(base);
+  const server = new Server(base, { rangeCheck: RANGE_CHECK });
   const clients = Array.from({ length: CLIENTS }, (_, i) => new Client(String.fromCharCode(65 + i), base, server, { fast: FAST, verifyFast: VERIFY_FAST }));
   if (NO_STATE_HINT) for (const c of clients) c.doc.collabStateRangeHint = undefined;
   const ONE_WAY = 50;
@@ -663,7 +669,7 @@ function finish(seed, server, clients, made, edits) {
   const errors = clients.flatMap((c) => c.errors.map((e) => `${c.id}: ${e}`));
   // U3: 정상 클라이언트의 범위 표시는 언제나 맞다(거절 0), 모두 확정되면 복원 재료가 남지 않는다
   const recipesLeft = RANGE_UNDO ? clients[0].engine.recipeCount() : 0;
-  const rangeOk = server.rangeRejects === 0 && (!RANGE_UNDO || recipesLeft === 0);
+  const rangeOk = server.rangeRejects === 0 && server.rangeMismatches === 0 && (!RANGE_UNDO || recipesLeft === 0);
   const ok = digests.every((d) => d === digests[0]) && replay === digests[0] && (canon === null || canon === digests[0]) && errors.length === 0 && rangeOk;
   const droppedByClass = {};
   for (const c of clients) for (const e of c.droppedEntries) {
@@ -691,6 +697,7 @@ function finish(seed, server, clients, made, edits) {
       plain: clients.reduce((n, c) => n + c.engine.stateHints.plain, 0),
       reasons: clients.reduce((o, c) => { for (const [k, v] of Object.entries(c.engine.stateHints.reasons)) o[k] = (o[k] ?? 0) + v; return o; }, {}),
       rangeChecks: server.rangeChecks, rangeRejects: server.rangeRejects,
+      ...(COMPARE ? { rangeMismatches: server.rangeMismatches, rangeMismatchDetails: server.rangeMismatchDetails } : {}),
     },
     ...(RANGE_UNDO ? { range: { ...rangeStatsOf(server), recipesLeft } } : {}),
     ...(S3 ? { s3: { canon: canon?.slice(0, 10), generations: server.generations, newcomers: clients.length - CLIENTS, restarts: server.restarts, invalids: server.invalids,
@@ -717,7 +724,7 @@ const rangeStatsOf = (server) => ({
 
 async function runSeed(seed, base) {
   const r = prng(seed);
-  const server = new Server(base, { canonical: S3 || RANGE_UNDO, rewriteState: REWRITE_STATE || RANGE_UNDO });
+  const server = new Server(base, { canonical: S3 || RANGE_UNDO, rewriteState: REWRITE_STATE || RANGE_UNDO, rangeCheck: RANGE_CHECK });
   const clients = Array.from({ length: CLIENTS }, (_, i) => new Client(String.fromCharCode(65 + i), base, server, { fast: FAST, verifyFast: VERIFY_FAST }));
   if (NO_STATE_HINT) for (const c of clients) c.doc.collabStateRangeHint = undefined;
   rangeStats = { executed: 0, ranged: 0, notices: {}, docinfo: {}, failures: [] };
@@ -778,7 +785,7 @@ const base = (() => { const b = MIX === 'tn' ? tableBaseBytes(m) : blankBytes();
 const total = { seeds: 0, failed: [], edits: 0, made: {}, dropped: 0, droppedByClass: {}, reasons: {}, dropPairs: {},
   fast: { fast: 0, slow: 0, fallback: 0, blocks: {}, fastMs: 0, slowMs: 0 }, mismatches: [], mismatchSeeds: [],
   s3: { generations: 0, newcomers: 0, restarts: 0, invalids: 0, catchups: 0, welcomes: 0 }, rewrite: { rewrites: 0, replacedAcks: 0 }, range: {},
-  stateHints: { hinted: 0, plain: 0, reasons: {}, rangeChecks: 0, rangeRejects: 0 } };
+  stateHints: { hinted: 0, plain: 0, reasons: {}, rangeChecks: 0, rangeRejects: 0, ...(COMPARE ? { rangeMismatches: 0, rangeMismatchSeeds: [] } : {}) } };
 for (let seed = FROM; seed < FROM + SEEDS; seed += 1) {
   const res = REALISTIC ? await runRealisticSeed(seed, base) : await runSeed(seed, base);
   for (const k of ['fast', 'slow', 'fallback', 'fastMs', 'slowMs']) total.fast[k] += res.fast[k];
@@ -793,6 +800,10 @@ for (let seed = FROM; seed < FROM + SEEDS; seed += 1) {
   if (res.rewrite) for (const k of Object.keys(total.rewrite)) total.rewrite[k] += res.rewrite[k];
   if (res.stateHints) {
     for (const k of ['hinted', 'plain', 'rangeChecks', 'rangeRejects']) total.stateHints[k] += res.stateHints[k];
+    if (COMPARE) {
+      total.stateHints.rangeMismatches += res.stateHints.rangeMismatches;
+      if (res.stateHints.rangeMismatches) total.stateHints.rangeMismatchSeeds.push({ seed, details: res.stateHints.rangeMismatchDetails });
+    }
     for (const [k, v] of Object.entries(res.stateHints.reasons)) total.stateHints.reasons[k] = (total.stateHints.reasons[k] ?? 0) + v;
   }
   if (res.range) {

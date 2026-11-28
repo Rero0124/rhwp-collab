@@ -361,6 +361,18 @@ pub fn unpack_state(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, HwpError
     Ok(std::borrow::Cow::Owned(out))
 }
 
+/// 범위 표시 `{section, lo, before, after}` 의 값 — `check_range_hint`(ot::undo_restore)와 같은 형식 규칙(before·after 는 1 이상).
+fn range_hint_parts(range: &Value) -> Option<(usize, usize, usize, usize)> {
+    let g = |k: &str| range.get(k).and_then(Value::as_u64).map(|v| v as usize);
+    let parts = (g("section")?, g("lo")?, g("before")?, g("after")?);
+    (parts.2 != 0 && parts.3 != 0).then_some(parts)
+}
+
+/// 범위 확인 거절 — `check_range_hint` 와 같은 모양.
+fn range_fail(detail: String) -> Value {
+    json!({ "ok": false, "reason": "range", "detail": detail })
+}
+
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
@@ -567,6 +579,12 @@ impl CollabCore {
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), HwpError> {
         let raw = unpack_state(bytes)?;
         let parsed = DocumentCore::from_bytes(&raw)?;
+        self.install_loaded(parsed);
+        Ok(())
+    }
+
+    /// [`Self::load_state`] 의 설치 부분 — 읽은 문서로 갈아끼운다(8단계 E2 의 [`Self::load_state_hinted`] 도 쓴다).
+    fn install_loaded(&mut self, parsed: DocumentCore) {
         let paths = parsed.text_reflowed_table_paths_for_snapshot();
         let format = parsed.source_format;
         // 결정 2: 정본이 본 날 바이트 — 읽기 전 문서(되돌리기가 되살릴 수 있다)와 읽은 문서를 모은다
@@ -576,7 +594,6 @@ impl CollabCore {
         self.inner.active_field = None;
         self.state_loads += 1;
         self.collect_raw_seen();
-        Ok(())
     }
 
     /// 6단계 결과 다시 쓰기 강화(결정 2): 이 문서를 정본으로 쓴다 — 지금 문서의 날 바이트를 모으고, 이후 결과를 읽을
@@ -1025,6 +1042,12 @@ impl CollabCore {
     /// 바이트 그대로)가 스냅샷의 원본 바이트와 같은 구역·DocInfo 는 보낸 쪽도 원본 바이트를 다시 쓴 것이므로 원본 바이트를
     /// 그대로 쓰고, 다른 것은 모델에서 쓴다. 지금 문서는 (원본 바이트 캐시까지) 그대로 돌려 놓는다.
     fn reparsed_like_current(&mut self, snapshot_id: u32) -> Result<Document, HwpError> {
+        let raw = self.export_like_current(snapshot_id)?;
+        Ok(DocumentCore::from_bytes(&raw)?.document)
+    }
+
+    /// [`Self::reparsed_like_current`] 의 내보내기 부분 — 다시 읽기 전 바이트(E). 8단계 E2 비교 모드가 새 길의 E 와 견준다.
+    fn export_like_current(&mut self, snapshot_id: u32) -> Result<Vec<u8>, HwpError> {
         let sent: Vec<Option<Vec<u8>>> = self.inner.document.sections.iter().map(|s| s.raw_stream.clone()).collect();
         let sent_info = self.inner.document.doc_info.raw_stream.clone();
         let current = self.snapshot_save();
@@ -1046,7 +1069,110 @@ impl CollabCore {
         let back = self.snapshot_restore(current);
         self.snapshot_discard(current);
         back?;
-        Ok(DocumentCore::from_bytes(&raw?)?.document)
+        raw
+    }
+
+    /// 8단계 E2(docs/collab-stage8.md): 범위 표시가 붙은 state 를 읽고, 읽은 문서가 적용 전에서 그 범위만 바뀌었는지 본다.
+    /// 서버 정본의 옛 순서 "스냅샷 → [`Self::load_state`] → `check_range_hint`(스냅샷)" 와 같은 판정을 한 번에 한다(반환도 같다).
+    ///
+    /// 다른 점은 적용 전 쪽 E 를 만드는 때다. 옛 길은 S 를 설치한 뒤 스냅샷을 다시 설치해(문서 전체 다시 조판) 내보내고 지금
+    /// 문서로 되돌린다(또 다시 조판) — 큰 문서에서 확인 시간의 55%. 여기서는 S 를 설치하기 **전에** 지금 문서(적용 전 문서와 그
+    /// 조판 상태)에서 바로 내보낸다. 내보내기가 조판 상태를 읽으므로(표 높이·쪽 시작·관리 줄 캐시·다시 짠 표 — 업스트림
+    /// `export_hwp_native`) 구성상 같다고는 할 수 없다: 옛 길은 새로 설치해 조판한 상태, 이 길은 들고 있던 상태(직전 적재 뒤의
+    /// op 증분 조판 포함)를 쓴다. 그래서 두 길을 함께 계산하는 [`Self::load_state_hinted_compare`] 로 견준다(§기록 E2).
+    ///
+    /// 오류는 옛 길과 같이 나온다(S 를 읽지 못하면 그 오류). 판정이 거짓이어도 S 는 설치된 채다 — 옛 길처럼 부른 쪽이 묶음
+    /// 스냅샷으로 되돌린다.
+    pub fn load_state_hinted(&mut self, bytes: &[u8], range: &Value) -> Result<Value, HwpError> {
+        self.load_state_hinted_inner(bytes, range).map(|(verdict, _)| verdict)
+    }
+
+    /// [`Self::load_state_hinted`] 와 같고, 판정에 쓴 E 바이트(범위 표시 형식이 틀리면 None)를 함께 돌려준다.
+    fn load_state_hinted_inner(&mut self, bytes: &[u8], range: &Value) -> Result<(Value, Option<Vec<u8>>), HwpError> {
+        // 옛 길의 정본은 적재 전에 스냅샷을 뜨며 셀 서식의 미룬 세로 위치를 문서에 반영한다(`snapshot_save`) — 같게 한다
+        self.inner.flush_cell_format_vpos();
+        let raw = unpack_state(bytes)?;
+        let parsed = DocumentCore::from_bytes(&raw)?;
+        let hint = range_hint_parts(range);
+        let e = match hint {
+            Some(_) => Some(self.export_like_sent(&parsed.document, parsed.source_format)?),
+            None => None,
+        };
+        self.install_loaded(parsed);
+        let (Some((sec, lo, before, after)), Some(e)) = (hint, e) else {
+            return Ok((range_fail("범위 표시 형식".into()), None));
+        };
+        let base = DocumentCore::from_bytes(&e)?.document;
+        let verdict = match ot::undo_restore::compare_hint(&base, &self.inner.document, sec, lo, before, after) {
+            Ok(()) => json!({ "ok": true }),
+            Err(detail) => range_fail(detail),
+        };
+        Ok((verdict, Some(e)))
+    }
+
+    /// 적용 전 쪽 E: 지금 문서(설치 전)를, 읽은 S(`sent`)와 원본 바이트가 다른 구역·DocInfo 만 모델에서 쓰게 해 S 의 형식
+    /// 계열로 내보낸다 — [`Self::export_like_current`] 가 스냅샷을 설치해 하는 일과 같다(그쪽의 형식도 S 를 적재한 뒤의
+    /// `source_format` 이다). 비운 원본 바이트 캐시와 형식은 내보낸 뒤 되돌린다 — 지금 문서는 그대로다.
+    fn export_like_sent(&mut self, sent: &Document, format: crate::parser::FileFormat) -> Result<Vec<u8>, HwpError> {
+        let doc = &mut self.inner.document;
+        let mut taken = Vec::new();
+        for (i, section) in doc.sections.iter_mut().enumerate() {
+            if sent.sections.get(i).map(|s| s.raw_stream.as_ref()) != Some(section.raw_stream.as_ref()) {
+                taken.push((i, section.raw_stream.take()));
+            }
+        }
+        let info = (doc.doc_info.raw_stream != sent.doc_info.raw_stream).then(|| doc.doc_info.raw_stream.take());
+        let own_format = std::mem::replace(&mut self.inner.source_format, format);
+        let out = match format {
+            crate::parser::FileFormat::Hwpx => self.inner.export_hwpx_native(),
+            _ => self.inner.export_hwp_native(),
+        };
+        self.inner.source_format = own_format;
+        let doc = &mut self.inner.document;
+        for (i, raw) in taken {
+            doc.sections[i].raw_stream = raw;
+        }
+        if let Some(raw) = info {
+            doc.doc_info.raw_stream = raw;
+        }
+        out
+    }
+
+    /// 8단계 E2 비교 모드(시험·진단): 새 길([`Self::load_state_hinted`])과 옛 길(스냅샷 → 적재 → `check_range_hint`)을 모두
+    /// 계산해 E 바이트와 판정을 견준다. 판정은 옛 길의 것을 돌려주고 문서도 옛 길을 마친 상태로 둔다 — 옛 길과 같게 동작한다.
+    /// 반환에 `mismatch` 를 더한다: 없으면 null, E 가 다르면 "e", E 는 같은데 판정이 다르면 "verdict".
+    pub fn load_state_hinted_compare(&mut self, bytes: &[u8], range: &Value) -> Result<Value, HwpError> {
+        let pre = self.snapshot_save();
+        let res = self.load_state_hinted_compare_with(pre, bytes, range);
+        self.snapshot_discard(pre);
+        res
+    }
+
+    fn load_state_hinted_compare_with(&mut self, pre: u32, bytes: &[u8], range: &Value) -> Result<Value, HwpError> {
+        let (new_verdict, new_e) = self.load_state_hinted_inner(bytes, range)?;
+        // 여기부터 옛 길: 지금 문서는 S 를 적재한 문서다(`install_loaded` — `load_state` 와 같다)
+        let (old_verdict, old_e) = match range_hint_parts(range) {
+            None => (range_fail("범위 표시 형식".into()), None),
+            Some((sec, lo, before, after)) => {
+                let e = self.export_like_current(pre)?;
+                let base = DocumentCore::from_bytes(&e)?.document;
+                let verdict = match ot::undo_restore::compare_hint(&base, &self.inner.document, sec, lo, before, after) {
+                    Ok(()) => json!({ "ok": true }),
+                    Err(detail) => range_fail(detail),
+                };
+                (verdict, Some(e))
+            }
+        };
+        let mismatch = if new_e != old_e {
+            json!("e")
+        } else if new_verdict != old_verdict {
+            json!("verdict")
+        } else {
+            Value::Null
+        };
+        let mut out = old_verdict;
+        out["mismatch"] = mismatch;
+        Ok(out)
     }
 
     /// 6단계 S1(docs/collab-stage6.md): 받은 결과(state) 바이트 C 를 "바뀐 부분만 모델에서 다시 쓴" 바이트 S 로 바꾼다.

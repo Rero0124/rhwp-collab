@@ -648,7 +648,7 @@ impl CollabCore {
         if before == 0 || after == 0 {
             return Ok(fail("범위 표시 형식".into()));
         }
-        let base = self.reparsed_like_current(snapshot_id)?;
+        let base = self.reparsed_like_current_in(snapshot_id, Some(sec))?;
         Ok(match compare_hint(&base, &self.inner.document, sec, lo, before, after) {
             Ok(()) => json!({ "ok": true }),
             Err(detail) => fail(detail),

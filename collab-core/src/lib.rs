@@ -1042,19 +1042,38 @@ impl CollabCore {
     /// 바이트 그대로)가 스냅샷의 원본 바이트와 같은 구역·DocInfo 는 보낸 쪽도 원본 바이트를 다시 쓴 것이므로 원본 바이트를
     /// 그대로 쓰고, 다른 것은 모델에서 쓴다. 지금 문서는 (원본 바이트 캐시까지) 그대로 돌려 놓는다.
     fn reparsed_like_current(&mut self, snapshot_id: u32) -> Result<Document, HwpError> {
-        let raw = self.export_like_current(snapshot_id)?;
+        self.reparsed_like_current_in(snapshot_id, None)
+    }
+
+    /// [`Self::reparsed_like_current`] 에 범위 표시 구역을 준 것(범위 확인 — 8단계 E2-b, [`Self::keeps_managed_section`]).
+    pub(crate) fn reparsed_like_current_in(&mut self, snapshot_id: u32, range_section: Option<usize>) -> Result<Document, HwpError> {
+        let raw = self.export_like_current(snapshot_id, range_section)?;
         Ok(DocumentCore::from_bytes(&raw)?.document)
     }
 
-    /// [`Self::reparsed_like_current`] 의 내보내기 부분 — 다시 읽기 전 바이트(E). 8단계 E2 비교 모드가 새 길의 E 와 견준다.
-    fn export_like_current(&mut self, snapshot_id: u32) -> Result<Vec<u8>, HwpError> {
+    /// 8단계 E2-b: 적용 전 쪽 E 를 만들 때, S 와 원본 바이트가 달라도 캐시를 남길 구역인가 — 범위 표시 구역 밖의 rhwp 관리 구역
+    /// (`/RhwpLineSegTags` 가 인증한 원본 바이트가 있는 구역, 업스트림 `owns_section_line_cache`).
+    ///
+    /// 보낸 쪽 내보내기는 편집하지 않은 관리 구역의 칸 줄을 지금 메트릭으로 다시 재어 그 구역을 모델에서 쓴다(업스트림
+    /// `export_hwp_native` → `managed_line_cache_updates`, #9566 과 같은 뿌리). 그래서 S 의 그 구역은 정본의 원본 바이트와
+    /// 다르다. 여기서 캐시를 비우면 관리 구역이 아니게 되어 E 는 다시 재지 않고, 참인 범위 표시를 "범위 밖 구역 N 가 다름"으로
+    /// 거절한다. 남기면 E 의 그 구역도 같은 함수·같은 입력(같은 문단·스타일·dpi)으로 다시 잰 값이 되어 보낸 쪽 C 의 그 구역과
+    /// 같다. 보낸 쪽이 그 구역을 고쳤다면 그쪽 원본 바이트가 비어 다시 재지 않았으므로 E 와 달라 지금처럼 거절된다(맞는 판정).
+    /// 범위 표시 구역 자체와 `check_confined`(구역을 모름, None)는 전과 같다.
+    fn keeps_managed_section(&self, index: usize, range_section: Option<usize>) -> bool {
+        range_section.is_some_and(|sec| sec != index) && self.inner.owns_section_line_cache(index)
+    }
+
+    /// [`Self::reparsed_like_current_in`] 의 내보내기 부분 — 다시 읽기 전 바이트(E). 8단계 E2 비교 모드가 새 길의 E 와 견준다.
+    fn export_like_current(&mut self, snapshot_id: u32, range_section: Option<usize>) -> Result<Vec<u8>, HwpError> {
         let sent: Vec<Option<Vec<u8>>> = self.inner.document.sections.iter().map(|s| s.raw_stream.clone()).collect();
         let sent_info = self.inner.document.doc_info.raw_stream.clone();
         let current = self.snapshot_save();
         let raw = self.snapshot_restore(snapshot_id).and_then(|()| {
+            let keep: Vec<bool> = (0..self.inner.document.sections.len()).map(|i| self.keeps_managed_section(i, range_section)).collect();
             let doc = &mut self.inner.document;
             for (i, section) in doc.sections.iter_mut().enumerate() {
-                if sent.get(i).map(Option::as_ref) != Some(section.raw_stream.as_ref()) {
+                if sent.get(i).map(Option::as_ref) != Some(section.raw_stream.as_ref()) && !keep[i] {
                     section.raw_stream = None;
                 }
             }
@@ -1095,7 +1114,7 @@ impl CollabCore {
         let parsed = DocumentCore::from_bytes(&raw)?;
         let hint = range_hint_parts(range);
         let e = match hint {
-            Some(_) => Some(self.export_like_sent(&parsed.document, parsed.source_format)?),
+            Some((sec, ..)) => Some(self.export_like_sent(&parsed.document, parsed.source_format, Some(sec))?),
             None => None,
         };
         self.install_loaded(parsed);
@@ -1113,11 +1132,12 @@ impl CollabCore {
     /// 적용 전 쪽 E: 지금 문서(설치 전)를, 읽은 S(`sent`)와 원본 바이트가 다른 구역·DocInfo 만 모델에서 쓰게 해 S 의 형식
     /// 계열로 내보낸다 — [`Self::export_like_current`] 가 스냅샷을 설치해 하는 일과 같다(그쪽의 형식도 S 를 적재한 뒤의
     /// `source_format` 이다). 비운 원본 바이트 캐시와 형식은 내보낸 뒤 되돌린다 — 지금 문서는 그대로다.
-    fn export_like_sent(&mut self, sent: &Document, format: crate::parser::FileFormat) -> Result<Vec<u8>, HwpError> {
+    fn export_like_sent(&mut self, sent: &Document, format: crate::parser::FileFormat, range_section: Option<usize>) -> Result<Vec<u8>, HwpError> {
+        let keep: Vec<bool> = (0..self.inner.document.sections.len()).map(|i| self.keeps_managed_section(i, range_section)).collect();
         let doc = &mut self.inner.document;
         let mut taken = Vec::new();
         for (i, section) in doc.sections.iter_mut().enumerate() {
-            if sent.sections.get(i).map(|s| s.raw_stream.as_ref()) != Some(section.raw_stream.as_ref()) {
+            if sent.sections.get(i).map(|s| s.raw_stream.as_ref()) != Some(section.raw_stream.as_ref()) && !keep[i] {
                 taken.push((i, section.raw_stream.take()));
             }
         }
@@ -1154,7 +1174,7 @@ impl CollabCore {
         let (old_verdict, old_e) = match range_hint_parts(range) {
             None => (range_fail("범위 표시 형식".into()), None),
             Some((sec, lo, before, after)) => {
-                let e = self.export_like_current(pre)?;
+                let e = self.export_like_current(pre, Some(sec))?;
                 let base = DocumentCore::from_bytes(&e)?.document;
                 let verdict = match ot::undo_restore::compare_hint(&base, &self.inner.document, sec, lo, before, after) {
                     Ok(()) => json!({ "ok": true }),

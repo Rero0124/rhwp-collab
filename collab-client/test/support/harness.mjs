@@ -242,6 +242,8 @@ export class Server {
     this.rangeCheck = options.rangeCheck ?? 'live';
     if (!['live', 'reload', 'compare'].includes(this.rangeCheck)) throw new Error(`rangeCheck 는 live | reload | compare 중 하나다 (지금 ${this.rangeCheck})`);
     this.rangeMismatches = 0;
+    /** 거절한 범위 표시와 그 까닭(앞 20 개 — 실패한 시드의 결과에만 싣는다) */
+    this.rangeRejectDetails = [];
     this.rangeMismatchDetails = [];
     this.generations = 0;
     this.restarts = 0;
@@ -320,6 +322,7 @@ export class Server {
                 const v = this.loadHinted(doc, engine, e);
                 if (v.ok !== true) {
                   this.rangeRejects += 1;
+                  if (this.rangeRejectDetails.length < 20) this.rangeRejectDetails.push({ range: e.range, detail: v.detail });
                   throw new Error(`range: ${v.detail}`);
                 }
                 continue;

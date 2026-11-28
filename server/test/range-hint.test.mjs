@@ -50,9 +50,9 @@ before(async () => {
 });
 after(async () => { await server?.close(); for (const d of dirs) rmSync(d, { recursive: true, force: true }); });
 
-async function makeRoom() {
+async function makeRoom(body = DOC) {
   const res = await fetch(`http://127.0.0.1:${server.port}/rooms`, {
-    method: 'POST', body: DOC, headers: { authorization: `Bearer ${auth.issue({ sub: 'admin', room: '*', scope: 'create', exp: now() + 600 })}` },
+    method: 'POST', body, headers: { authorization: `Bearer ${auth.issue({ sub: 'admin', room: '*', scope: 'create', exp: now() + 600 })}` },
   });
   assert.equal(res.status, 201);
   return res.json();
@@ -158,7 +158,7 @@ async function falseHint() {
 
 test('거짓 범위 표시를 단 원시 클라이언트: invalid range, seq 그대로, 방송 없음', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, falseHint);
 
-test('8단계 E2: COLLAB_RANGE_CHECK=reload(옛 길)에서도 참인 표시는 지나고 거짓 표시는 range 로 거절한다', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, async () => {
+test('8단계 E2: COLLAB_RANGE_CHECK=reload(옛 길)에서도 참인 표시는 지나고 거짓 표시는 range 로 거절한다(E2-b 관리 구역 흐름 포함)', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, async () => {
   // 위 두 시험은 기본(live — 적재와 확인을 한 번에)으로 돈다. 문제가 보일 때 되돌릴 옛 길도 같은 결과를 내야 한다
   const live = server;
   const dir = mkdtempSync(path.join(tmpdir(), 'cc-rhwp-u3-reload-'));
@@ -168,6 +168,7 @@ test('8단계 E2: COLLAB_RANGE_CHECK=reload(옛 길)에서도 참인 표시는 �
   try {
     await trueHint();
     await falseHint();
+    await managedSectionFlow();
   } finally {
     await server.close();
     server = live;
@@ -177,6 +178,46 @@ test('8단계 E2: COLLAB_RANGE_CHECK=reload(옛 길)에서도 참인 표시는 �
 test('8단계 E2: COLLAB_RANGE_CHECK 에 모르는 값이면 서버가 뜨지 않는다', () => {
   assert.throws(() => startServer({ port: 0, log: () => {}, delayMs: 0, auth, rangeCheck: 'fast' }), /COLLAB_RANGE_CHECK/);
 });
+
+/** 8단계 E2-b 흐름 — 지금 `server` 에서 */
+async function managedSectionFlow() {
+  // multi-table-001(업스트림 샘플, 읽기만)의 구역 0 을 문단 16 에서 나눠 rhwp 로 저장한 문서: 두 구역 모두 rhwp 관리 구역이고 한/글
+  // 칸 줄 값이 남아, 보낸 쪽 내보내기는 편집하지 않은 구역도 칸 줄을 다시 잰다. 고치기 전 정본은 구역 0 의 참인 범위 표시를
+  // "범위 밖 구역 1 가 다름"으로 거절했다(invalid range → 보낸 사람 재동기화, 편집이 사라짐).
+  const seed = new wasm.HwpDocument(readFileSync(new URL('../../upstream/rhwp/samples/multi-table-001.hwp', import.meta.url)));
+  seed.splitSection(0, 16, 0);
+  const body = gunzipSync(Buffer.from(seed.collabExportState()));
+  seed.free();
+  const { room } = await makeRoom(body);
+  const W = await client(room, 'W');
+  const E = await client(room, 'E');
+  const RUBY = JSON.stringify({ mainText: '漢', rubyText: '한', below: false, styleId: null });
+  for (const sec of [0, 1, 0]) {
+    const d = E.doc;
+    let p = 0;
+    while (p < d.getParagraphCount(sec) - 1 && d.getParagraphLength(sec, p) <= 2) p += 1;
+    const pre = d.collabSnapshotSave();
+    d.insertRuby(sec, p, 0, RUBY);
+    const hint = JSON.parse(d.collabStateRangeHint(pre));
+    d.collabSnapshotDiscard(pre);
+    if (typeof hint.recipe === 'number') d.collabUndoRecipeDiscard(hint.recipe);
+    assert.equal(hint.range?.section, sec, `보낸 쪽이 구역 ${sec} 의 범위 표시를 붙인다: ${JSON.stringify(hint)}`);
+    const data = Buffer.from(d.collabExportState()).toString('base64');
+    const ack = await E.ops([{ kind: 'state', data, range: hint.range }]);
+    assert.equal(ack.type, 'ops', `구역 ${sec}: ${JSON.stringify(ack).slice(0, 200)}`);
+    assert.deepEqual(ack.entries[0].range, hint.range);
+    const got = await W.next();
+    assert.deepEqual(got.entries[0].range, hint.range, '방송에 범위 표시');
+    W.apply(got);
+    W.seq = got.seq;
+  }
+  const canon = await canonicalDigest(room);
+  assert.equal(W.doc.collabDigest(), canon);
+  assert.equal(E.doc.collabDigest(), canon);
+  W.close(); E.close();
+}
+
+test('8단계 E2-b: rhwp 관리 구역이 있는 문서에서 다른 구역의 범위 표시 state 가 통과한다(구역 0 → 구역 1 → 구역 0)', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, managedSectionFlow);
 
 test('범위 표시 모양이 틀리면(다른 키·0 문단) 형식 오류로 거절', async () => {
   const { room } = await makeRoom();

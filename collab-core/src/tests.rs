@@ -1825,16 +1825,17 @@ fn layout_check_catches_the_line_cache_marker_relayout_s2_does_not_see() {
 /// E2: 적용 전 쪽 E 를 내보낼 때 조판 상태가 실린 자리 수 — [표 높이 키움, 쪽 시작 밀림, 관리 줄 캐시, 다시 짠 표].
 /// 업스트림 `export_hwp_native` 가 읽는 네 가지다. 쪽 시작·다시 짠 표는 지금 정본에서 바로 보고, 표 높이·관리 줄 캐시는 같은
 /// 캐시 비우기로 모델만 쓴 바이트와 E 를 다시 읽어 견준다(표 높이는 표 개체 높이, 관리 줄 캐시는 원본 바이트를 그대로 쓰는
-/// 구역의 칸 줄 정보).
-fn e2_layout_inputs(canon: &mut CollabCore, sent: &DocumentCore) -> [usize; 4] {
+/// 구역의 칸 줄 정보). `range_section` 은 범위 표시 구역이다(E2-b — 그 밖의 rhwp 관리 구역은 원본 바이트를 남긴다).
+fn e2_layout_inputs(canon: &mut CollabCore, sent: &DocumentCore, range_section: usize) -> [usize; 4] {
     use crate::model::control::Control;
     let page_starts = canon.inner.shifted_page_starts().len();
     let reflowed = usize::from(!canon.inner.render_normalization.text_reflowed_tables.is_empty());
-    let e = canon.export_like_sent(&sent.document, sent.source_format).unwrap();
+    let keep: Vec<bool> = (0..canon.inner.document.sections.len()).map(|i| canon.keeps_managed_section(i, Some(range_section))).collect();
+    let e = canon.export_like_sent(&sent.document, sent.source_format, Some(range_section)).unwrap();
     let mut plain = canon.inner.document.clone();
     let mut kept = Vec::new();
     for (i, s) in plain.sections.iter_mut().enumerate() {
-        if sent.document.sections.get(i).map(|x| x.raw_stream.as_ref()) != Some(s.raw_stream.as_ref()) {
+        if sent.document.sections.get(i).map(|x| x.raw_stream.as_ref()) != Some(s.raw_stream.as_ref()) && !keep[i] {
             s.raw_stream = None;
         } else {
             kept.push(i);
@@ -1896,7 +1897,7 @@ fn e2_case(name: &str, room: &[u8], ops: &dyn Fn(&mut DocumentCore)) -> ([usize;
     let mut canon = open();
     let s = canon.rewrite_state(&c_bytes).unwrap();
     let parsed = DocumentCore::from_bytes(&unpack_state(&s).unwrap()).unwrap();
-    let inputs = e2_layout_inputs(&mut canon, &parsed);
+    let inputs = e2_layout_inputs(&mut canon, &parsed, 0);
     let mut truth_v = canon.load_state_hinted_compare(&s, &truth).unwrap();
     assert_eq!(truth_v["mismatch"], Value::Null, "{name} 참인 표시: {truth_v}");
     truth_v.as_object_mut().unwrap().remove("mismatch");
@@ -1975,8 +1976,8 @@ fn load_state_hinted_matches_the_reload_path_where_layout_reaches_the_export() {
         g4(d);
     }));
     // 구역을 둘로 나눠 rhwp 가 쓴 뒤 다시 연 문서: 구역 1(표가 있는 쪽, 편집하지 않음)은 rhwp 관리 구역이라 내보낼 때마다 칸 줄을
-    // 지금 메트릭으로 다시 잰다(관리 줄 캐시, 업스트림 #8939). 구역 0 에 글 문단이 하나뿐이라 먼저 둘로 나눠 글 문단 셋을 만든다
-    // (앞 op 가 다섯).
+    // 지금 메트릭으로 다시 잰다(관리 줄 캐시, 업스트림 #9566 과 같은 뿌리). 구역 0 에 글 문단이 하나뿐이라 먼저 둘로 나눠 글 문단
+    // 셋을 만든다(앞 op 가 다섯).
     let room = e2_all_sections_from_model(&sample("samples/multi-table-001.hwp"), Some(16));
     let split = |d: &mut DocumentCore| {
         let p = e2_text_paras(d, 0)[0];
@@ -1984,15 +1985,14 @@ fn load_state_hinted_matches_the_reload_path_where_layout_reaches_the_export() {
         d.split_paragraph_native(0, p + 1, 4, None).unwrap();
         body(d, 3);
     };
-    let (managed_case, managed_verdict) = e2_case("multi-table-001 두 구역 관리 줄 캐시", &room, &split);
-    add((managed_case, managed_verdict.clone()));
+    add(e2_case("multi-table-001 두 구역 관리 줄 캐시", &room, &split));
     eprintln!("E2 합계 [표 높이, 쪽 시작, 관리 줄 캐시, 다시 짠 표] = {seen:?}, 참인 표시 판정 {verdicts:?}");
-    for (what, i) in [("표 높이", 0), ("쪽 시작", 1), ("다시 짠 표", 3)] {
-        assert!(seen[i] > 0, "조판 상태 {what} 가 실린 사례가 없다 — 비교 문서를 더한다");
+    for (what, n) in ["표 높이", "쪽 시작", "관리 줄 캐시", "다시 짠 표"].iter().zip(seen) {
+        assert!(n > 0, "조판 상태 {what} 가 실린 사례가 없다 — 비교 문서를 더한다");
     }
-    // 관리 줄 캐시는 정상 흐름의 E 에 실릴 수 없다: 보낸 쪽 내보내기가 그 구역을 다시 재면 S 의 그 구역 원본 바이트가 정본과
-    // 달라지고, E 는 그 구역의 캐시를 비워 모델에서 쓴다(관리 구역이 아니게 된다 — 원본 바이트가 있어야 관리 구역). 이 사례가 그
-    // 경우다: 보낸 쪽 C 의 구역 1 이 방 문서와 다르고, E 에는 관리 줄 캐시가 실리지 않았다.
+    // 마지막 사례에서 보낸 쪽 내보내기는 편집하지 않은 관리 구역 1 을 다시 쟀다(S 의 구역 1 이 방 문서와 다르다). E2-b 부터 정본의
+    // E 도 그 구역의 원본 바이트를 남겨 같게 다시 재므로(관리 줄 캐시가 E 에 실린다) 참인 표시가 통과한다 — 고치기 전에는 두 길
+    // 모두 "범위 밖 구역 1 가 다름"으로 거절했다(§기록 E2).
     let c_sec1 = {
         let mut sender = CollabCore::new(DocumentCore::from_bytes(&room).unwrap());
         split(&mut sender.inner);
@@ -2002,11 +2002,123 @@ fn load_state_hinted_matches_the_reload_path_where_layout_reaches_the_export() {
     };
     let room_sec1 = DocumentCore::from_bytes(&room).unwrap().document.sections[1].raw_stream.clone();
     assert_ne!(c_sec1, room_sec1, "보낸 쪽 내보내기가 편집하지 않은 관리 구역 1 을 다시 쟀다");
-    assert_eq!(managed_case[2], 0);
-    // 그 결과 두 길 모두 참인 표시를 "범위 밖 구역 1 가 다름"으로 거절한다 — 옛 길부터 있던 결함(§기록 E2, 따로 고친다).
-    // 이 시험은 두 길이 같은지만 본다(e2_case). 고치면 이 판정이 ok 가 된다.
-    eprintln!("E2 관리 구역 사례의 참인 표시 판정(두 길 같음): {managed_verdict}");
-    for v in &verdicts[..4] {
+    for v in &verdicts {
         assert_eq!(v, &json!({ "ok": true }));
     }
+}
+
+// ── 8단계 E2-b: rhwp 관리 구역이 있을 때 다른 구역의 범위 표시 ───────────────────────────────────────
+
+/// E2-b 시험 문서: multi-table-001(업스트림 샘플, 읽기만)을 문단 16 에서 두 구역으로 나눠 rhwp 로 저장하고 `/RhwpLineSegTags`
+/// 표지만 뺀 바이트 — 한/글이 저장한 칸 줄 값이 남은, 관리 구역이 없는 두 구역 문서(한/글 원본과 같은 처지). 저장소에 두지 않는다.
+fn e2b_hancom_two_sections() -> Vec<u8> {
+    let gen2 = e2_all_sections_from_model(&sample("samples/multi-table-001.hwp"), Some(16));
+    let mut d = DocumentCore::from_bytes(&gen2).unwrap();
+    d.document.extra_streams.retain(|(path, _)| path != crate::model::line_seg_tags::HWP_STREAM);
+    let out = d.export_hwp_native().unwrap();
+    let back = DocumentCore::from_bytes(&out).unwrap();
+    assert_eq!(back.document.sections.len(), 2);
+    assert!((0..2).all(|i| !back.owns_section_line_cache(i)), "표지를 뺀 문서에는 관리 구역이 없어야 한다");
+    out
+}
+
+/// 보낸 쪽 한 걸음: 자체 스냅샷 → 편집 → 자기 범위 표시(엔진이 붙이는 것, `state_range_hint`) → 내보내기 C. 정본: S = rewrite(C)
+/// → 적재·확인(두 길을 함께 계산). 보낸 쪽도 S 를 읽는다(모든 참여자가 S 를 읽는다). (보낸 쪽의 표시 결과, 정본 판정, C)
+fn e2b_step(sender: &mut CollabCore, canon: &mut CollabCore, edit: &dyn Fn(&mut DocumentCore)) -> (Value, Value, Vec<u8>) {
+    let pre = sender.snapshot_save();
+    edit(&mut sender.inner);
+    let hint = sender.state_range_hint(pre, None).unwrap();
+    sender.snapshot_discard(pre);
+    if let Some(r) = hint["recipe"].as_u64() {
+        ot::undo_restore::recipe_discard(r as u32);
+    }
+    let c = sender.export_state().unwrap();
+    let s = canon.rewrite_state(&c).unwrap();
+    let range = hint.get("range").cloned().unwrap_or(Value::Null);
+    let verdict = canon.load_state_hinted_compare(&s, &range).unwrap();
+    sender.load_state(&s).unwrap();
+    (hint, verdict, c)
+}
+
+/// 구역 sec 에서 처음으로 글을 넣을 수 있는 문단(개체 없는 글 문단, 없으면 칸 하나를 품은 표 문단의 첫 칸)에 글자를 넣는다
+fn e2b_edit_in(sec: usize, text: &'static str) -> impl Fn(&mut DocumentCore) {
+    move |d: &mut DocumentCore| {
+        use crate::model::control::Control;
+        if let Some(&p) = e2_text_paras(d, sec).first() {
+            d.insert_text_native(sec, p, 0, text).unwrap();
+            return;
+        }
+        let (p, ci) = d.document.sections[sec].paragraphs.iter().enumerate()
+            .find_map(|(p, para)| para.controls.iter().position(|c| matches!(c, Control::Table(_))).map(|ci| (p, ci)))
+            .expect("표");
+        d.insert_text_in_cell_native(sec, p, ci, 0, 0, 0, text).unwrap();
+    }
+}
+
+#[test]
+fn range_state_in_another_section_passes_after_a_section_became_rhwp_managed() {
+    // 한/글 두 구역 문서에서 구역 1 에 범위 state 를 한 번 보내면 S 의 구역 1 은 rhwp 가 모델에서 쓴 구역(표지)이 되어, 그 뒤로는
+    // 편집하지 않아도 내보낼 때마다 칸 줄을 다시 잰다. 그다음 구역 0 의 범위 state 는 보낸 쪽 C 의 구역 1 이 정본과 다르다.
+    // 고치기 전에는 정본이 이것을 "범위 밖 구역 1 가 다름"으로 거절했다(보낸 사람은 재동기화 — 편집이 사라진다).
+    let room = e2b_hancom_two_sections();
+    let open = || {
+        let mut c = CollabCore::new(DocumentCore::from_bytes(&room).unwrap());
+        c.track_raw_seen();
+        c
+    };
+    let (mut canon, mut sender) = (open(), open());
+    let (h1, v1, _) = e2b_step(&mut sender, &mut canon, &e2b_edit_in(1, "구역1"));
+    assert_eq!(h1["range"]["section"], json!(1), "보낸 쪽이 구역 1 의 범위 표시를 붙였다: {h1}");
+    assert_eq!((v1["ok"].clone(), v1["mismatch"].clone()), (json!(true), Value::Null), "{v1}");
+    assert!(canon.owns_section_line_cache(1), "S 를 읽은 정본의 구역 1 은 rhwp 관리 구역");
+    let before_raw1 = canon.document.sections[1].raw_stream.clone();
+    let (h2, v2, c2) = e2b_step(&mut sender, &mut canon, &e2b_edit_in(0, "구역0"));
+    assert_eq!(h2["range"]["section"], json!(0), "보낸 쪽이 구역 0 의 범위 표시를 붙였다(자체 확인에서 떨어지지 않음): {h2}");
+    let c2_raw1 = DocumentCore::from_bytes(&unpack_state(&c2).unwrap()).unwrap().document.sections[1].raw_stream.clone();
+    assert_ne!(c2_raw1, before_raw1, "보낸 쪽 C 가 편집하지 않은 관리 구역 1 을 다시 쟀다(이 시험이 그 경우를 지난다)");
+    assert_eq!((v2["ok"].clone(), v2["mismatch"].clone()), (json!(true), Value::Null), "구역 0 의 참인 범위 표시: {v2}");
+    assert_eq!(canon.digest(), sender.digest());
+    // 한 번 더 같은 구역 0, 그리고 다시 구역 1
+    let (_, v3, _) = e2b_step(&mut sender, &mut canon, &e2b_edit_in(0, "또0"));
+    let (_, v4, _) = e2b_step(&mut sender, &mut canon, &e2b_edit_in(1, "또1"));
+    assert_eq!((v3["ok"].clone(), v4["ok"].clone()), (json!(true), json!(true)), "{v3} {v4}");
+    assert_eq!((v3["mismatch"].clone(), v4["mismatch"].clone()), (Value::Null, Value::Null));
+    assert_eq!(canon.digest(), sender.digest());
+
+    // 거짓 표시: 같은 앞 상태에서 구역 0 을 고치며 범위 밖 관리 구역 1 도 몰래 고치고 "구역 0 만"이라고 표시 → 거절(두 길 같음)
+    let (mut canon2, mut sender2) = (open(), open());
+    e2b_step(&mut sender2, &mut canon2, &e2b_edit_in(1, "구역1"));
+    let pre = sender2.snapshot_save();
+    e2b_edit_in(0, "구역0")(&mut sender2.inner);
+    let truth = sender2.state_range_hint(pre, None).unwrap();
+    if let Some(r) = truth["recipe"].as_u64() {
+        ot::undo_restore::recipe_discard(r as u32);
+    }
+    sender2.snapshot_discard(pre);
+    e2b_edit_in(1, "몰래")(&mut sender2.inner);
+    let s = canon2.rewrite_state(&sender2.export_state().unwrap()).unwrap();
+    let v = canon2.load_state_hinted_compare(&s, &truth["range"]).unwrap();
+    assert_eq!((v["ok"].clone(), v["mismatch"].clone()), (json!(false), Value::Null), "범위 밖 관리 구역을 몰래 고친 state: {v}");
+}
+
+#[test]
+fn confined_form_edit_passes_in_a_document_with_an_rhwp_managed_section() {
+    // D4(좁은 권한 판정)는 이 결함에 닿지 않는다: 좁은 권한 묶음은 state 를 보낼 수 없고(서버 문), check_confined 는 묶음 안에
+    // state 적재가 있을 때만 내보내 다시 읽는다 — op 묶음은 스냅샷과 지금 문서를 바로 견준다. 관리 구역 1 이 있는 문서에서
+    // 구역 0 의 누름틀을 채우는 양식 편집이 통과하는지로 그 결론을 고정한다.
+    let room = {
+        let mut d = DocumentCore::from_bytes(&e2b_hancom_two_sections()).unwrap();
+        let p = e2_text_paras(&d, 0)[0];
+        let len = d.document.sections[0].paragraphs[p].text.chars().count();
+        d.insert_click_here_field_at(0, p, len, "이름", "", "name", true).unwrap();
+        for s in d.document.sections.iter_mut() {
+            s.raw_stream = None;
+        }
+        d.export_hwp_native().unwrap()
+    };
+    let mut c = CollabCore::new(DocumentCore::from_bytes(&room).unwrap());
+    assert!(c.owns_section_line_cache(1), "구역 1 은 rhwp 관리 구역");
+    let id = field_id_in(&c.document.sections[0].paragraphs);
+    let v = confined(&mut c, "form", |c| { c.set_field_value_by_id(id, "홍길동").unwrap(); });
+    assert!(passes(&v), "관리 구역이 있는 문서의 누름틀 채우기: {v}");
 }

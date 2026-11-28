@@ -16,6 +16,9 @@
 // --range-check live|reload|compare  8단계 E2: 정본의 범위 표시 확인 방식. live(기본, 서버와 같다: 적재와 확인을 한 번에),
 //                reload(옛 길), compare(두 길을 모두 계산해 적용 전 쪽 E 바이트와 판정을 견준다 — 불일치는 실패,
 //                요약 stateHints.rangeMismatches).
+// --base <파일> [--base-split N]  8단계 E2-b: 기준 문서를 파일로(한/글 샘플). --base-split 이면 구역 0 을 문단 N 에서 나눠
+//                rhwp 로 저장한 것 — 뒤 구역이 편집 없이도 내보낼 때 칸 줄을 다시 재는 rhwp 관리 구역이 된다(상시 회귀:
+//                --base upstream/rhwp/samples/multi-table-001.hwp --base-split 16 --rewrite-state --range-undo --verify-fast).
 // --realistic    R9 현실 조건: 시간 축 위에서 사람 속도(클라이언트마다 초당 약 5타, 서식·구조 드물게),
 //                편도 50ms(왕복 100ms), 입력 묶음 전송. 분류별 충돌률을 낸다.
 //
@@ -25,6 +28,7 @@
 // 끝에서 모두 조용해지면: 모든 클라이언트 digest 동일 + 서버 로그를 새 문서에 재생한 digest 와 동일.
 // 실패하면 시드를 출력하고 종료 코드 1.
 import { gunzipSync } from 'node:zlib';
+import { readFileSync } from 'node:fs';
 import { loadWasm, blankBytes, paragraphs, Client, Server } from './support/harness.mjs';
 import { classify } from '../src/engine/classify.ts';
 import { CollabUndo } from '../src/undo.ts';
@@ -43,6 +47,9 @@ const flag = (name) => process.argv.includes(`--${name}`);
 /** 8단계 E2: 정본의 범위 표시 확인 방식 live(기본) | reload(옛 길) | compare(두 길의 E 바이트·판정을 견줌, 불일치는 실패) */
 const RANGE_CHECK = (() => { const i = process.argv.indexOf('--range-check'); return i >= 0 ? process.argv[i + 1] : 'live'; })();
 const COMPARE = RANGE_CHECK === 'compare';
+/** 8단계 E2-b: `--base <파일>` 기준 문서, `--base-split <문단>` 그 문서의 구역 0 을 나눔(fileBaseBytes) */
+const BASE_FILE = (() => { const i = process.argv.indexOf('--base'); return i >= 0 ? process.argv[i + 1] : null; })();
+const BASE_SPLIT = arg('base-split', null);
 const MIX = (() => { const i = process.argv.indexOf('--mix'); return i >= 0 ? process.argv[i + 1] : 'all'; })();
 const VERIFY_FAST = flag('verify-fast');
 const FAST = !flag('no-fast');
@@ -698,6 +705,7 @@ function finish(seed, server, clients, made, edits) {
       reasons: clients.reduce((o, c) => { for (const [k, v] of Object.entries(c.engine.stateHints.reasons)) o[k] = (o[k] ?? 0) + v; return o; }, {}),
       rangeChecks: server.rangeChecks, rangeRejects: server.rangeRejects,
       ...(COMPARE ? { rangeMismatches: server.rangeMismatches, rangeMismatchDetails: server.rangeMismatchDetails } : {}),
+      ...(server.rangeRejects ? { rangeRejectDetails: server.rangeRejectDetails } : {}),
     },
     ...(RANGE_UNDO ? { range: { ...rangeStatsOf(server), recipesLeft } } : {}),
     ...(S3 ? { s3: { canon: canon?.slice(0, 10), generations: server.generations, newcomers: clients.length - CLIENTS, restarts: server.restarts, invalids: server.invalids,
@@ -708,6 +716,19 @@ function finish(seed, server, clients, made, edits) {
 }
 
 /** 플러그인처럼: 첫 참여자가 자기 문서를 내보내 그 바이트로 다시 연다(모두 같은 파싱 결과에서 출발). */
+/**
+ * 8단계 E2-b: 기준 문서를 파일로(한/글 샘플 등 — 빈 문서에서는 걸리지 않는 결함을 잡는다). `--base-split N` 이면 구역 0 을
+ * 문단 N 에서 나눠 rhwp 로 저장한 것을 쓴다: 두 구역 모두 모델에서 쓰여 rhwp 관리 구역(`/RhwpLineSegTags`)이 되고, 한/글이
+ * 저장한 칸 줄 값이 남는다 — 편집하지 않은 관리 구역도 내보낼 때마다 칸 줄을 다시 잰다(업스트림 #9566 과 같은 뿌리).
+ */
+function fileBaseBytes(m) {
+  const d = new m.HwpDocument(readFileSync(BASE_FILE));
+  if (BASE_SPLIT !== null) d.splitSection(0, BASE_SPLIT, 0);
+  const out = gunzipSync(d.collabExportState());
+  d.free();
+  return out;
+}
+
 const normalized = (m, bytes) => {
   const d = new m.HwpDocument(bytes);
   const out = gunzipSync(d.collabExportState());
@@ -781,7 +802,7 @@ async function runSeed(seed, base) {
 
 const t0 = Date.now();
 const m = await loadWasm();
-const base = (() => { const b = MIX === 'tn' ? tableBaseBytes(m) : blankBytes(); return S3 ? normalized(m, b) : b; })();
+const base = (() => { const b = BASE_FILE ? fileBaseBytes(m) : MIX === 'tn' ? tableBaseBytes(m) : blankBytes(); return S3 ? normalized(m, b) : b; })();
 const total = { seeds: 0, failed: [], edits: 0, made: {}, dropped: 0, droppedByClass: {}, reasons: {}, dropPairs: {},
   fast: { fast: 0, slow: 0, fallback: 0, blocks: {}, fastMs: 0, slowMs: 0 }, mismatches: [], mismatchSeeds: [],
   s3: { generations: 0, newcomers: 0, restarts: 0, invalids: 0, catchups: 0, welcomes: 0 }, rewrite: { rewrites: 0, replacedAcks: 0 }, range: {},

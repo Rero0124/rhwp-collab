@@ -645,6 +645,10 @@ enum Conc {
     Text,
     Neutral,
     Structural,
+    /// 8단계 E1: DocInfo 목록에 항목을 찾거나 덧붙이기만 하는 기록(글머리표·번호·스타일·글꼴 만들기). 문단을 건드리지 않아
+    /// 어떤 편집과도 겹치지 않고 위치를 옮기지 않는다. 덧붙인 번호는 순서에 따라 달라지므로 빠른 경로는 막고(되감기로
+    /// 같은 순서에 다시 얹는다), 그 번호를 인자에 담은 뒤 기록은 되감기 재적용 때 번호를 다시 매긴다([`renum`]).
+    Append,
 }
 
 /// 기록 하나와 그 분류.
@@ -731,6 +735,18 @@ fn foot_of(rec: &Value, info: &Value, a: &[Value], section: Option<usize>) -> Op
     Some(Foot { sec, anchor: num(a, pi)?, control, pd, para_arg: Some(pi), span: None })
 }
 
+/// 8단계 E1: `appendUnless: {arg, key}` — 그 JSON 인자에 `key` 가 있으면 덧붙이기가 아니다(예: `createStyle` 의
+/// `index` 는 목록 가운데에 끼워 뒤 스타일 번호를 민다) → 구조 연산으로 본다.
+fn append_guarded(info: &Value, a: &[Value]) -> bool {
+    let Some(g) = info.get("appendUnless") else { return false };
+    let (Some(i), Some(key)) = (g.get("arg").and_then(Value::as_u64), g.get("key").and_then(Value::as_str)) else { return true };
+    match a.get(i as usize) {
+        Some(Value::String(s)) => serde_json::from_str::<Value>(s).map_or(true, |v| v.get(key).is_some_and(|x| !x.is_null())),
+        Some(Value::Null) | None => false,
+        Some(_) => true,
+    }
+}
+
 fn classify(rec: &Value, catalog: &Value) -> Rec {
     let state = rec.get("kind").and_then(Value::as_str) != Some("op");
     let m = rec.get("m").and_then(Value::as_str).unwrap_or("");
@@ -755,6 +771,7 @@ fn classify(rec: &Value, catalog: &Value) -> Rec {
     let mut conc = match info.get("conc").and_then(Value::as_str) {
         Some("text") => Conc::Text,
         Some("neutral") => Conc::Neutral,
+        Some("append") if !append_guarded(&info, &a) => Conc::Append,
         Some(_) => Conc::Structural,
         // 분류표 조각에 없는 이름: 보정이 만든 텍스트 기록일 수 있다(`emit_text` 는 deleteRange 를 쪼개 deleteText 를
         // 내는 등 입력에 없던 이름을 낸다). 텍스트 연산으로 읽히면 텍스트, 아니면 안전하게 구조.
@@ -867,6 +884,7 @@ fn touches(x: &Rec) -> Vec<Touch> {
         }];
     }
     match (x.conc, &x.text) {
+        (Conc::Append, _) => vec![],
         (Conc::Text, Some(t)) => match t.space() {
             Space::Cell { hosts, chain, .. } => vec![Touch::Control { para: hosts[0], ci: chain[0].0 }],
             Space::Body { .. } => vec![match t {
@@ -1029,6 +1047,10 @@ fn transform_any(x: &Rec, y: &Rec, side: Side, catalog: &Value) -> Result<Vec<Re
     if x.state || y.state {
         return conflict("결과 전송(state) 기록과 겹침");
     }
+    // 8단계 E1: DocInfo 덧붙이기는 문단을 건드리지 않는다 — 그대로 지나가고 상대도 옮기지 않는다
+    if x.conc == Conc::Append || y.conc == Conc::Append {
+        return Ok(vec![x.clone()]);
+    }
     if !same_scope(x.section, y.section) {
         return Ok(vec![x.clone()]);
     }
@@ -1101,7 +1123,8 @@ fn inverse(p: &Rec) -> Option<Vec<Rec>> {
         return None;
     }
     match p.conc {
-        Conc::Neutral => Some(vec![]),
+        // 8단계 E1: 덧붙인 항목은 버려도 남긴다(지우면 남이 그사이 그 번호를 가리켰을 때 깨지고 뒤 번호가 밀린다)
+        Conc::Neutral | Conc::Append => Some(vec![]),
         Conc::Structural => p.foot.as_ref().map(|f| {
             vec![Rec { json: Value::Null, conc: Conc::Structural, state: false, section: Some(f.sec), text: None, roles: vec![], foot: Some(f.inverse()) }]
         }),
@@ -1140,8 +1163,16 @@ fn fast_block<T>(why: &str) -> Result<T, Conflict> {
 /// R11: 기록이 고치는 본문 문단 범위(그 기록이 만들어진 상태의 번호). 셀 연산은 표를 품은 본문 문단.
 /// neutral 은 역할(para·anchor·range)의 문단. 문단을 특정할 수 없으면 `None`(문서·구역 전체로 본다).
 /// 문단 수를 바꾸는 연산(나눔·합침·여러 문단 삭제)과 셀 연산은 뒤 문단 전체로 본다(`usize::MAX` 까지) —
-/// 아래 `fast_check_disjoint` 참고.
+/// 아래 `fast_check_disjoint` 참고. 8단계 E8: 문단 높이를 바꾼 기록(`meta.shift`, 기록하는 쪽이 잰다 — [`extent`])도
+/// 뒤 문단 전체로 본다.
 fn touched_paras(rec: &Rec) -> Option<(usize, usize, usize)> {
+    let (sec, a, b) = touched_paras_own(rec)?;
+    let shift = rec.json.get("meta").and_then(|m| m.get("shift")).and_then(Value::as_bool) == Some(true);
+    Some((sec, a, if shift { usize::MAX } else { b }))
+}
+
+/// 기록 자체가 고치는 문단(높이 변화를 보지 않음) — [`extent`] 가 잴 문단을 정할 때도 쓴다.
+fn touched_paras_own(rec: &Rec) -> Option<(usize, usize, usize)> {
     if let Some(t) = &rec.text {
         let (sec, a, b) = match (t, t.space()) {
             (_, Space::Cell { sec, hosts, .. }) => (*sec, hosts[0], usize::MAX),
@@ -1195,6 +1226,11 @@ fn fast_check_disjoint(x: &Rec, y: &Rec) -> Result<(), Conflict> {
 }
 
 /// 원격 `r` 을 미확정 `p` 뒤로 옮긴다.
+///
+/// 8단계 E8: 문단 높이를 바꾸는 편집은 뒤 문단의 줄 세로 위치를 다시 잇는데, 그 계산(`recalculate_section_vpos`)은 저장된
+/// 값으로 경계를 판정하므로 뒤 문단 편집과 순서를 바꾸면 결과가 달라질 수 있다(R5 시드 304: 앞 문단 글자 입력이 줄 높이를
+/// 줄였고, 뒤 문단 입력이 먼저 다시 이은 경우 앞 문단 편집의 다시 잇기가 그 문단 앞에서 멈췄다). 그래서 높이를 바꾼
+/// 기록은 [`touched_paras`] 가 뒤 문단 전체로 본다.
 /// - `Rebase`: 다음 미확정 연산과 캐럿을 옮기는 데만 쓴다. 텍스트끼리만 움직인다.
 /// - `Fast`: 지금 문서(미확정이 이미 적용됨)에 그대로 적용할 R'. 순서에 민감한 쌍은 막는다.
 fn transform_remote(r: &Rec, p: &Rec, catalog: &Value, mode: Mode) -> Result<Vec<Rec>, Conflict> {
@@ -1202,6 +1238,10 @@ fn transform_remote(r: &Rec, p: &Rec, catalog: &Value, mode: Mode) -> Result<Vec
         // 원격(또는 되돌림)을 남긴 미확정 뒤로 — 다음 미확정과 캐럿을 옮기는 데만 쓴다. 옮길 수 없으면 그대로 둔다
         // (그 미확정은 이미 이 원격과 충돌 없이 통과했다. 수렴은 되감기가 보장한다).
         return Ok(transform_any(r, p, Side::First, catalog).unwrap_or_else(|_| vec![r.clone()]));
+    }
+    if r.conc == Conc::Append || p.conc == Conc::Append {
+        // 지금 문서에 R' 를 바로 얹으면 남의 항목이 내 미확정 항목 뒤 번호가 되어 정본과 갈린다
+        return fast_block("서식 항목 덧붙이기");
     }
     if r.state || p.state || r.conc == Conc::Structural || p.conc == Conc::Structural {
         return fast_block("텍스트·neutral 외 기록");
@@ -1596,6 +1636,9 @@ fn map_item(it: &mut Item, r: &Rec) {
         it.mark("whole");
         return;
     }
+    if r.conc == Conc::Append {
+        return; // 8단계 E1: DocInfo 덧붙이기는 위치를 옮기지도, 되돌리기를 막지도 않는다
+    }
     if it.scope == Scope::SectionAll {
         let sec = r.text.as_ref().map(|t| Some(t.space().sec())).unwrap_or(r.section);
         if same_scope(sec, Some(it.sec)) {
@@ -1652,6 +1695,7 @@ fn map_item(it: &mut Item, r: &Rec) {
             }
         }
         Conc::Text => it.mark("structural"), // 글자 연산으로 읽히지 않은 글자 기록 — 안전하게
+        Conc::Append => {} // 위에서 이미 돌아갔다
     }
 }
 
@@ -1722,6 +1766,8 @@ pub fn footprint(entries: &[Value], catalog: &Value) -> Value {
         let args = r.json["a"].as_array().cloned().unwrap_or_default();
         let m = r.json["m"].as_str().unwrap_or("");
         match (r.conc, r.section) {
+            // 8단계 E1: DocInfo 덧붙이기는 발자국이 없다(되돌려도 항목은 남긴다 — 되돌리는 것은 뒤따른 서식 쪽)
+            (Conc::Append, _) => continue,
             (Conc::Neutral, Some(sec)) => {
                 if let Some((space, cp)) = cell_space_of(m, &args) {
                     add(&mut items, sec, &space, &[cp]);
@@ -1773,3 +1819,7 @@ pub mod undo_restore;
 // 8단계 E1: 내 미확정이 덧붙인 DocInfo 항목의 번호 다시 매기기(범위 state 재료·op 인자).
 #[path = "renum.rs"]
 pub(crate) mod renum;
+
+// 8단계 E8: 기록이 문단 높이를 바꿨는가를 재는 표지(빠른 경로 판정)와 그 JS 표면.
+#[path = "extent.rs"]
+pub(crate) mod extent;

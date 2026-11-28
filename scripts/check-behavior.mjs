@@ -79,7 +79,10 @@ function prng(seed) {
   const next = () => { a = (a + 0x6d2b79f5) >>> 0; let t = a; t = Math.imul(t ^ (t >>> 15), t | 1); t ^= t + Math.imul(t ^ (t >>> 7), t | 61); return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
   return { next, int: (n) => (n <= 0 ? 0 : Math.floor(next() * n)), pick: (xs) => xs[Math.floor(next() * xs.length)], chance: (p) => next() < p };
 }
-const r = prng(Number(arg('seed', 1)));
+// 8단계 E1: 기능 하나만 따로 뽑는 흐름으로 바꿀 수 있게 지금 흐름(`cur`)을 거쳐 부른다(아래 ISOLATED).
+const shared = prng(Number(arg('seed', 1)));
+let cur = shared;
+const r = { next: () => cur.next(), int: (n) => cur.int(n), pick: (xs) => cur.pick(xs), chance: (p) => cur.chance(p) };
 
 // ── 샘플 문서 (빈 문서·글 위주·표/그림/개체 포함) ─────────────────────────
 const PNG_1PX = Uint8Array.from(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==', 'base64'));
@@ -155,6 +158,36 @@ const docs = [
     .map((f) => ({ name: f, bytes: readFileSync(join(SAMPLES, f)) })),
 ];
 
+// 8단계 E1: 기능마다 따로 쓰는 문서. `ensureDefaultNumbering` 은 번호 정의가 하나도 없는 문서에서만 문서를 바꾼다(위 기본
+// 문서와 샘플에는 모두 번호가 있다) — 번호가 없는 샘플을 그 기능의 사례에만 쓴다. 다른 기능의 사례 모음(문서 순서·무작위
+// 흐름)은 그대로다.
+const BASE_DOCS = docs.length;
+const ONLY_DOCS = {
+  ensureDefaultNumbering: () => {
+    const out = [];
+    for (const f of readdirSync(SAMPLES).filter((x) => /\.hwp$/.test(x)).sort()) {
+      if (out.length >= 6) break;
+      const bytes = readFileSync(join(SAMPLES, f));
+      if (bytes.length > 600_000) continue;
+      let d;
+      try { d = open(NEW, bytes); } catch { continue; }
+      try { if (JSON.parse(d.getNumberingList()).length === 0) out.push({ name: `${f}(번호 없음)`, bytes }); } catch { /* 건너뜀 */ } finally { d.free(); }
+    }
+    return out;
+  },
+};
+const pools = new Map();
+/** 기능 `name` 의 사례가 쓸 문서 번호들(따로 쓰는 문서가 없으면 기본 문서 전부). */
+function docPool(name) {
+  if (!pools.has(name)) {
+    const extra = ONLY_DOCS[name]?.() ?? [];
+    const start = docs.length;
+    docs.push(...extra);
+    pools.set(name, extra.length ? extra.map((_, k) => start + k) : [...Array(BASE_DOCS).keys()]);
+  }
+  return pools.get(name);
+}
+
 // ── 문서 상태 요약 ─────────────────────────────────────────────────────
 function survey(d) {
   const paras = d.getParagraphCount(0);
@@ -208,8 +241,8 @@ const TEXTS = { text: '가나다', new_text: '새 글', name: 'f1', guide: '안�
 const CHOICES = { axis: ['width', 'height'], operation: ['front', 'back', 'forward', 'backward'], result_format: ['number', 'text'], format: ['number'] };
 const BOOLS = /^(editable|is_header|is_textbox|case_sensitive|keep_main_text|write_result|paginate|attach|merge_first|equal_row_height|same_width|vertical|locked|right|below|hide_\w+|after_control)$/;
 
-function makeArgs(name, params, s) {
-  const tpl = TEMPLATES[name];
+function makeArgs(name, params, s, opts = {}) {
+  const tpl = opts.generic ? undefined : TEMPLATES[name];
   if (tpl) return tpl(r, s);
   // 초점: 개체(표 우선 — 셀 인자가 있으면) 하나와 그 안의 칸·칸 문단
   const wantsCell = params.some((p) => /cell/.test(p) && !/path/.test(p)) || params.some((p) => /path_json/.test(p))
@@ -312,12 +345,13 @@ const open = (m, bytes) => new m.HwpDocument(bytes);
 async function collect(name, entry) {
   const params = entry.params ?? [];
   const cases = [];
-  const docSurveys = docs.map((doc) => { const d = open(NEW, doc.bytes); const s = survey(d); d.free(); return s; });
+  const pool = docPool(name);
+  const docSurveys = docs.map((doc, i) => { if (!pool.includes(i)) return null; const d = open(NEW, doc.bytes); const s = survey(d); d.free(); return s; });
   let successes = 0;
   if (trapped) await reloadEngines();
   const errors = {};
   for (let i = 0; i < ATTEMPTS && cases.length < WANT; i += 1) {
-    const di = i % docs.length;
+    const di = pool[i % pool.length];
     const s = docSurveys[di];
     let made;
     try { made = makeArgs(name, params, s); } catch { continue; }
@@ -635,31 +669,51 @@ const t0 = Date.now();
 const features = Object.entries(CATALOG).filter(([n, e]) => (e.sync === 'op' || (e.sync === 'state' && /^동작 동일성 검사/.test(e.why ?? ''))) && (!ONLY || ONLY.includes(n)));
 const report = {};
 const downgraded = {};
+// 8단계 E1: 사례를 새로 더한 기능(손 틀·따로 쓰는 문서)은 따로 뽑는 무작위 흐름을 쓴다. 무작위 흐름은 기능 사이에 이어지므로,
+// 그대로 두면 뒤 기능들의 사례가 바뀌어 사례 수가 경계인 기능의 판정이 뒤집힌다. 그래서 전체 흐름에서는 예전에 이 기능이 쓰던
+// 만큼(사례가 없어 기본 문서를 돌며 생성기로 ATTEMPTS 번)을 그대로 소비한다 — 다른 기능의 사례와 판정은 그대로다.
+const ISOLATED = new Set(['createBullet', 'ensureDefaultNumbering']);
+const seedOf = (name) => {
+  let h = (Number(arg('seed', 1)) ^ 0x811c9dc5) >>> 0;
+  for (const ch of name) h = Math.imul(h ^ ch.codePointAt(0), 16777619) >>> 0;
+  return h;
+};
 for (const [name, entry] of features) {
-  const { cases, successes, topError } = await collect(name, entry);
-  const res = { cases: cases.length, successes, diff: null, replay: [], topError };
-  if (cases.length < NEED) {
-    res.verdict = 'nocase';
-    downgraded[name] = `사례 부족 (문서를 바꾼 성공 호출 ${cases.length}개 < ${NEED}, 성공 ${successes}/${ATTEMPTS})`;
-  } else {
-    const surveys = docs.map((doc) => { const d = open(NEW, doc.bytes); const s = survey(d); d.free(); return s; });
-    for (const c of cases) {
-      const why = differential(name, c);
-      if (trapped) { await reloadEngines(); continue; } // 사례가 엔진을 멈췄다 — 이 사례는 판단에서 뺀다
-      if (why && !res.diff) res.diff = `${why} — 사례 ${docs[c.doc].name} ${JSON.stringify(c.args).slice(0, 160)}`;
-      const fails = replay(name, entry, c, surveys[c.doc]);
-      if (trapped) { await reloadEngines(); continue; }
-      for (const axis of fails) {
-        if (!res.replay.includes(axis)) res.replay.push(axis);
-        if (!res.replayCase) res.replayCase = `${docs[c.doc].name} ${JSON.stringify(c.args).slice(0, 160)}`;
-      }
+  if (ISOLATED.has(name)) {
+    const base = docs.slice(0, BASE_DOCS).map((doc) => { const d = open(NEW, doc.bytes); const s = survey(d); d.free(); return s; });
+    for (let i = 0; i < ATTEMPTS; i += 1) {
+      try { makeArgs(name, entry.params ?? [], base[i % BASE_DOCS], { generic: true }); } catch { /* 예전에도 건너뛰었다 */ }
     }
-    if (res.diff) { res.verdict = 'differ'; downgraded[name] = `이전 엔진과 동작이 다름: ${res.diff}`; }
-    else if (res.replay.length) { res.verdict = 'replay'; downgraded[name] = `재생 가능성 깨짐(${res.replay.join(', ')}): ${res.replayCase}`; }
-    else res.verdict = 'same';
+    cur = prng(seedOf(name));
   }
-  report[name] = res;
-  if (process.stdout.isTTY || flag('verbose')) console.log(`${res.verdict.padEnd(7)} ${name} 사례 ${res.cases} 성공 ${successes}${res.replay.length ? ` 재생✗ ${res.replay}` : ''}${res.diff ? ` 차분✗` : ''}`);
+  try {
+    const { cases, successes, topError } = await collect(name, entry);
+    const res = { cases: cases.length, successes, diff: null, replay: [], topError };
+    if (cases.length < NEED) {
+      res.verdict = 'nocase';
+      downgraded[name] = `사례 부족 (문서를 바꾼 성공 호출 ${cases.length}개 < ${NEED}, 성공 ${successes}/${ATTEMPTS})`;
+    } else {
+      const surveys = docs.map((doc) => { const d = open(NEW, doc.bytes); const s = survey(d); d.free(); return s; });
+      for (const c of cases) {
+        const why = differential(name, c);
+        if (trapped) { await reloadEngines(); continue; } // 사례가 엔진을 멈췄다 — 이 사례는 판단에서 뺀다
+        if (why && !res.diff) res.diff = `${why} — 사례 ${docs[c.doc].name} ${JSON.stringify(c.args).slice(0, 160)}`;
+        const fails = replay(name, entry, c, surveys[c.doc]);
+        if (trapped) { await reloadEngines(); continue; }
+        for (const axis of fails) {
+          if (!res.replay.includes(axis)) res.replay.push(axis);
+          if (!res.replayCase) res.replayCase = `${docs[c.doc].name} ${JSON.stringify(c.args).slice(0, 160)}`;
+        }
+      }
+      if (res.diff) { res.verdict = 'differ'; downgraded[name] = `이전 엔진과 동작이 다름: ${res.diff}`; }
+      else if (res.replay.length) { res.verdict = 'replay'; downgraded[name] = `재생 가능성 깨짐(${res.replay.join(', ')}): ${res.replayCase}`; }
+      else res.verdict = 'same';
+    }
+    report[name] = res;
+    if (process.stdout.isTTY || flag('verbose')) console.log(`${res.verdict.padEnd(7)} ${name} 사례 ${res.cases} 성공 ${successes}${res.replay.length ? ` 재생✗ ${res.replay}` : ''}${res.diff ? ` 차분✗` : ''}`);
+  } finally {
+    cur = shared;
+  }
 }
 const count = (v) => Object.values(report).filter((x) => x.verdict === v).length;
 const summary = {

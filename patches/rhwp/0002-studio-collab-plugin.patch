@@ -333,10 +333,10 @@ index 1e2a6986..4caa8146 100644
      if (!this.currentRect) return;
 diff --git a/rhwp-studio/src/engine/collab-undo.ts b/rhwp-studio/src/engine/collab-undo.ts
 new file mode 100644
-index 00000000..e566e97c
+index 00000000..416bdc4f
 --- /dev/null
 +++ b/rhwp-studio/src/engine/collab-undo.ts
-@@ -0,0 +1,520 @@
+@@ -0,0 +1,564 @@
 +/**
 + * cc-rhwp(4단계 U1·U2): 공동편집 중 되돌리기 — 명령이 기억한 위치의 표 (docs/collab-stage4.md §5).
 + *
@@ -354,6 +354,10 @@ index 00000000..e566e97c
 + *
 + * U3-b: 삭제 조각으로 되돌리는 명령(본문 선택 삭제, 덮어쓰기·예약 글자 모양 입력, 링크·메모 앵커를 걸친 삭제)은 조각 번호를
 + * 알려 준다 — 되돌리기의 조각 복원(`restoreDeleteFragment`)도 플러그인이 범위 복원으로 맡을 수 있다.
++ *
++ * cc-rhwp 8단계 E1: 되돌리기·다시 하기가 그대로 다시 쓰는 서식 항목 번호(글자 서식의 앞뒤 글자 모양 구간, 문단 서식의 앞뒤
++ * 문단 모양)도 알려 준다(`ids`). 확정 전의 내 서식 항목은 남이 그사이 같은 목록에 덧붙이면 번호가 밀린다 — 플러그인이 옮긴
++ * 번호로 고치고, 지금 문서에 없는 번호면 그 단계를 막는다.
 + *
 + * 이 파일은 명령 클래스를 import 하지 않는다(필드 이름으로 읽고 쓴다). 업스트림이 필드 이름을 바꾸면
 + * `tests/plugin-collab-undo.test.ts` 의 대조 시험이 깨진다.
@@ -397,6 +401,18 @@ index 00000000..e566e97c
 + */
 +export type CollabUndoStore = 'none' | 'fragment' | 'snapshot' | 'section';
 +
++/** cc-rhwp 8단계 E1: 명령 안의 서식 항목 번호 한 자리. */
++export interface CollabUndoIdSlot {
++  /** 같은 객체를 여러 명령이 가리킬 수 있다 — 플러그인이 (key, field)로 한 번만 고친다. */
++  readonly key: object;
++  readonly field: string;
++  /** DocInfo 목록(문단·글자 모양은 0 기준 번호). */
++  readonly list: 'charShape' | 'paraShape';
++  /** 지금 번호. 아직 없으면(실행 전의 다시 하기 쪽 등) `null`. */
++  get(): number | null;
++  set(v: number): void;
++}
++
 +export interface CollabUndoDescriptor {
 +  slots: CollabUndoSlot[];
 +  store: CollabUndoStore;
@@ -411,6 +427,8 @@ index 00000000..e566e97c
 +  snapshot?: { before(): number | null; after(): number | null };
 +  /** U3-b `store === 'fragment'`: 되돌리기가 쓸 삭제 조각 번호(덮어쓰기 병합이면 첫 조각). 없으면 `null`. */
 +  fragment?: { id(): number | null };
++  /** cc-rhwp 8단계 E1: 되돌리기·다시 하기가 그대로 쓰는 서식 항목 번호들. */
++  ids?: CollabUndoIdSlot[];
 +}
 +
 +/** 히스토리가 공동편집 플러그인에 알리는 훅. */
@@ -634,6 +652,32 @@ index 00000000..e566e97c
 +}
 +
 +/** ApplyCharFormat 의 문단별 기록(`paraIndex` 또는 셀이면 `cellPathJson` 의 칸 문단). */
++/** 8단계 E1: 숫자 필드 하나의 번호 자리. */
++function idSlot(obj: Rec, field: string, list: CollabUndoIdSlot['list']): CollabUndoIdSlot {
++  return {
++    key: obj,
++    field,
++    list,
++    get: () => (isNum(obj[field]) ? (obj[field] as number) : null),
++    set: (v) => { obj[field] = v; },
++  };
++}
++
++/** 8단계 E1: ApplyCharFormatCommand 의 앞뒤 글자 모양 구간(`entries[].beforeRuns`·`afterRuns` 의 `charShapeId`). */
++function charFormatIds(cmd: Rec): CollabUndoIdSlot[] {
++  const entries = (cmd.entries as Rec[] | undefined) ?? [];
++  return entries.flatMap((entry) => ['beforeRuns', 'afterRuns'].flatMap((side) => {
++    const runs = entry[side];
++    return Array.isArray(runs) ? (runs as Rec[]).map((run) => idSlot(run, 'charShapeId', 'charShape')) : [];
++  }));
++}
++
++/** 8단계 E1: ApplyParaFormatCommand 의 앞뒤 문단 모양(`entries[].beforeParaShapeId`·`afterParaShapeId`). */
++function paraFormatIds(cmd: Rec): CollabUndoIdSlot[] {
++  const entries = (cmd.entries as Rec[] | undefined) ?? [];
++  return entries.flatMap((entry) => [idSlot(entry, 'beforeParaShapeId', 'paraShape'), idSlot(entry, 'afterParaShapeId', 'paraShape')]);
++}
++
 +function charFormatEntries(cmd: Rec): CollabUndoSlot[] {
 +  const start = cmd.start as Rec | undefined;
 +  const entries = (cmd.entries as Rec[] | undefined) ?? [];
@@ -764,9 +808,9 @@ index 00000000..e566e97c
 +      };
 +    }
 +    case 'applyCharFormat':
-+      return { slots: compact([docPos(cmd, 'start'), docPos(cmd, 'end', { bias: 'before' }), ...charFormatEntries(cmd)]), store: 'none' };
++      return { slots: compact([docPos(cmd, 'start'), docPos(cmd, 'end', { bias: 'before' }), ...charFormatEntries(cmd)]), store: 'none', ids: charFormatIds(cmd) };
 +    case 'applyParaFormat':
-+      return { slots: compact([...paraTargets(cmd), docPos(cmd, 'cursorBefore', { caret: true })]), store: 'none' };
++      return { slots: compact([...paraTargets(cmd), docPos(cmd, 'cursorBefore', { caret: true })]), store: 'none', ids: paraFormatIds(cmd) };
 +    case 'deleteSelection': {
 +      // DeleteSelectionCommand(본문이면 조각, 셀이면 스냅샷을 품음) 또는 FragmentDeleteCommand 자체
 +      if ('fragment' in cmd || 'snapshot' in cmd) {
@@ -2934,10 +2978,10 @@ index 00000000..877ebd9b
 +});
 diff --git a/rhwp-studio/tests/plugin-collab-undo.test.ts b/rhwp-studio/tests/plugin-collab-undo.test.ts
 new file mode 100644
-index 00000000..792a6f3f
+index 00000000..22865282
 --- /dev/null
 +++ b/rhwp-studio/tests/plugin-collab-undo.test.ts
-@@ -0,0 +1,521 @@
+@@ -0,0 +1,554 @@
 +// cc-rhwp(4단계 U1·U2·U3): 공동편집 되돌리기 — 명령 위치 표(engine/collab-undo.ts)와 히스토리·호스트 배선.
 +//
 +// 명령 클래스(command.ts)와 CommandHistory 는 node 의 strip-only TS 로 실행할 수 없어(이 저장소의 undo 테스트
@@ -2991,7 +3035,7 @@ index 00000000..792a6f3f
 +  FragmentDeleteCommand: ['cursorBefore', 'cursorAfter', 'sectionIdx', 'startPara', 'endPara', 'fragmentId'],
 +  DeleteSelectionCommand: ['fragment', 'snapshot', 'selection'],
 +  ApplyCharFormatCommand: ['start', 'end', 'entries'],
-+  ApplyParaFormatCommand: ['targets', 'cursorBefore'],
++  ApplyParaFormatCommand: ['targets', 'cursorBefore', 'entries'],
 +  // U2 — 머리말·꼬리말은 위치 필드를 읽지 않는다(발자국이 구역 단위)
 +  InsertTextInHeaderFooterCommand: ['target'],
 +  InsertFieldInHeaderFooterCommand: ['target'],
@@ -3021,6 +3065,8 @@ index 00000000..792a6f3f
 +  { file: 'src/engine/command.ts', type: 'interface ZOrderMove', fields: ['ppi'] },
 +  { file: 'src/engine/command.ts', type: 'interface FormValueTarget', fields: ['sec', 'para', 'inCell', 'tablePara', 'tableCi', 'cellIdx', 'cellPara'] },
 +  { file: 'src/engine/object-props.ts', type: 'type ObjectPropsRef', fields: ['sec', 'ppi', 'cellPath', 'headerFooter', 'outerParaIdx'] },
++  // cc-rhwp 8단계 E1: 글자 서식의 앞뒤 구간이 든 글자 모양 번호
++  { file: 'src/core/types.ts', type: 'interface CharShapeRun', fields: ['charShapeId'] },
 +];
 +
 +test('표 대조: 표가 다루는 클래스는 표가 읽는 필드를 모두 선언하고, type 문자열이 표의 분기와 맞는다', () => {
@@ -3180,6 +3226,37 @@ index 00000000..792a6f3f
 +  assert.equal(targets[0].para, 3);
 +  assert.deepEqual([targets[1].parentPara, targets[1].cellParaIdx], [5, 2]);
 +  assert.deepEqual(targets[2].path, [{ controlIndex: 0, cellIndex: 2, cellParaIndex: 3 }]);
++});
++
++test('표 대조(E1): 서식 명령의 기록 항목(내보내지 않는 타입)이 표가 읽는 번호 필드를 선언한다', () => {
++  const src = source('src/engine/command.ts');
++  for (const [type, fields] of [['ParaFormatEntry', ['beforeRuns', 'afterRuns']], ['ParaShapeHistoryEntry', ['beforeParaShapeId', 'afterParaShapeId']]] as const) {
++    const at = src.indexOf(`interface ${type} {`);
++    assert.ok(at >= 0, `command.ts: interface ${type} 이 없음`);
++    const body = balancedFrom(src.slice(at), `interface ${type}`, '{');
++    for (const f of fields) assert.match(body, new RegExp(`\\b${f}\\??\\s*:`), `${type}.${f} 선언이 없음`);
++  }
++  assert.match(commandClasses.get('ApplyCharFormatCommand')!, /entries:\s*ParaFormatEntry\[\]/);
++  assert.match(commandClasses.get('ApplyParaFormatCommand')!, /entries:\s*ParaShapeHistoryEntry\[\]/);
++});
++
++test('서식 항목 번호(E1): 글자 서식의 앞뒤 구간 글자 모양·문단 서식의 앞뒤 문단 모양을 읽고 쓰며, 아직 없으면 null', () => {
++  const before = [{ startOffset: 0, endOffset: 1, charShapeId: 5 }, { startOffset: 1, endOffset: 2, charShapeId: 0 }];
++  const after = [{ startOffset: 0, endOffset: 2, charShapeId: 9 }];
++  const c = { type: 'applyCharFormat', start: body0(2, 0), end: body0(2, 2), entries: [{ paraIndex: 2, beforeRuns: before, afterRuns: after }] };
++  const d = describeCollabUndo(c)!;
++  assert.deepEqual(d.ids!.map((x) => [x.list, x.field, x.get()]), [['charShape', 'charShapeId', 5], ['charShape', 'charShapeId', 0], ['charShape', 'charShapeId', 9]]);
++  d.ids![2].set(10);
++  assert.equal(after[0].charShapeId, 10);
++  // 실행 전(앞뒤 구간이 아직 없음)이면 번호 자리가 없다
++  assert.deepEqual(describeCollabUndo({ type: 'applyCharFormat', start: body0(), end: body0(), entries: [] })!.ids, []);
++  const entry: Record<string, unknown> = { target: { kind: 'body', sec: 0, para: 1 }, beforeParaShapeId: 3 };
++  const p = { type: 'applyParaFormat', targets: [entry.target], cursorBefore: body0(), entries: [entry] };
++  const pd = describeCollabUndo(p)!;
++  assert.deepEqual(pd.ids!.map((x) => [x.list, x.field, x.get()]), [['paraShape', 'beforeParaShapeId', 3], ['paraShape', 'afterParaShapeId', null]]);
++  pd.ids![0].set(4);
++  pd.ids![1].set(7);
++  assert.deepEqual([entry.beforeParaShapeId, entry.afterParaShapeId], [4, 7]);
 +});
 +
 +test('표에 없는 명령(셀 테두리·새 명령)과 위치를 못 읽는 명령은 null — 플러그인이 3.2-3 으로 다룬다', () => {

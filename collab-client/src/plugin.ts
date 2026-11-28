@@ -13,13 +13,13 @@
  * 조각으로 받는다(아래 "studio 쪽 접속 정보", 규약 docs/collab-protocol.md).
  */
 import type { DocumentLease, PluginCaret, PluginHost, PluginSurface, StudioPlugin } from '@/plugin/types';
-import type { EngineDoc, TextCaret } from './engine/engine.ts';
+import { DENIED_TEXT, type EngineDoc, type TextCaret } from './engine/engine.ts';
 import { CATALOG } from './engine/catalog.ts';
 import { FONT_POLICY } from './engine/types.ts';
 import { CollabUndo } from './undo.ts';
 import { closeModal, focusInput, markModal, shieldInput } from './overlay.ts';
 import {
-  CollabSession, DISCONNECT_BANNER, PHASE_TEXT, desyncedBannerText, leftBanner, noticeTexts,
+  CollabSession, DISCONNECT_BANNER, PHASE_TEXT, desyncedBannerText, editLevel, leftBanner, noticeTexts,
   type CaretSnapshot, type CollabHost, type SessionEvent, type TokenProvider, type Transport, type TransportFactory,
 } from './session/index.ts';
 
@@ -424,9 +424,25 @@ export const collabPlugin = {
       includeMutatingRegistry: true,
       call: (method, args, invoke, target) => engine.intercept(method, args, invoke, target),
     });
+    /**
+     * 8단계 E5: 보기 권한(edit·form·comment 가 없음)이면 studio 를 읽기 전용 화면으로 — 입력이 권한 문(엔진)에 닿기 전에
+     * 화면이 막는다. 양식·메모 권한은 지금 화면(양식 모드·메모만) 그대로. 권한 문은 그대로 두므로 화면이 못 막은 경로도
+     * 문서를 바꾸지 못한다. studio 가 이 API 를 모르면 아무것도 하지 않는다.
+     */
+    let releaseReadOnly: (() => void) | null = null;
+    const applyReadOnly = (scope: readonly string[] | null) => {
+      const want = !!scope && editLevel(scope) === 'none';
+      if (want && !releaseReadOnly && typeof host.setReadOnly === 'function') {
+        releaseReadOnly = host.setReadOnly(DENIED_TEXT.view);
+      } else if (!want && releaseReadOnly) {
+        releaseReadOnly();
+        releaseReadOnly = null;
+      }
+    };
     /** 방에서 나오거나 내릴 때 studio 에 걸어 둔 것을 푼다 */
     const releaseStudio = () => {
       applyFormMode(null);
+      applyReadOnly(null);
       releaseIntercept();
       resumeHistory();
       releaseUnloadGuard();
@@ -512,7 +528,7 @@ export const collabPlugin = {
         case 'notice': for (const line of noticeTexts(e.notice)) notice(line.text, line.kind); return;
         case 'disconnected': showBanner(DISCONNECT_BANNER); return;
         case 'reconnected': hideBanner(); return;
-        case 'admitted': applyFormMode(e.user?.scope ?? null); return;
+        case 'admitted': applyFormMode(e.user?.scope ?? null); applyReadOnly(e.user?.scope ?? null); return;
         case 'desynced': showBanner(desyncedBannerText(e.cause)); return;
         case 'left': {
           releaseStudio();

@@ -82,10 +82,13 @@ export interface EngineDoc {
   collabUndoFragmentCheck?(fragmentId: number, specJson: string, markJson: string): string;
   /** 4단계 U3-b: 조각 복원을 범위로(조각 소비, 기록 훅 밖) — 복원 재료 번호 */
   collabUndoRestoreFragment?(fragmentId: number, specJson: string, markJson: string): number;
-  /** 7단계 A: state 가 될 호출 직전 스냅샷과 견주어 범위 표시·복원 재료 `{range, recipe}` 또는 `{reason}` */
-  collabStateRangeHint?(preSnapshotId: number): string;
-  /** 7단계 A: 지금 문서의 한 범위로 복원 재료(보내지 않은 범위 state 둘을 합칠 때) */
-  collabStateRecipe?(section: number, lo: number, n: number): number;
+  /**
+   * 7단계 A: state 가 될 호출 직전 스냅샷과 견주어 범위 표시·복원 재료 `{range, recipe}` 또는 `{reason}`. `baseSnapshotId` 는
+   * 확정 스냅샷(8단계 E1 — 재료가 내 미확정이 덧붙인 서식 항목을 담아 다시 만들 때 다시 매긴다).
+   */
+  collabStateRangeHint?(preSnapshotId: number, baseSnapshotId?: number): string;
+  /** 7단계 A: 지금 문서의 한 범위로 복원 재료(보내지 않은 범위 state 둘을 합칠 때). `baseSnapshotId` 는 위와 같다. */
+  collabStateRecipe?(section: number, lo: number, n: number, baseSnapshotId?: number): number;
   /** 7단계 A 시험용: 살아 있는 자체 스냅샷 수 */
   collabSnapshotCount?(): number;
   /** 5단계 D4 클라이언트 문: 글자 연산 호출(호출 전)이 활성 누름틀 안에 완전히 드는가. */
@@ -516,7 +519,7 @@ export class CollabEngine {
     let hint: { range?: StateRange; recipe?: number; reason?: string } | null = null;
     if (pre !== null && doc.collabStateRangeHint) {
       try {
-        hint = JSON.parse(doc.collabStateRangeHint(pre));
+        hint = JSON.parse(doc.collabStateRangeHint(pre, this.snapshot ?? undefined));
       } catch {
         hint = { reason: 'error' };
       }
@@ -557,7 +560,7 @@ export class CollabEngine {
     const range: StateRange = { section, lo, before: end + a.range.before - a.range.after - lo, after: end + b.range.after - b.range.before - lo };
     let recipe: number;
     try {
-      recipe = this.doc.collabStateRecipe(section, lo, range.after);
+      recipe = this.doc.collabStateRecipe(section, lo, range.after, this.snapshot ?? undefined);
     } catch {
       return null;
     }
@@ -606,9 +609,11 @@ export class CollabEngine {
    */
   recordRangeRestore(source: RangeRestoreSource, spec: RangeRestoreSpec): void {
     const doc = this.doc;
+    // 8단계 E1: 확정 스냅샷(base)을 함께 넘긴다 — 재료가 내 미확정이 덧붙인 서식 항목을 담는다(부를 때의 값, 아래에서 뜬다)
+    const specJson = () => JSON.stringify(this.snapshot !== null ? { ...spec, base: this.snapshot } : spec);
     const restore = 'snapshot' in source
-      ? doc?.collabUndoRestoreRange && ((d: EngineDoc) => d.collabUndoRestoreRange!(source.snapshot, JSON.stringify(spec)))
-      : doc?.collabUndoRestoreFragment && ((d: EngineDoc) => d.collabUndoRestoreFragment!(source.fragment, JSON.stringify(spec), source.mark));
+      ? doc?.collabUndoRestoreRange && ((d: EngineDoc) => d.collabUndoRestoreRange!(source.snapshot, specJson()))
+      : doc?.collabUndoRestoreFragment && ((d: EngineDoc) => d.collabUndoRestoreFragment!(source.fragment, specJson(), source.mark));
     if (!doc || !restore) throw new Error('범위 복원 보조가 없습니다');
     if (this.scope) {
       const denied = this.scope.form ? DENIED_TEXT.form : this.scope.comment ? DENIED_TEXT.comment : DENIED_TEXT.view;

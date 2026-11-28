@@ -28,7 +28,7 @@
  *
  * studio 를 import 하지 않는다(플러그인 규약) — 히스토리 조작과 위치 표는 host 가 넘긴다.
  */
-import type { CollabEngine, Entry, ReceiveResult, UndoPosition } from './engine/engine.ts';
+import type { CollabEngine, Entry, ReceiveResult, RenumRow, UndoPosition } from './engine/engine.ts';
 
 /** studio `collab-undo.ts` 의 모양(플러그인은 import 하지 않는다). */
 interface Slot {
@@ -38,8 +38,19 @@ interface Slot {
   set(p: UndoPosition): void;
   readonly caret?: boolean;
 }
+/** 8단계 E1: 명령 안의 DocInfo 번호 한 자리(되돌리기·다시 하기가 그대로 보내는 서식 항목 번호). */
+interface IdSlot {
+  readonly key: object;
+  readonly field: string;
+  /** 분류표 `refs` 의 목록 이름(참조 값 — 문단·글자 모양은 0 기준) */
+  readonly list: string;
+  get(): number | null;
+  set(v: number): void;
+}
 interface Descriptor {
   slots: Slot[];
+  /** 8단계 E1: 명령이 들고 있는 서식 항목 번호들 */
+  ids?: IdSlot[];
   store: 'none' | 'fragment' | 'snapshot' | 'section';
   fragmentAnchor?: Slot;
   /** `store === 'section'`: 되돌리기가 원본 저널로 복원하는 구역들 */
@@ -105,6 +116,11 @@ interface Meta {
   range: RangeMeta | null;
   /** U3: 막힘 판정이 이번 되돌리기/다시 하기를 범위 복원으로 정했다(히스토리가 곧 `restoreSnapshot` 을 묻는다) */
   rangeMode: boolean;
+  /**
+   * 8단계 E1: 명령이 들고 있는 서식 항목 번호 중 되감기 뒤 지금 문서에 없는 것이 있다(만든 기록이 버려짐) — 틀린 번호로
+   * 보내지 않도록 되돌리기·다시 하기를 막는다.
+   */
+  docinfoHit: boolean;
 }
 
 /** U3: 범위 안의 자리인가(셀 자리는 표를 품은 본문 문단으로). 구역 단위 자리는 범위로 특정할 수 없어 같은 구역이면 겹침. */
@@ -193,6 +209,7 @@ export class CollabUndo {
         fragment: null,
         range: null,
         rangeMode: false,
+        docinfoHit: prev?.docinfoHit ?? false,
       };
       m.fragment = this.fragmentAnchorOf(command);
       // U3: 스냅샷·조각 명령의 기록이 한 구역의 문단 범위로 모이면 범위로 다룬다(발자국 대신 범위가 막힘을 정한다).
@@ -243,6 +260,8 @@ export class CollabUndo {
     const complete = result.remapComplete !== false;
     // 버린 명령 고르기는 지금(버리기 전) 좌표에서 — 발자국끼리 같은 좌표라야 비교된다
     if (dropped.size > 0) this.dropFor(dropped, result.droppedEntries ?? [], complete);
+    // 8단계 E1: 되감기로 번호가 바뀐 내 서식 항목 — 명령이 들고 있는 번호를 고친다(지금 문서에 없으면 그 단계를 막는다)
+    if (result.renumbered?.length) this.renumber(result.renumbered);
     // 버린 내 기록을 지도로 걷어 낸 뒤(막힘 판정 없음) 원격 지도
     const local = result.remapLocal ?? [];
     if (local.length > 0 && complete) this.mapLocal(local, new Set());
@@ -275,6 +294,37 @@ export class CollabUndo {
   }
 
   // ── 내부 ─────────────────────────────────────────────────────────
+
+  /**
+   * 8단계 E1: 되감기 한 번의 번호 지도(옛 → 지금, 참조 값)로 양 스택 명령의 서식 항목 번호를 고친다. 같은 자리(key, field)는
+   * 한 번만. 지도에서 `null`(지금 문서에 없음)인 번호를 든 명령은 막는다. 되감기마다 그때의 번호에서 이어 고치므로 여러 번
+   * 되감겨도 마지막 번호가 된다.
+   */
+  private renumber(rows: readonly RenumRow[]): void {
+    const map = new Map(rows.map((r) => [`${r.list}:${r.lang ?? ''}:${r.old}`, r.new]));
+    const done = new WeakMap<object, Set<string>>();
+    for (const cmd of this.all()) {
+      const ids = this.controller?.describe(cmd)?.ids ?? [];
+      for (const slot of ids) {
+        // 다른 명령과 함께 든 자리는 한 번만 고친다(고친 값이 우연히 다른 옛 번호와 같아도 다시 옮기지 않게)
+        const seen = done.get(slot.key) ?? new Set<string>();
+        if (seen.has(slot.field)) continue;
+        const v = slot.get();
+        if (v === null) continue;
+        const k = `${slot.list}::${v}`;
+        if (!map.has(k)) continue;
+        const n = map.get(k)!;
+        if (n === null) {
+          const m = this.meta.get(cmd);
+          if (m) m.docinfoHit = true;
+          continue;
+        }
+        slot.set(n);
+        seen.add(slot.field);
+        done.set(slot.key, seen);
+      }
+    }
+  }
 
   private all(): object[] {
     if (!this.controller) return [];
@@ -350,6 +400,7 @@ export class CollabUndo {
     const m = this.meta.get(command);
     const message = dir === 'undo' ? UNDO_BLOCKED_NOTICE : REDO_BLOCKED_NOTICE;
     if (!m) return null;
+    if (m.docinfoHit) return dir === 'undo' ? UNDO_DOCINFO_NOTICE : REDO_DOCINFO_NOTICE;
     const d = this.controller?.describe(command) ?? null;
     if (m.range && (d?.store === 'snapshot' || (d?.store === 'fragment' && dir === 'undo'))) return this.rangeBlockReason(m, m.range, d, dir);
     // 다시 하기에서 조각은 쓰지 않는다(조각 명령의 다시 하기는 새로 잡아 지운다). 스냅샷은 양쪽 모두 문서 전체.

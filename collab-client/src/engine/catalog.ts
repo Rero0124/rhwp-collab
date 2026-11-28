@@ -3,12 +3,12 @@
 import type { CatalogEntry } from './types.ts';
 
 /** 엔진 지문: 업스트림 커밋-패치 해시-보정·기록 코드 해시-분류표 해시. 방의 참여자는 모두 같아야 한다. */
-export const ENGINE_FINGERPRINT = "981ce66b4183-b298a05ba0ba-f6a05dab1f69-d0e76ac479bb";
+export const ENGINE_FINGERPRINT = "981ce66b4183-2b61c8b55e65-4d5799bd37f1-d403cb949c8f";
 
 /** studio 합성 메서드(레지스트리에 있으나 export 가 아님). 내부에서 분류표의 export 를 부른다. */
 export const COMPOSED_METHODS: readonly string[] = ["setPageMargin","insertHyperlink","updateHyperlink","replaceHyperlinkText","removeHyperlink"];
 
-/** {"total":314,"op":191,"state":53,"local":1,"none":69,"watch":0,"text":23,"neutral":50,"structural":118,"ctx":28,"layout":11,"permForm":6,"permMemo":5,"unreviewed":0} */
+/** {"total":314,"op":193,"state":51,"local":1,"none":69,"watch":0,"text":23,"neutral":50,"structural":113,"append":7,"refs":35,"ctx":28,"layout":11,"permForm":6,"permMemo":5,"unreviewed":0} */
 export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
   "addBookmark": {
     "sync": "op",
@@ -45,6 +45,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "arg": 1
       }
     ],
+    "refs": [
+      {
+        "arg": 3,
+        "json": "cellBorderFillIds"
+      }
+    ],
     "why": "셀 테두리·배경 id 만 바꾼다(되돌리기 저널은 비문서 저장소)",
     "reviewed": true,
     "reach": "studio"
@@ -65,6 +71,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       {
         "kind": "anchor",
         "arg": 1
+      }
+    ],
+    "refs": [
+      {
+        "arg": 5,
+        "list": "style"
       }
     ],
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
@@ -90,6 +102,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "end": 3
       }
     ],
+    "refs": [
+      {
+        "arg": 4,
+        "json": "charMods"
+      }
+    ],
     "why": "글자 모양만 바꾼다(글자 모양 목록에 덧붙일 수 있으나 기존 id 불변)",
     "reviewed": true,
     "reach": "studio"
@@ -105,6 +123,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       "props_json"
     ],
     "section": null,
+    "refs": [
+      {
+        "arg": 4,
+        "json": "charMods"
+      }
+    ],
     "reviewed": true,
     "reach": "none"
   },
@@ -128,6 +152,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "arg": 1
       }
     ],
+    "refs": [
+      {
+        "arg": 7,
+        "json": "charMods"
+      }
+    ],
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
     "reviewed": true,
     "reach": "studio"
@@ -148,6 +178,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       {
         "kind": "anchor",
         "arg": 1
+      }
+    ],
+    "refs": [
+      {
+        "arg": 5,
+        "json": "charMods"
       }
     ],
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
@@ -180,6 +216,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
     ],
     "section": 0,
     "roles": [],
+    "refs": [
+      {
+        "arg": 7,
+        "json": "charMods"
+      }
+    ],
     "why": "머리말·꼬리말 안 글자 모양만 바꾼다(본문 위치 무관)",
     "reviewed": true,
     "reach": "studio"
@@ -250,6 +292,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "arg": 1
       }
     ],
+    "refs": [
+      {
+        "arg": 2,
+        "json": "paraMods"
+      }
+    ],
     "layout": true,
     "why": "문단 모양만 바꾼다. 미주 가상 문단 주소는 조판 결과로 찾는다",
     "reviewed": true,
@@ -264,6 +312,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       "props_json"
     ],
     "section": null,
+    "refs": [
+      {
+        "arg": 2,
+        "json": "paraMods"
+      }
+    ],
     "layout": true,
     "why": "목록·문단 주소(list_id·para_in_list)는 문서로 정해지나 roles 로 옮길 수 없다. 미주 가상 문단은 조판 결과로 찾는다",
     "reviewed": true,
@@ -287,6 +341,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "arg": 1
       }
     ],
+    "refs": [
+      {
+        "arg": 5,
+        "json": "paraMods"
+      }
+    ],
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
     "reviewed": true,
     "reach": "studio"
@@ -305,6 +365,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       {
         "kind": "anchor",
         "arg": 1
+      }
+    ],
+    "refs": [
+      {
+        "arg": 3,
+        "json": "paraMods"
       }
     ],
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
@@ -328,6 +394,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "arg": 1
       }
     ],
+    "refs": [
+      {
+        "arg": 4,
+        "json": "paraMods"
+      }
+    ],
     "why": "각주 안 문단 모양만 바꾼다",
     "reviewed": true,
     "reach": "studio"
@@ -344,6 +416,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
     ],
     "section": 0,
     "roles": [],
+    "refs": [
+      {
+        "arg": 4,
+        "json": "paraMods"
+      }
+    ],
     "why": "머리말·꼬리말 안 문단 모양만 바꾼다(본문 위치 무관)",
     "reviewed": true,
     "reach": "studio"
@@ -373,6 +451,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       {
         "kind": "para",
         "arg": 1
+      }
+    ],
+    "refs": [
+      {
+        "arg": 2,
+        "list": "style"
       }
     ],
     "why": "문단에 스타일을 적용한다(문단 수·텍스트 불변)",
@@ -765,16 +849,16 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
     "reach": "studio"
   },
   "createBullet": {
-    "sync": "state",
-    "conc": "structural",
+    "sync": "op",
+    "conc": "append",
     "params": [
       "json",
       "image_data",
       "extension"
     ],
     "section": null,
+    "why": "글머리표 정의(그림 글머리표면 그 그림도)를 목록 끝에 덧붙인다(문단 불변) — 8단계 E1",
     "reviewed": true,
-    "why": "동작 동일성 검사: 사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 0/300)",
     "reach": "none"
   },
   "createHeaderFooter": {
@@ -803,11 +887,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
   },
   "createNumbering": {
     "sync": "op",
-    "conc": "structural",
+    "conc": "append",
     "params": [
       "json"
     ],
     "section": null,
+    "why": "번호 정의를 목록 끝에 덧붙인다(문단 불변) — 8단계 E1",
     "reviewed": true,
     "reach": "studio"
   },
@@ -823,11 +908,22 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
   },
   "createStyle": {
     "sync": "op",
-    "conc": "structural",
+    "conc": "append",
     "params": [
       "json"
     ],
     "section": null,
+    "refs": [
+      {
+        "arg": 0,
+        "json": "style"
+      }
+    ],
+    "appendUnless": {
+      "arg": 0,
+      "key": "index"
+    },
+    "why": "스타일을 목록 끝에 덧붙인다(문단 불변) — 8단계 E1. index 를 주면 가운데에 끼워 뒤 스타일 번호를 미므로 구조 연산(appendUnless)",
     "reviewed": true,
     "reach": "studio"
   },
@@ -1217,6 +1313,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       "style_id"
     ],
     "section": null,
+    "refs": [
+      {
+        "arg": 0,
+        "list": "style"
+      }
+    ],
     "reviewed": true,
     "reach": "studio"
   },
@@ -1462,21 +1564,22 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
   },
   "ensureDefaultBullet": {
     "sync": "op",
-    "conc": "structural",
+    "conc": "append",
     "params": [
       "bullet_char_str"
     ],
     "section": null,
+    "why": "같은 문자의 글머리표 정의를 찾고 없으면 목록 끝에 덧붙인다(문단 불변) — 8단계 E1",
     "reviewed": true,
     "reach": "studio"
   },
   "ensureDefaultNumbering": {
-    "sync": "state",
-    "conc": "structural",
+    "sync": "op",
+    "conc": "append",
     "params": [],
     "section": null,
+    "why": "번호 정의가 하나도 없을 때만 기본 번호를 덧붙인다(문단 불변) — 8단계 E1",
     "reviewed": true,
-    "why": "동작 동일성 검사: 사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 300/300)",
     "reach": "studio"
   },
   "equalizeTableCellSizes": {
@@ -1544,22 +1647,24 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
   },
   "findOrCreateFontId": {
     "sync": "op",
-    "conc": "structural",
+    "conc": "append",
     "params": [
       "name"
     ],
     "section": null,
+    "why": "같은 이름의 글꼴을 찾고 없으면 일곱 언어 목록 끝에 덧붙인다(문단 불변) — 8단계 E1",
     "reviewed": true,
     "reach": "studio"
   },
   "findOrCreateFontIdForLang": {
     "sync": "op",
-    "conc": "structural",
+    "conc": "append",
     "params": [
       "lang",
       "name"
     ],
     "section": null,
+    "why": "같은 이름의 글꼴을 그 언어 목록에서 찾고 없으면 끝에 덧붙인다(문단 불변) — 8단계 E1",
     "reviewed": true,
     "reach": "studio"
   },
@@ -3522,6 +3627,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "arg": 1
       }
     ],
+    "refs": [
+      {
+        "arg": 5,
+        "list": "paraShape"
+      }
+    ],
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
     "reviewed": true,
     "reach": "studio"
@@ -3540,6 +3651,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       {
         "kind": "anchor",
         "arg": 1
+      }
+    ],
+    "refs": [
+      {
+        "arg": 3,
+        "list": "paraShape"
       }
     ],
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
@@ -3582,6 +3699,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       {
         "kind": "anchor",
         "arg": 1
+      }
+    ],
+    "refs": [
+      {
+        "arg": 4,
+        "json": "cellProps"
       }
     ],
     "why": "셀 속성만 바꾼다",
@@ -3629,6 +3752,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "arg": 1
       }
     ],
+    "refs": [
+      {
+        "arg": 7,
+        "json": "cellProps"
+      }
+    ],
     "why": "셀 범위 속성만 바꾼다",
     "reviewed": true,
     "reach": "studio"
@@ -3650,6 +3779,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "para": 1,
         "start": 2,
         "end": 3
+      }
+    ],
+    "refs": [
+      {
+        "arg": 4,
+        "list": "charShape"
       }
     ],
     "why": "범위의 글자 모양 id 만 바꾼다",
@@ -3676,6 +3811,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "arg": 1
       }
     ],
+    "refs": [
+      {
+        "arg": 7,
+        "list": "charShape"
+      }
+    ],
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
     "reviewed": true,
     "reach": "plugin"
@@ -3696,6 +3837,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       {
         "kind": "anchor",
         "arg": 1
+      }
+    ],
+    "refs": [
+      {
+        "arg": 5,
+        "list": "charShape"
       }
     ],
     "why": "셀 안 글자·문단 모양만 바꾼다(본문 문단·개체 번호 불변)",
@@ -3729,6 +3876,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "arg": 1
       }
     ],
+    "refs": [
+      {
+        "arg": 4,
+        "json": "runs"
+      }
+    ],
     "why": "구간 JSON 안에 그 문단의 글자 오프셋이 있어 글자 단위로는 옮길 수 없다 — 문단 발자국(anchor)으로 그 문단을 고치는 편집과만 충돌하고 다른 문단 편집에는 문단 번호만 옮긴다(4단계: 글자 서식 되돌리기가 쓰는 연산)",
     "reviewed": true,
     "reach": "studio"
@@ -3749,6 +3902,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       {
         "kind": "anchor",
         "arg": 1
+      }
+    ],
+    "refs": [
+      {
+        "arg": 5,
+        "json": "runs"
       }
     ],
     "why": "셀 안 글자 모양 구간만 바꾼다(JSON 의 오프셋은 셀 안 좌표라 본문 연산과 무관)",
@@ -4186,6 +4345,16 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
     ],
     "section": null,
     "roles": [],
+    "refs": [
+      {
+        "arg": 0,
+        "list": "numbering"
+      },
+      {
+        "arg": 2,
+        "json": "charMods"
+      }
+    ],
     "why": "번호 정의의 글자 모양만 바꾼다",
     "reviewed": true,
     "reach": "none"
@@ -4306,6 +4475,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       {
         "kind": "para",
         "arg": 1
+      }
+    ],
+    "refs": [
+      {
+        "arg": 2,
+        "list": "paraShape"
       }
     ],
     "why": "문단 모양 id 만 바꾼다",
@@ -4453,6 +4628,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "arg": 1
       }
     ],
+    "refs": [
+      {
+        "arg": 3,
+        "json": "cellProps"
+      }
+    ],
     "why": "표 속성만 바꾼다(행·열 구조 불변)",
     "reviewed": true,
     "reach": "studio"
@@ -4492,6 +4673,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       "removed_para_meta"
     ],
     "section": 0,
+    "refs": [
+      {
+        "arg": 3,
+        "json": "paraMeta"
+      }
+    ],
     "reviewed": true,
     "reach": "studio"
   },
@@ -4508,6 +4695,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       "removed_para_meta"
     ],
     "section": 0,
+    "refs": [
+      {
+        "arg": 6,
+        "json": "paraMeta"
+      }
+    ],
     "reviewed": true,
     "reach": "studio"
   },
@@ -4522,6 +4715,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       "removed_para_meta"
     ],
     "section": 0,
+    "refs": [
+      {
+        "arg": 4,
+        "json": "paraMeta"
+      }
+    ],
     "reviewed": true,
     "reach": "studio"
   },
@@ -4544,6 +4743,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
         "control": 2
       }
     ],
+    "refs": [
+      {
+        "arg": 5,
+        "json": "paraMeta"
+      }
+    ],
     "reviewed": true,
     "reach": "studio"
   },
@@ -4559,6 +4764,12 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
       "removed_para_meta"
     ],
     "section": 0,
+    "refs": [
+      {
+        "arg": 5,
+        "json": "paraMeta"
+      }
+    ],
     "reviewed": true,
     "reach": "studio"
   },
@@ -4817,6 +5028,16 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
     ],
     "section": null,
     "roles": [],
+    "refs": [
+      {
+        "arg": 0,
+        "list": "style"
+      },
+      {
+        "arg": 1,
+        "json": "style"
+      }
+    ],
     "why": "스타일 정의만 바꾼다(스타일 id 불변)",
     "reviewed": true,
     "reach": "studio"
@@ -4831,6 +5052,20 @@ export const CATALOG: Readonly<Record<string, CatalogEntry>> = {
     ],
     "section": null,
     "roles": [],
+    "refs": [
+      {
+        "arg": 0,
+        "list": "style"
+      },
+      {
+        "arg": 1,
+        "json": "charMods"
+      },
+      {
+        "arg": 2,
+        "json": "paraMods"
+      }
+    ],
     "why": "스타일의 글자·문단 모양 정의만 바꾼다(스타일 id 불변)",
     "reviewed": true,
     "reach": "studio"

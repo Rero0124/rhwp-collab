@@ -186,6 +186,13 @@ const inFootnote = (argsOf) => (r, s) => {
 };
 
 export const TEMPLATES = {
+  // 8단계 E1: 글머리표 만들기 — 생성기가 글머리표 JSON 을 만들지 못한다(문자 하나·선택 속성). 그림 없이.
+  createBullet: (r) => [JSON.stringify({
+    char: pick(r, ['❏', '◆', '★', '☞', '✓', '▶', '●', '■']),
+    ...(r.int(2) ? { textOffset: 30 + r.int(40) } : {}),
+    ...(r.int(3) === 0 ? { align: r.int(3) } : {}),
+    ...(r.int(3) === 0 ? { charShape: { bold: true } } : {}),
+  }), undefined, undefined],
   insertTextInFootnote: inFootnote((p, ci, r) => [0, p, ci, 0, 0, `각주 글자 ${r.int(1000)}`]),
   deleteTextInFootnote: inFootnote((p, ci, r) => ({ prep: [['insertTextInFootnote', [0, p, ci, 0, 0, '각주 글자 하나 둘']]], args: [0, p, ci, 0, r.int(4), 1 + r.int(2)] })),
   applyParaFormatInFootnote: inFootnote((p, ci, r) => ({ prep: [['insertTextInFootnote', [0, p, ci, 0, 0, '각주 글자']]], args: [0, p, ci, 0, JSON.stringify(pick(r, [{ alignment: 'center' }, { alignment: 'right' }, { indent: 1000 }]))] })),

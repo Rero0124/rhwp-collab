@@ -91,6 +91,17 @@ export interface EngineDoc {
   collabStateRecipe?(section: number, lo: number, n: number, baseSnapshotId?: number): number;
   /** 7단계 A 시험용: 살아 있는 자체 스냅샷 수 */
   collabSnapshotCount?(): number;
+  /** 8단계 E1: 되감기 직전 — 확정 스냅샷 길이 이상 서식 항목을 떠 둔다 */
+  collabRenumKeep?(confirmedSnapshotId: number): number;
+  /** 8단계 E1: 확정분을 다시 얹은 뒤 — 옛 기준(목록 길이)을 적는다 */
+  collabRenumBase?(keepId: number): void;
+  /** 8단계 E1: 다시 얹을 op 의 번호 인자를 고친 인자 JSON(바뀌지 않았으면 빈 문자열). 찾지 못하면 던진다 */
+  collabRenumArgs?(keepId: number, argsJson: string, refsJson: string): string;
+  /** 8단계 E1: 재적용 뒤 — 내 미확정 서식 항목의 옛 번호 → 지금 번호 `[{list, lang?, old, new|null}]` */
+  collabRenumMap?(keepId: number): string;
+  collabRenumDiscard?(keepId: number): void;
+  /** 8단계 E1 시험용: 살아 있는 떠 둔 것의 수 */
+  collabRenumKeepCount?(): number;
   /** 5단계 D4 클라이언트 문: 글자 연산 호출(호출 전)이 활성 누름틀 안에 완전히 드는가. */
   collabFieldContains?(method: string, argsJson: string, activeFieldJson: string): boolean;
   /** D6: 메모 목록(작성자 확인) — 업스트림 `getMemoList` */
@@ -144,8 +155,21 @@ export interface ReceiveResult {
   remapLocal?: Entry[];
   /** 4단계: `remapLocal` 이 버린 기록을 모두 되돌리는가(state 처럼 되돌릴 수 없는 것을 버렸거나 재적용 실패면 false). */
   remapComplete?: boolean;
+  /**
+   * 8단계 E1: 되감기 재적용으로 번호가 바뀐 내 미확정 서식 항목(옛 번호 → 지금 번호, 참조 값 — 테두리/배경·번호·글머리표는
+   * 1 기준). `new: null` 은 지금 문서에 없음(만든 기록이 버려짐). 되돌리기 스택의 명령이 들고 있는 번호를 이것으로 고친다.
+   */
+  renumbered?: RenumRow[];
   caret: TextCaret | null;
   error?: string;
+}
+
+/** 8단계 E1: 번호가 바뀐 서식 항목 하나. `list` 는 분류표 `refs` 의 목록 이름, 글꼴이면 `lang` 도. */
+export interface RenumRow {
+  list: string;
+  lang?: number;
+  old: number;
+  new: number | null;
 }
 
 /** 4단계: 로컬 기록 하나와 그 번호(명령 ↔ 기록 연결). */
@@ -808,7 +832,7 @@ export class CollabEngine {
     for (const e of entries) {
       if (e.kind !== 'op' || out[e.m]) continue;
       const info = this.classifyFn(e.m);
-      out[e.m] = { conc: info.conc, section: info.section, roles: info.roles ?? [] };
+      out[e.m] = { conc: info.conc, section: info.section, roles: info.roles ?? [], ...(info.appendUnless ? { appendUnless: info.appendUnless } : {}) };
     }
     return JSON.stringify(out);
   }
@@ -822,6 +846,7 @@ export class CollabEngine {
     if (!doc) return { ok: false, rebased: false, dropped: 0, caret, error: '공유 문서가 없습니다' };
     const remote = entries.map((e) => structuredClone(e)) as Entry[];
     this.replaying = true;
+    let keep: number | null = null;
     try {
       if (this.unconfirmed.length === 0) {
         for (const e of remote) this.applyEntry(doc, e);
@@ -876,8 +901,12 @@ export class CollabEngine {
       this.fastStats.slow += 1;
 
       // 되감기 → 확정분 재적용 → 원격 적용 → 새 확정 스냅샷 → 보정 → 재적용
+      // 8단계 E1: 번호 인자(분류표 refs)가 있는 미확정 op 가 있으면, 되감기 전에 내가 덧붙인 서식 항목을 떠 두고 확정분 뒤의
+      // 길이를 옛 기준으로 적는다 — 재적용 때 그 op 의 번호를 옮긴 자리로 고친다.
+      keep = this.renumKeep(doc);
       doc.collabSnapshotRestore(this.snapshot);
       for (const e of this.acked) this.applyEntry(doc, structuredClone(e));
+      if (keep !== null) doc.collabRenumBase!(keep);
       for (const e of remote) this.applyEntry(doc, structuredClone(e));
       doc.collabSnapshotDiscard(this.snapshot);
       this.snapshot = doc.collabSnapshotSave();
@@ -895,7 +924,10 @@ export class CollabEngine {
           const e = res.pending[i];
           // U3: 미확정 복원 state 는 옛 바이트에 원격이 없다 — 보정된 범위(옮긴 lo)에서 다시 만든다
           if (e.kind === 'state' && e.range && typeof e.recipe === 'number') this.regenerate(doc, e);
-          else this.applyEntry(doc, e);
+          else {
+            if (keep !== null && e.kind === 'op') this.renumArgs(doc, keep, e);
+            this.applyEntry(doc, e);
+          }
           kept.push(e);
           keptLids.push(lidsOf(i));
         } catch (error) {
@@ -910,6 +942,8 @@ export class CollabEngine {
         }
       }
       const dropped = droppedEntries.length;
+      // 8단계 E1: 번호가 바뀐 내 미확정 서식 항목 — 되돌리기 스택이 들고 있는 번호를 고친다
+      const renumbered: RenumRow[] = keep !== null && doc.collabRenumMap ? JSON.parse(doc.collabRenumMap(keep)) : [];
       // 버린 복원 state 의 재료를 푼다(보정이 버린 것은 원래 기록, 재적용 실패는 보정된 기록 — 둘 다 같은 재료 번호)
       this.discardRecipes(droppedEntries);
       this.unconfirmed = kept;
@@ -924,13 +958,34 @@ export class CollabEngine {
         ok: true, rebased: true, dropped, droppedEntries, dropReason, droppedLids: [...droppedLids],
         remap: res.remoteAfter ?? remote, remapLocal: res.dropUndo ?? [],
         remapComplete: !reapplyFailed && (res.dropUndoComplete ?? (res.dropped ?? []).length === 0),
+        ...(renumbered.length ? { renumbered } : {}),
         caret: res.caret,
       };
     } catch (error) {
       return { ok: false, rebased: false, dropped: 0, caret, error: error instanceof Error ? error.message : String(error) };
     } finally {
+      if (keep !== null) {
+        try { doc.collabRenumDiscard?.(keep); } catch { /* 문서가 이미 해제됨 */ }
+      }
       this.replaying = false;
     }
+  }
+
+  /**
+   * 8단계 E1: 되감기 전에 확정 스냅샷 길이 이상 서식 항목(확정분과 내 미확정이 덧붙인 것)을 떠 둔다 — 재적용 때 op 의 번호
+   * 인자(분류표 `refs`)를 고치고, 끝나면 되돌리기 기록의 번호를 고칠 지도를 낸다. 보조가 없으면 `null`(전과 같다).
+   */
+  private renumKeep(doc: EngineDoc): number | null {
+    if (!doc.collabRenumKeep || !doc.collabRenumBase || this.snapshot === null) return null;
+    return doc.collabRenumKeep(this.snapshot);
+  }
+
+  /** 8단계 E1: op 의 번호 인자를 지금 문서에 맞춘다(고친 인자로 다시 보낸다). 찾지 못하면 던진다 — 재적용 실패로 버린다. */
+  private renumArgs(doc: EngineDoc, keep: number, e: Extract<Entry, { kind: 'op' }>): void {
+    const refs = this.classifyFn(e.m).refs;
+    if (!refs?.length || !doc.collabRenumArgs) return;
+    const out = doc.collabRenumArgs(keep, JSON.stringify(e.a), JSON.stringify(refs));
+    if (out) e.a = JSON.parse(out);
   }
 
   /**

@@ -144,8 +144,21 @@ const sectionIndex = (params) => {
 function validateOverride(name, o, params) {
   const where = `catalog-overrides.ts 의 ${name}`;
   if (o.sync && !['op', 'state', 'local', 'none'].includes(o.sync)) fail(`${where}: sync 값 ${o.sync}`);
-  if (o.conc && !['text', 'neutral', 'structural'].includes(o.conc)) fail(`${where}: conc 값 ${o.conc}`);
-  if ((['state', 'local', 'none'].includes(o.sync) || o.conc === 'neutral') && !o.why) fail(`${where}: state·local·none·neutral 은 why 가 필요합니다`);
+  if (o.conc && !['text', 'neutral', 'structural', 'append'].includes(o.conc)) fail(`${where}: conc 값 ${o.conc}`);
+  if ((['state', 'local', 'none'].includes(o.sync) || o.conc === 'neutral' || o.conc === 'append') && !o.why) fail(`${where}: state·local·none·neutral·append 는 why 가 필요합니다`);
+  // 8단계 E1: append 는 문단을 건드리지 않으므로 위치 역할이 없다. refs 는 기록하는 op 에만, appendUnless 는 append 에만.
+  if (o.conc === 'append' && o.roles?.length) fail(`${where}: append 는 roles 를 쓰지 않습니다`);
+  if (o.appendUnless && o.conc !== 'append') fail(`${where}: appendUnless 는 append 에만 씁니다`);
+  if (o.appendUnless && !(Number.isInteger(o.appendUnless.arg) && o.appendUnless.arg >= 0 && o.appendUnless.arg < params.length && typeof o.appendUnless.key === 'string')) fail(`${where}: appendUnless 형식`);
+  if (o.refs && ['state', 'local', 'none'].includes(o.sync)) fail(`${where}: refs 는 op 에만 씁니다`);
+  for (const r of o.refs ?? []) {
+    const lists = ['charShape', 'paraShape', 'style', 'numbering', 'bullet', 'borderFill', 'tabDef', 'font'];
+    const shapes = ['charMods', 'paraMods', 'runs', 'paraMeta', 'cellProps', 'cellBorderFillIds', 'style'];
+    if (!Number.isInteger(r.arg) || r.arg < 0 || r.arg >= params.length) fail(`${where}: refs 인자 위치 ${r.arg} 가 범위 밖`);
+    if ((r.list === undefined) === (r.json === undefined)) fail(`${where}: refs 항목은 list 와 json 중 하나만`);
+    if (r.list !== undefined && !lists.includes(r.list)) fail(`${where}: refs list 값 ${r.list}`);
+    if (r.json !== undefined && !shapes.includes(r.json)) fail(`${where}: refs json 값 ${r.json}`);
+  }
   if (['local', 'none'].includes(o.sync) && (o.conc || o.roles || o.ctx || o.layout)) fail(`${where}: local·none 은 기록하지 않으므로 conc·roles·ctx·layout 을 쓰지 않습니다`);
   for (const c of o.ctx ?? []) if (!['activeField', 'clipboard', 'memoTime'].includes(c)) fail(`${where}: ctx 값 ${c}`);
   if (o.perm !== undefined && !['form', 'memo'].includes(o.perm)) fail(`${where}: perm 값 ${o.perm}(form·memo, 없으면 edit)`);
@@ -192,6 +205,8 @@ for (const name of targets.sort()) {
   validateOverride(name, o, params);
   const entry = { sync: o.sync ?? 'op', conc: o.conc ?? 'structural', params, section };
   if (o.roles) entry.roles = o.roles;
+  if (o.refs?.length) entry.refs = o.refs;
+  if (o.appendUnless) entry.appendUnless = o.appendUnless;
   if (o.layout) entry.layout = true;
   if (o.ctx?.length) entry.ctx = o.ctx;
   if (o.perm) entry.perm = o.perm;
@@ -264,6 +279,8 @@ const summary = {
   text: counts((e) => e.sync === 'op' && e.conc === 'text'),
   neutral: counts((e) => e.sync === 'op' && e.conc === 'neutral'),
   structural: counts((e) => e.sync === 'op' && e.conc === 'structural'),
+  append: counts((e) => e.sync === 'op' && e.conc === 'append'),
+  refs: counts((e) => e.sync === 'op' && (e.refs?.length ?? 0) > 0),
   ctx: counts((e) => e.ctx?.length > 0),
   layout: counts((e) => e.layout === true),
   permForm: counts((e) => e.perm === 'form'),

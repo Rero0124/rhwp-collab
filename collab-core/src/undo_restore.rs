@@ -75,7 +75,7 @@ fn touched_span(r: &Rec) -> Option<(usize, usize, usize, i64)> {
             }
             span.map(|(a, b)| (sec, a, b, 0))
         }
-        Conc::Text => None,
+        Conc::Text | Conc::Append => None,
     }
 }
 
@@ -87,6 +87,9 @@ pub fn range_of(entries: &[Value], catalog: &Value) -> Value {
     let mut cur: Option<(usize, usize, usize, usize)> = None;
     for e in entries {
         let r = classify(e, catalog);
+        if r.conc == Conc::Append {
+            continue; // 8단계 E1: DocInfo 덧붙이기는 문단을 바꾸지 않는다(되돌려도 항목은 남긴다)
+        }
         let Some((sec, a, b, pd)) = touched_span(&r) else { return Value::Null };
         let next = match cur {
             None => (sec, a, b + 1, b + 1 - a),
@@ -152,6 +155,9 @@ fn map_range(it: &mut RangeItem, r: &Rec) {
     if r.state {
         it.mark("whole");
         return;
+    }
+    if r.conc == Conc::Append {
+        return; // 8단계 E1: DocInfo 덧붙이기는 범위 문단을 고치지 않는다
     }
     if let Some(t) = &r.text {
         match t.space() {
@@ -226,6 +232,7 @@ fn map_range(it: &mut RangeItem, r: &Rec) {
             }
         }
         Conc::Text => it.mark("structural"),
+        Conc::Append => {}
     }
 }
 
@@ -255,13 +262,6 @@ pub fn map_ranges(recs: &[Value], catalog: &Value, ranges: &[Value]) -> Value {
 
 // ── DocInfo 전제 ─────────────────────────────────────────────────────────
 
-/// raw_data(원본 레코드 바이트)를 비우고 본 다이제스트 — 직렬화기가 공개되지 않은 목록(번호·글머리표)에 쓴다.
-fn digest_wo_raw<T: Clone + Serialize>(x: &T, clear: fn(&mut T)) -> [u8; 32] {
-    let mut c = x.clone();
-    clear(&mut c);
-    record_digest(&c)
-}
-
 /// DocInfo 표시 — 목록마다 (항목 수, 앞부분 항목 저장 바이트의 해시). 되살릴 문단이 참조할 수 있는 DocInfo 목록이 나중에도
 /// 같은 번호·같은 내용으로 있는지(덧붙이기만 허용) 보는 기준이다. 참조한 항목만 보지 않는다 — 목록끼리 서로 참조해(문단
 /// 모양 → 번호·탭·테두리, 스타일 → 모양) 닫힘을 구해야 하므로, 보수적으로 목록 전체의 앞부분을 본다. 수백 바이트라 플러그인이
@@ -269,8 +269,9 @@ fn digest_wo_raw<T: Clone + Serialize>(x: &T, clear: fn(&mut T)) -> [u8; 32] {
 ///
 /// 같은 내용은 **저장할 때 쓰일 레코드 바이트**로 본다(업스트림 항목 직렬화기 — 원본 바이트가 아니라 모델에서 쓴다). 세션
 /// 안에서 만든 항목은 모델의 속성 비트(`attr` 등)가 저장 때 필드에서 다시 계산되므로, 결과(state)를 다시 읽은 문서와 모델
-/// 값으로 견주면 같은 항목도 다르게 나온다. 직렬화기가 공개되지 않은 번호·글머리표는 원본 바이트를 뺀 모델 값으로 본다(다시
-/// 읽은 뒤 거짓으로 막을 수 있다 — 안전 쪽). BinData 는 레코드(목록)와 내용 항목의 번호·확장자(내용 바이트는 보지 않는다 —
+/// 값으로 견주면 같은 항목도 다르게 나온다. 항목 직렬화기가 공개되지 않은 번호·글머리표는 그 항목 하나만 든 DocInfo 를
+/// 직렬화한 바이트로 본다(8단계 E1, [`renum::numbering_key`] — 전에는 원본 바이트를 뺀 모델 값이라 다시 읽은 번호를 거짓으로
+/// 막았다). BinData 는 레코드(목록)와 내용 항목의 번호·확장자(내용 바이트는 보지 않는다 —
 /// 같은 번호의 바이트를 제자리에서 바꾸는 차트 편집은 그 그림을 쓰는 문단에 그대로 보이는 것이 맞다).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DocInfoMark {
@@ -292,7 +293,6 @@ fn prefix_hash<T>(items: &[T], n: usize, key: impl Fn(&T) -> Vec<u8>) -> String 
 /// 목록마다의 (이름, 항목 열 → 해시) — 표시를 뜰 때와 견줄 때 같은 열을 쓴다.
 fn mark_lists(info: &DocInfo, bins: &[crate::model::bin_data::BinDataContent], n: impl Fn(&str, usize) -> usize) -> Vec<(&'static str, usize, String)> {
     use crate::serializer::doc_info as ser;
-    let raw = |x: [u8; 32]| x.to_vec();
     let one = |name: &'static str, len: usize, f: &dyn Fn(usize) -> String| {
         let k = n(name, len);
         (name, k, if k <= len { f(k) } else { String::new() })
@@ -302,8 +302,8 @@ fn mark_lists(info: &DocInfo, bins: &[crate::model::bin_data::BinDataContent], n
         one("border_fills", info.border_fills.len(), &|k| prefix_hash(&info.border_fills, k, ser::serialize_border_fill)),
         one("char_shapes", info.char_shapes.len(), &|k| prefix_hash(&info.char_shapes, k, ser::serialize_char_shape)),
         one("tab_defs", info.tab_defs.len(), &|k| prefix_hash(&info.tab_defs, k, ser::serialize_tab_def)),
-        one("numberings", info.numberings.len(), &|k| prefix_hash(&info.numberings, k, |x| raw(digest_wo_raw(x, |v| v.raw_data = None)))),
-        one("bullets", info.bullets.len(), &|k| prefix_hash(&info.bullets, k, |x| raw(digest_wo_raw(x, |v| v.raw_data = None)))),
+        one("numberings", info.numberings.len(), &|k| prefix_hash(&info.numberings, k, renum::numbering_key)),
+        one("bullets", info.bullets.len(), &|k| prefix_hash(&info.bullets, k, renum::bullet_key)),
         one("para_shapes", info.para_shapes.len(), &|k| prefix_hash(&info.para_shapes, k, ser::serialize_para_shape)),
         one("styles", info.styles.len(), &|k| prefix_hash(&info.styles, k, ser::serialize_style)),
         one("bin_data_content", bins.len(), &|k| prefix_hash(bins, k, |c| [c.id.to_le_bytes().to_vec(), c.extension.as_bytes().to_vec()].concat())),

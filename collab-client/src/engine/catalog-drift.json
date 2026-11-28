@@ -16,14 +16,20 @@
    "issue6179/right_tab_footer_logo.hwpx",
    "basic/BlogForm_BookReview.hwp",
    "basic/BlogForm_MovieReview.hwp",
-   "basic/BlogForm_Recipe.hwp"
+   "basic/BlogForm_Recipe.hwp",
+   "21868765_별표2_보건소_분장사무.hwp(번호 없음)",
+   "21_언어_기출_편집가능본.hwp(번호 없음)",
+   "hwp3-sample-hwp5.hwp(번호 없음)",
+   "hwp3-sample11-hwp5.hwp(번호 없음)",
+   "hwp3-sample13-hwp5.hwp(번호 없음)",
+   "hwp3-sample14-hwp5.hwp(번호 없음)"
   ],
   "features": 236,
-  "same": 191,
+  "same": 193,
   "differ": 0,
   "replay": 0,
-  "nocase": 45,
-  "seconds": 124
+  "nocase": 43,
+  "seconds": 209
  },
  "downgraded": {
   "applyCharFormatInCellEx": "사례 부족 (문서를 바꾼 성공 호출 1개 < 5, 성공 230/300)",
@@ -32,7 +38,6 @@
   "breakAtCursor": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 0/300)",
   "clearTableCellsAtCursor": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 0/300)",
   "convertToEditable": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 300/300)",
-  "createBullet": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 0/300)",
   "createMasterPage": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 0/300)",
   "deleteCellTableControlByPath": "사례 부족 (문서를 바꾼 성공 호출 4개 < 5, 성공 9/300)",
   "deleteComposeControl": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 0/300)",
@@ -40,7 +45,6 @@
   "deleteComposeControlInFootnote": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 0/300)",
   "deleteMasterPage": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 0/300)",
   "detachCaptionAt": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 300/300)",
-  "ensureDefaultNumbering": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 300/300)",
   "injectExternalImage": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 300/300)",
   "injectExternalImageByKey": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 300/300)",
   "insertAutoNumberAtCursor": "사례 부족 (문서를 바꾼 성공 호출 0개 < 5, 성공 0/300)",

@@ -23,8 +23,22 @@ export const FONT_POLICY = 'bundled-only' as const;
 
 export type CtxKey = 'activeField' | 'clipboard' | 'memoTime';
 
-/** `text`: §4.4 정밀 보정 / `neutral`: 구조 불변(§4.5) / `structural`: 구조를 바꿈(§4.5) */
-export type Conc = 'text' | 'neutral' | 'structural';
+/**
+ * `text`: §4.4 정밀 보정 / `neutral`: 구조 불변(§4.5) / `structural`: 구조를 바꿈(§4.5) / `append`(8단계 E1): DocInfo 목록에
+ * 항목을 찾거나 덧붙이기만 함(글머리표·번호·스타일·글꼴 만들기) — 어떤 편집과도 겹치지 않고 위치를 옮기지 않는다. 되돌리기는
+ * 항목을 남긴다(지우지 않는다). 빠른 경로는 막는다.
+ */
+export type Conc = 'text' | 'neutral' | 'structural' | 'append';
+
+/** 8단계 E1: 번호를 다시 매기는 DocInfo 목록(분류표 `refs`). 테두리/배경·번호·글머리표는 1 기준(0 = 없음), 나머지는 0 기준. */
+export type RefList = 'charShape' | 'paraShape' | 'style' | 'numbering' | 'bullet' | 'borderFill' | 'tabDef' | 'font';
+/** 8단계 E1: 번호가 든 JSON 인자의 모양. 키는 collab-core `renum.rs` `visit_json` 이 정본이다. */
+export type RefJson = 'charMods' | 'paraMods' | 'runs' | 'paraMeta' | 'cellProps' | 'cellBorderFillIds' | 'style';
+/**
+ * 8단계 E1: 인자 안의 DocInfo 번호. 되감기 재적용 때 내 미확정이 덧붙인 항목을 가리키면 옮긴 번호로 고친다.
+ * `{arg, list}` 숫자 인자 하나, `{arg, json}` 그 모양의 JSON 문자열 인자.
+ */
+export type RefRole = { arg: number; list: RefList } | { arg: number; json: RefJson };
 
 /**
  * `neutral` 연산의 위치 인자 의미. 텍스트 연산이 문단 번호·오프셋을 옮길 때 같이 옮긴다.
@@ -52,6 +66,10 @@ export interface CatalogEntry {
   section: number | null;
   /** `neutral` 의 위치 인자. 위치 인자가 없으면 빈 배열. */
   roles?: readonly Role[];
+  /** 8단계 E1: 인자 안의 DocInfo 번호(되감기 재적용 때 다시 매긴다). */
+  refs?: readonly RefRole[];
+  /** 8단계 E1: `append` 인데 이 JSON 인자에 `key` 가 있으면 덧붙이기가 아니다(구조 연산으로 본다 — `createStyle` 의 `index`). */
+  appendUnless?: { arg: number; key: string };
   /** 결과가 조판(쪽 나눔·렌더 위치)에 기댄다. 기록·재생·재적용 직전에 미뤄 둔 조판을 끝낸다. */
   layout?: boolean;
   /** 결과에 영향을 주는 로컬 세션 상태(숨은 입력). */
@@ -76,6 +94,8 @@ export interface CatalogOverride {
   sync?: Sync;
   conc?: Conc;
   roles?: readonly Role[];
+  refs?: readonly RefRole[];
+  appendUnless?: { arg: number; key: string };
   layout?: boolean;
   ctx?: readonly CtxKey[];
   why?: string;

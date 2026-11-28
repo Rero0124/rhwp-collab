@@ -47,6 +47,16 @@ const NO_STRUCT = flag('no-struct');
 const REWRITE_STATE = flag('rewrite-state');
 /** 4단계 U3: 스냅샷 명령의 범위 되돌리기를 섞는다 */
 const RANGE_UNDO = flag('range-undo');
+/**
+ * 8단계 E1: 서식 항목을 덧붙이는 편집을 섞는다(문단 서식 몫을 쓴다) — 글머리표·번호 단추(만들기 + 그 번호로 문단 서식), 스타일
+ * 만들기 + 적용, 글꼴 찾기·만들기 + 그 번호로 글자 서식, 다른 문단의 문단 모양 번호 그대로 쓰기(setParaShapeId).
+ */
+const DOCINFO = flag('docinfo');
+/**
+ * --docinfo 에서 번호 머리(문단 번호 켜기)를 빼고 글머리표로 바꾼다(원인 가르기). 번호 머리 문단이 있으면 서버 기록을 묶음
+ * 재생(`replayAll`)한 문서가 하나씩 적용한 참여자와 갈리는 일이 있다(8단계 E1 기록 — E1 전 빌드에서도 같다).
+ */
+const DOCINFO_NO_NUMBER = flag('no-number');
 /** 7단계 A 비교용: state 기록에 자동 범위 표시를 달지 않는다(처음 문서에만 — S3 의 새 참여자·재시작 문서는 단다) */
 const NO_STATE_HINT = flag('no-state-hint');
 /**
@@ -211,6 +221,7 @@ function randomEdit(r, doc) {
       doc.setCharShapeRuns(0, p, a, b, JSON.stringify(runs));
       return 'setCharShapeRuns';
     }
+    if (DOCINFO && kind < 0.89) return docInfoEdit(r, doc, s, p, len);
     if (kind < 0.89) {
       doc.applyParaFormat(0, p, JSON.stringify({ alignment: r.pick(['left', 'center', 'right', 'justify']) }));
       return 'applyParaFormat';
@@ -251,6 +262,45 @@ function randomEdit(r, doc) {
   } catch {
     return null; // 코어가 거절한 편집(기록되지 않음)
   }
+}
+
+/** 8단계 E1: 서식 항목을 덧붙이는 편집 하나(studio 의 단추·대화상자와 같은 짝). 이름은 앞 호출(덧붙이기) 쪽. */
+function docInfoEdit(r, doc, s, p, len) {
+  let k = r.int(6);
+  if (k === 1 && DOCINFO_NO_NUMBER) k = 0;
+  if (k === 0) {
+    const bid = doc.ensureDefaultBullet(r.pick(['●', '■', '◆', '▶', '★', '✓']));
+    doc.applyParaFormat(0, p, JSON.stringify({ headType: 'Bullet', numberingId: bid, paraLevel: 0 }));
+    return 'ensureDefaultBullet';
+  }
+  if (k === 1) {
+    const nid = r.chance(0.3) ? doc.ensureDefaultNumbering()
+      : doc.createNumbering(JSON.stringify({ levelFormats: [r.pick(['^1.', '^1)', '(^1)'])], numberFormats: [r.int(3)], startNumber: 1 + r.int(3) }));
+    doc.applyParaFormat(0, p, JSON.stringify({ headType: 'Number', numberingId: nid, paraLevel: 0 }));
+    return 'createNumbering';
+  }
+  if (k === 2) {
+    const sid = doc.createStyle(JSON.stringify({ name: `S${word(r, 2)}` }));
+    if (sid < 0) return null;
+    doc.applyStyle(0, p, sid);
+    return 'createStyle';
+  }
+  if (k === 3) {
+    if (len === 0) return null;
+    const fid = doc.findOrCreateFontId(r.pick(['굴림', '돋움', '바탕', '궁서', '맑은 고딕', '함초롬바탕', `F${r.int(50)}`]));
+    const a = r.int(len), b = a + 1 + r.int(len - a);
+    doc.applyCharFormat(0, p, a, b, JSON.stringify({ fontId: fid }));
+    return 'findOrCreateFontId';
+  }
+  if (k === 4) {
+    // 새 문단 모양(여백) 덧붙이기
+    doc.applyParaFormat(0, p, JSON.stringify({ marginLeft: 100 * (1 + r.int(30)) }));
+    return 'applyParaFormat';
+  }
+  // 다른 문단의 문단 모양 번호를 그대로 쓰기(서식 복사·되돌리기가 쓰는 연산) — 내 미확정 항목을 가리킬 수 있다
+  const q = r.int(s.paras);
+  doc.setParaShapeId(0, p, JSON.parse(doc.getParaPropertiesAt(0, q)).paraShapeId);
+  return 'setParaShapeId';
 }
 
 /** R11 관문용: text·neutral 만(셀 삭제·셀 서식 포함). `--only a,b` 로 종류를 좁힐 수 있다(원인 분리용). */
@@ -825,7 +875,7 @@ console.log(JSON.stringify({
   seeds: total.seeds, ops: OPS, clients: CLIENTS, failed: total.failed.length, failedSeeds: total.failed.slice(0, 20),
   edits: total.edits, made: total.made, madeByClass, dropped: total.dropped, droppedByClass: total.droppedByClass,
   conflictRateByClass: rate, dropReasons: total.reasons,
-  mix: MIX, realistic: REALISTIC, noStruct: NO_STRUCT, ...(S3 ? { s3: total.s3 } : {}), ...(REWRITE_STATE ? { rewrite: total.rewrite } : {}), ...(RANGE_UNDO ? { range: total.range } : {}), stateHints: total.stateHints, cellRatio: REALISTIC ? CELL_RATIO : undefined, fastEnabled: FAST, verifyFast: VERIFY_FAST,
+  mix: MIX, realistic: REALISTIC, noStruct: NO_STRUCT, ...(DOCINFO ? { docinfo: true } : {}), ...(S3 ? { s3: total.s3 } : {}), ...(REWRITE_STATE ? { rewrite: total.rewrite } : {}), ...(RANGE_UNDO ? { range: total.range } : {}), stateHints: total.stateHints, cellRatio: REALISTIC ? CELL_RATIO : undefined, fastEnabled: FAST, verifyFast: VERIFY_FAST,
   dropRate: total.edits ? `${((total.dropped / total.edits) * 100).toFixed(2)}%` : '-',
   dropPairs: Object.fromEntries(Object.entries(total.dropPairs).sort((a, b) => b[1] - a[1])),
   dropEvents: Object.values(total.reasons).reduce((n, v) => n + v, 0),

@@ -600,7 +600,7 @@ fn fragment_restore_state_passes_the_server_range_check() {
 fn hint_after(c: &mut CollabCore, edit: impl FnOnce(&mut CollabCore)) -> Value {
     let pre = c.snapshot_save();
     edit(c);
-    let v = c.state_range_hint(pre).unwrap();
+    let v = c.state_range_hint(pre, None).unwrap();
     c.snapshot_discard(pre);
     if let Some(id) = v["recipe"].as_u64() {
         recipe_discard(id as u32);
@@ -629,8 +629,24 @@ fn state_range_hint_finds_one_paragraph_range() {
 fn state_range_hint_refuses_docinfo_props_sections_and_no_change() {
     let mut c = doc_with(3);
     assert_eq!(hint_after(&mut c, |_| {})["reason"], json!("nochange"));
-    // 새 글자 모양을 덧붙이는 서식 → DocInfo 가 바뀜(덧붙이기여도 다시 만들 때 번호가 겹칠 수 있다)
-    assert_eq!(hint_after(&mut c, |c| { c.apply_char_format_native(0, 1, 0, 2, r#"{"bold":true}"#).unwrap(); })["reason"], json!("docinfo"));
+    // 8단계 E1: 새 글자 모양을 덧붙이는 서식은 범위 표시를 받는다(다시 만들 때 재료가 다시 매긴다)
+    assert_eq!(
+        hint_after(&mut c, |c| { c.apply_char_format_native(0, 1, 0, 2, r#"{"bold":true}"#).unwrap(); })["range"],
+        json!({ "section": 0, "lo": 1, "before": 1, "after": 1 })
+    );
+    // 기존 항목을 제자리에서 바꾸면 DocInfo 가 바뀜
+    assert_eq!(
+        hint_after(&mut c, |c| {
+            c.insert_text_native(0, 1, 0, "x").unwrap();
+            c.document.doc_info.char_shapes[0].base_size += 100;
+        })["reason"],
+        json!("docinfo")
+    );
+    // DocInfo 에만 덧붙임 — 문단 범위가 없다
+    assert_eq!(
+        hint_after(&mut c, |c| { c.document.doc_info.bullets.push(crate::model::style::Bullet { bullet_char: '◆', ..Default::default() }); })["reason"],
+        json!("docinfo-only")
+    );
     // 구역 정의의 해석 밖 꼬리가 바뀜
     assert_eq!(hint_after(&mut c, |c| { c.document.sections[0].section_def.raw_ctrl_extra.push(7); })["reason"], json!("section-def"));
     // 두 구역이 바뀜
@@ -643,7 +659,7 @@ fn state_range_hint_refuses_docinfo_props_sections_and_no_change() {
     });
     assert_eq!(v["reason"], json!("sections"), "{v}");
     // 스냅샷이 없으면 오류(엔진은 보통 state 로 보낸다)
-    assert!(c.state_range_hint(9999).is_err());
+    assert!(c.state_range_hint(9999, None).is_err());
 }
 
 #[test]
@@ -660,7 +676,7 @@ fn state_range_hint_recipe_rebuilds_after_a_remote_enter_and_passes_the_server_c
     let pre = client.snapshot_save();
     client.insert_text_native(0, 3, 0, "덧말").unwrap();
     client.split_paragraph_native(0, 3, 2, None).unwrap();
-    let v = client.state_range_hint(pre).unwrap();
+    let v = client.state_range_hint(pre, None).unwrap();
     client.snapshot_discard(pre);
     let range = v["range"].clone();
     // 가장 작은 차이: 나눈 뒤의 "p3" 가 원래 "p3" 와 같아 [2] → [2, "덧말"] 로 잡힌다
@@ -680,10 +696,10 @@ fn state_range_hint_recipe_rebuilds_after_a_remote_enter_and_passes_the_server_c
 #[test]
 fn state_recipe_from_the_current_document_rebuilds_that_range() {
     let mut c = doc_with(4);
-    assert!(c.state_recipe(0, 3, 2).is_err() && c.state_recipe(0, 1, 0).is_err() && c.state_recipe(1, 0, 1).is_err());
+    assert!(c.state_recipe(0, 3, 2, None).is_err() && c.state_recipe(0, 1, 0, None).is_err() && c.state_recipe(1, 0, 1, None).is_err());
     c.insert_text_native(0, 1, 0, "가").unwrap();
     c.insert_text_native(0, 2, 0, "나").unwrap();
-    let recipe = c.state_recipe(0, 1, 2).unwrap();
+    let recipe = c.state_recipe(0, 1, 2, None).unwrap();
     let mut other = doc_with(4);
     other.undo_reapply_range(recipe, &json!({ "section": 0, "lo": 1, "n": 2 })).unwrap();
     recipe_discard(recipe);
@@ -700,13 +716,13 @@ fn state_range_hint_refuses_changed_or_added_bin_data() {
         c.insert_text_native(0, 1, 0, "x").unwrap();
         c.document.bin_data_content[0].data = BinDataBytes::Loaded(vec![9, 2, 3]);
     });
-    assert_eq!(v["reason"], json!("docinfo"), "{v}");
+    assert_eq!(v["reason"], json!("bindata"), "{v}");
     // 그림 항목이 덧붙음
     let v = hint_after(&mut c, |c| {
         c.insert_text_native(0, 1, 0, "y").unwrap();
         c.document.bin_data_content.push(BinDataContent { id: 2, data: BinDataBytes::Loaded(vec![4]), extension: "png".into() });
     });
-    assert_eq!(v["reason"], json!("docinfo"), "{v}");
+    assert_eq!(v["reason"], json!("bindata"), "{v}");
     // 그림이 그대로면 표시
     let v = hint_after(&mut c, |c| { c.insert_text_native(0, 1, 0, "z").unwrap(); });
     assert_eq!(v["range"], json!({ "section": 0, "lo": 1, "before": 1, "after": 1 }), "{v}");
@@ -729,4 +745,206 @@ fn canonical_flow_checks_the_hint_on_the_rewritten_bytes() {
     sneaky.insert_text_native(0, 0, 0, "몰래").unwrap();
     assert_eq!(canonical_apply_hinted(&mut canon, &sneaky.export_state().unwrap(), &hint)["reason"], json!("range"));
     canon.snapshot_discard(start);
+}
+
+// ── 8단계 E1: 덧붙인 서식 항목 번호 다시 매기기 ────────────────────────────
+
+/// 같은 바이트에서 연 문서를 만드는 함수(정본·클라이언트).
+fn opened(n: usize) -> impl Fn() -> CollabCore {
+    let base = doc_with(n).export_state().unwrap();
+    move || {
+        let mut c = CollabCore::new(blank());
+        c.load_state(&base).unwrap();
+        c
+    }
+}
+
+/// 문단 `p` 첫 글자의 글자 모양 (번호, 모양).
+fn shape_at(c: &CollabCore, p: usize) -> (usize, &crate::model::style::CharShape) {
+    let id = c.document.sections[0].paragraphs[p].char_shapes[0].char_shape_id as usize;
+    (id, &c.document.doc_info.char_shapes[id])
+}
+
+/// 엔진이 범위 state 를 보낸 뒤처럼: 내보낸 바이트를 다시 읽고 그 바이트를 돌려준다.
+fn export_reload(c: &mut CollabCore) -> Vec<u8> {
+    let bytes = c.export_state().unwrap();
+    c.load_state(&bytes).unwrap();
+    bytes
+}
+
+const UNDERLINE: &str = r#"{"underline":true}"#;
+
+#[test]
+fn e1_recipe_renumbers_my_earlier_op_item_pushed_back_by_a_remote_append() {
+    // 7A ⑦ 의 원인: 앞선 내 서식 op 가 덧붙인 #k 를 쓰는 문단의 범위 state. 남의 밑줄이 먼저 #k 를 차지하면 내 굵게는 #k+1
+    let open = opened(5);
+    let (mut canon, mut a) = (open(), open());
+    let k = a.document.doc_info.char_shapes.len();
+    let confirmed = a.snapshot_save();
+    a.apply_char_format_native(0, 1, 0, 2, r#"{"bold":true}"#).unwrap();
+    assert_eq!(a.document.doc_info.char_shapes.len(), k + 1);
+    let pre = a.snapshot_save();
+    a.insert_text_native(0, 1, 1, "덧").unwrap();
+    let v = a.state_range_hint(pre, Some(confirmed)).unwrap();
+    a.snapshot_discard(pre);
+    let range = v["range"].clone();
+    assert_eq!(range, json!({ "section": 0, "lo": 1, "before": 1, "after": 1 }), "{v}");
+    let recipe = v["recipe"].as_u64().unwrap() as u32;
+    let plain = a.state_recipe(0, 1, 1, None).unwrap(); // 기준 없는 재료(7단계 A 까지)
+    // 정본 순서: B 의 밑줄(#k) → A 의 굵게(#k+1)
+    canon.apply_char_format_native(0, 3, 0, 2, UNDERLINE).unwrap();
+    canon.apply_char_format_native(0, 1, 0, 2, r#"{"bold":true}"#).unwrap();
+    // A 되감기: 확정 → B → 내 굵게 다시 → 범위 state 다시 만들기
+    a.snapshot_restore(confirmed).unwrap();
+    a.snapshot_discard(confirmed);
+    a.apply_char_format_native(0, 3, 0, 2, UNDERLINE).unwrap();
+    a.apply_char_format_native(0, 1, 0, 2, r#"{"bold":true}"#).unwrap();
+    assert_eq!(a.document.doc_info.char_shapes.len(), k + 2, "남의 모양 뒤로 밀린 내 굵게");
+    let err = a.undo_reapply_range(plain, &json!({ "section": 0, "lo": 1, "n": 1 })).unwrap_err();
+    assert!(err.to_string().contains("char_shapes"), "기준 없는 재료는 전처럼 버린다: {err}");
+    a.undo_reapply_range(recipe, &json!({ "section": 0, "lo": 1, "n": 1 })).unwrap();
+    recipe_discard(recipe);
+    recipe_discard(plain);
+    assert_eq!(texts(&a)[1], "p덧1");
+    let (id, shape) = shape_at(&a, 1);
+    assert!(id == k + 1 && shape.bold, "다시 만든 문단은 옮긴 내 굵게(#{}), 실제 #{id}", k + 1);
+    assert_eq!(a.document.doc_info.char_shapes.len(), k + 2, "찾았으므로 덧붙이지 않음");
+    let bytes = export_reload(&mut a);
+    assert_eq!(canonical_apply_hinted(&mut canon, &bytes, &range), json!({ "ok": true }));
+    assert_eq!(canon.digest(), a.digest());
+}
+
+#[test]
+fn e1_recipe_appends_the_states_own_item_when_the_rebuilt_document_lacks_it() {
+    // 범위 state 자신이 덧붙인 항목(#k)은 되감은 문서에 없다 — 남의 #k 뒤에 다시 덧붙이고 그 번호를 쓴다
+    let open = opened(4);
+    let (mut canon, mut a) = (open(), open());
+    let k = a.document.doc_info.char_shapes.len();
+    let confirmed = a.snapshot_save();
+    let pre = a.snapshot_save();
+    a.apply_char_format_native(0, 1, 0, 2, r#"{"italic":true}"#).unwrap();
+    let v = a.state_range_hint(pre, Some(confirmed)).unwrap();
+    a.snapshot_discard(pre);
+    let range = v["range"].clone();
+    assert_eq!(range, json!({ "section": 0, "lo": 1, "before": 1, "after": 1 }), "{v}");
+    let recipe = v["recipe"].as_u64().unwrap() as u32;
+    canon.apply_char_format_native(0, 2, 0, 2, UNDERLINE).unwrap();
+    a.snapshot_restore(confirmed).unwrap();
+    a.snapshot_discard(confirmed);
+    a.apply_char_format_native(0, 2, 0, 2, UNDERLINE).unwrap();
+    a.undo_reapply_range(recipe, &json!({ "section": 0, "lo": 1, "n": 1 })).unwrap();
+    recipe_discard(recipe);
+    let (id, shape) = shape_at(&a, 1);
+    assert!(id == k + 1 && shape.italic, "남의 #{k} 뒤에 덧붙인 내 기울임, 실제 #{id}");
+    let bytes = export_reload(&mut a);
+    assert_eq!(canonical_apply_hinted(&mut canon, &bytes, &range), json!({ "ok": true }));
+    assert_eq!(canon.digest(), a.digest());
+}
+
+#[test]
+fn e1_recipe_still_refuses_when_a_confirmed_item_changed_in_place() {
+    let mut a = doc_with(3);
+    let confirmed = a.snapshot_save();
+    let pre = a.snapshot_save();
+    a.insert_text_native(0, 1, 0, "x").unwrap();
+    let v = a.state_range_hint(pre, Some(confirmed)).unwrap();
+    a.snapshot_discard(pre);
+    let recipe = v["recipe"].as_u64().unwrap() as u32;
+    a.snapshot_restore(confirmed).unwrap();
+    a.snapshot_discard(confirmed);
+    a.document.doc_info.char_shapes[0].base_size += 100; // 남이 기존 항목을 제자리에서 바꿈
+    let err = a.undo_reapply_range(recipe, &json!({ "section": 0, "lo": 1, "n": 1 })).unwrap_err();
+    recipe_discard(recipe);
+    assert!(err.to_string().contains("기존 항목"), "{err}");
+}
+
+#[test]
+fn e1_bullet_append_passes_the_server_check() {
+    // 글머리표를 덧붙인 범위 state — bullet_count(파생값)를 같다고 요구하던 정본 확인이 거절했다
+    use crate::model::style::Bullet;
+    let open = opened(3);
+    let (mut canon, mut a) = (open(), open());
+    let pre = a.snapshot_save();
+    a.document.doc_info.bullets.push(Bullet { bullet_char: '◆', attr: 1 << 3, text_distance: 50, char_shape_id: u32::MAX, ..Default::default() });
+    let id = a.document.doc_info.bullets.len();
+    a.apply_para_format_native(0, 1, &format!(r#"{{"headType":"Bullet","numberingId":{id},"paraLevel":0}}"#)).unwrap();
+    let v = a.state_range_hint(pre, None).unwrap();
+    a.snapshot_discard(pre);
+    if let Some(r) = v["recipe"].as_u64() {
+        recipe_discard(r as u32);
+    }
+    assert_eq!(v["range"], json!({ "section": 0, "lo": 1, "before": 1, "after": 1 }), "{v}");
+    assert_eq!(canonical_apply_hinted(&mut canon, &a.export_state().unwrap(), &v["range"]), json!({ "ok": true }));
+}
+
+#[test]
+fn e1_bullet_count_is_compared_only_while_both_have_no_bullets() {
+    use crate::model::style::Bullet;
+    let (mut a, mut b) = (DocInfo::default(), DocInfo::default());
+    a.bullet_count = 2;
+    b.bullet_count = 3;
+    assert!(check_doc_info(&a, &b).is_err(), "글머리표가 없으면 보존값이 같아야 한다");
+    b.bullets.push(Bullet::default());
+    assert!(check_doc_info(&a, &b).is_ok(), "덧붙였으면 저장 때 그 수로 다시 쓰인다");
+    a.bullets.push(Bullet::default());
+    assert!(check_doc_info(&a, &b).is_ok());
+}
+
+#[test]
+fn e1_renum_maps_inner_refs_self_next_style_and_rolls_back_on_overflow() {
+    use super::super::renum;
+    use crate::model::style::Font;
+    let d = blank();
+    let base_mark = DocInfoMark::of(&d.document);
+    let base = |l: List| base_mark.base_len(l);
+    let (f0, k, s0) = (d.document.doc_info.font_faces[0].len(), d.document.doc_info.char_shapes.len(), d.document.doc_info.styles.len());
+    // 내 미확정: 글꼴 f0 → 그 글꼴을 쓰는 글자 모양 k → 그 모양을 쓰고 다음 스타일이 자기 자신인 스타일 s0
+    let mut mine = d.document.clone();
+    mine.doc_info.font_faces[0].push(Font { name: "내글꼴".into(), ..Default::default() });
+    let mut cs = mine.doc_info.char_shapes[0].clone();
+    cs.font_ids[0] = f0 as u16;
+    cs.bold = true;
+    mine.doc_info.char_shapes.push(cs);
+    let mut st = mine.doc_info.styles[0].clone();
+    st.local_name = "내 스타일".into();
+    st.char_shape_id = k as u16;
+    st.next_style_id = s0 as u8;
+    mine.doc_info.styles.push(st);
+    let mut paras = mine.sections[0].paragraphs[..1].to_vec();
+    paras[0].style_id = s0 as u8;
+    paras[0].char_shapes[0].char_shape_id = k as u32;
+    let carried = renum::carry(&mine.doc_info, &base, &mut paras);
+    let got: Vec<(List, usize)> = carried.iter().map(|(l, i, _)| (*l, *i)).collect();
+    assert_eq!(got, vec![(List::Font(0), f0), (List::CharShape, k), (List::Style, s0)]);
+    // 되감은 문서: 남이 글꼴·모양·스타일을 하나씩 먼저 덧붙였고, 내 글꼴 op 가 그 뒤에 다시 얹혔다
+    let mut now = d.document.doc_info.clone();
+    now.font_faces[0].push(Font { name: "남글꼴".into(), ..Default::default() });
+    now.font_faces[0].push(Font { name: "내글꼴".into(), ..Default::default() });
+    let mut other = now.char_shapes[0].clone();
+    other.italic = true;
+    now.char_shapes.push(other);
+    let mut ost = now.styles[0].clone();
+    ost.local_name = "남 스타일".into();
+    now.styles.push(ost);
+    let mut out = paras.clone();
+    assert!(renum::apply(&mut now, &base, &carried, &mut out).unwrap(), "모양·스타일은 덧붙임");
+    assert_eq!(now.char_shapes[k + 1].font_ids[0] as usize, f0 + 1, "안쪽 글꼴 참조를 옮긴 자리로");
+    assert!(now.char_shapes[k + 1].bold);
+    let s = &now.styles[s0 + 1];
+    assert!(s.local_name == "내 스타일" && s.char_shape_id as usize == k + 1 && s.next_style_id as usize == s0 + 1, "{s:?}");
+    assert_eq!((out[0].style_id as usize, out[0].char_shapes[0].char_shape_id as usize), (s0 + 1, k + 1));
+    // 같은 재료를 한 번 더(되감기가 또 일어남): 이번에는 모두 찾아 덧붙이지 않는다
+    let mut again = paras.clone();
+    assert!(!renum::apply(&mut now, &base, &carried, &mut again).unwrap());
+    assert_eq!((again[0].style_id as usize, again[0].char_shapes[0].char_shape_id as usize), (s0 + 1, k + 1));
+    // 스타일 번호가 u8 을 넘으면 오류이고 덧붙인 것을 되돌린다
+    let mut full = d.document.doc_info.clone();
+    while full.styles.len() < 300 {
+        let mut x = full.styles[0].clone();
+        x.local_name = format!("남{}", full.styles.len());
+        full.styles.push(x);
+    }
+    let lens = (full.font_faces[0].len(), full.char_shapes.len(), full.styles.len());
+    assert!(renum::apply(&mut full, &base, &carried, &mut paras.clone()).is_err());
+    assert_eq!((full.font_faces[0].len(), full.char_shapes.len(), full.styles.len()), lens, "되돌림");
 }

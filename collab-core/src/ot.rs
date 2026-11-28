@@ -1769,3 +1769,7 @@ mod ot_tests;
 // 그 JS 표면. 자식 모듈이라 ot 의 비공개 항목과 CollabCore 의 비공개 항목을 쓸 수 있다.
 #[path = "undo_restore.rs"]
 pub mod undo_restore;
+
+// 8단계 E1: 내 미확정이 덧붙인 DocInfo 항목의 번호 다시 매기기(범위 state 재료·op 인자).
+#[path = "renum.rs"]
+pub(crate) mod renum;

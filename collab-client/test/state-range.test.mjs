@@ -1,5 +1,5 @@
 // 7단계 A: 결과 전송(state)에 자동 범위 표시 (docs/collab-stage7.md A). 보내는 쪽이 state 가 될 호출 직전 스냅샷과 견주어
-// 한 구역의 연속 문단 범위만 바뀌었고 DocInfo 가 그대로면 범위 표시를 단다 — 받는 쪽은 그 범위의 구조 편집으로 보고 보정하므로
+// 한 구역의 연속 문단 범위만 바뀌었고 DocInfo 는 덧붙이기만 했으면(8단계 E1) 범위 표시를 단다 — 받는 쪽은 그 범위의 구조 편집으로 보고 보정하므로
 // 왕복 중이던 남의 입력이 취소되지 않는다. 실패는 언제나 보통 state 로(편집은 막지 않음), 미리 뜬 스냅샷은 언제나 버린다.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -129,7 +129,7 @@ test('7A ⑥ 보내지 않은 범위 state 둘은 두 범위를 합친 하나로
   assert.deepEqual(leftovers(r), [[0, 0], [0, 0]]);
 });
 
-test('7A ⑦ 앞선 내 서식 op 가 덧붙인 항목 번호가 남의 덧붙임으로 밀리면: 범위 state 는 다시 만들지 않고 충돌(표시 없는 때와 같은 결과), 수렴', () => {
+test('7A ⑦ → 8단계 E1: 앞선 내 서식 op 가 덧붙인 항목 번호가 남의 덧붙임으로 밀려도 범위 state 를 옮긴 번호로 다시 만든다 — 취소 0, 수렴', () => {
   const r = room(4);
   r.b.doc.applyCharFormat(0, 3, 0, 2, JSON.stringify({ italic: true })); // B: 글자 모양 덧붙임(#k)
   r.b.flush();
@@ -138,8 +138,34 @@ test('7A ⑦ 앞선 내 서식 op 가 덧붙인 항목 번호가 남의 덧붙�
   assert.equal(r.a.engine.stateHints.hinted, 1);
   r.server.drain([r.b, r.a]);
   converged(r);
-  assert.equal(r.a.dropped, 1, '범위 state 만 버림(앞의 서식 op 는 다시 적용됨)');
+  assert.equal(r.a.dropped, 0, `A 의 범위 state 도 남는다: ${r.a.drops.join(' / ')}`);
   assert.equal(r.b.dropped, 0);
   assert.equal(r.server.rangeRejects, 0);
+  for (const c of r.all) {
+    const at = (p, o) => JSON.parse(c.doc.getCharPropertiesAt(0, p, o));
+    assert.ok(at(1, 1).bold && !at(1, 1).italic, `${c.id}: 덧말 문단의 굵게는 A 의 것(옮긴 번호)`);
+    assert.ok(at(3, 0).italic && !at(3, 0).bold, `${c.id}: B 의 기울임`);
+  }
+  assert.deepEqual(leftovers(r), [[0, 0], [0, 0]]);
+});
+
+test('8단계 E1 ① 보내지 않은 범위 state 둘을 합친 재료도 내 덧붙인 항목을 담는다 — 남의 덧붙임 뒤에서 다시 만들어 취소 0', () => {
+  const r = room(5);
+  r.b.doc.applyCharFormat(0, 4, 0, 2, JSON.stringify({ underline: true })); // B: #k
+  r.b.flush();
+  r.a.doc.applyCharFormat(0, 1, 0, 2, JSON.stringify({ bold: true })); // A: #k
+  r.a.doc.applyCharFormat(0, 2, 0, 2, JSON.stringify({ italic: true })); // A: #k+1
+  ruby(r.a.doc, 1);
+  ruby(r.a.doc, 2); // 두 범위 state → 하나로 합침(합친 재료는 #k·#k+1 을 담는다)
+  assert.equal(r.a.engine.pendingCount, 3, '서식 op 둘 + 합쳐진 범위 state 하나');
+  assert.equal(r.a.engine.recipeCount(), 1);
+  r.server.drain([r.b, r.a]);
+  converged(r);
+  assert.equal(r.a.dropped, 0, r.a.drops.join(' / '));
+  assert.equal(r.server.rangeRejects, 0);
+  for (const c of r.all) {
+    const at = (p, o) => JSON.parse(c.doc.getCharPropertiesAt(0, p, o));
+    assert.ok(at(1, 1).bold && at(2, 1).italic && at(4, 0).underline, c.id);
+  }
   assert.deepEqual(leftovers(r), [[0, 0], [0, 0]]);
 });

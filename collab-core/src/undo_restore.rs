@@ -15,7 +15,10 @@
 //!   뜬 DocInfo 표시([`DocInfoMark`])로 전제를 본다.
 //! - [`CollabCore::check_range_hint`]: 서버 정본 — 범위 표시가 붙은 state 를 읽은 뒤, 범위 밖이 적용 전과 같은지 확인한다.
 //! - [`CollabCore::state_range_hint`](7단계 A): 되돌리기 밖의 일반 state 에도 범위 표시를 단다 — 호출 직전 스냅샷과 견주어
-//!   한 구역의 연속 문단 범위만 바뀌었고 DocInfo 가 그대로면.
+//!   한 구역의 연속 문단 범위만 바뀌었고 DocInfo 는 덧붙이기만 했으면(8단계 E1).
+//! - 8단계 E1: 재료는 확정 스냅샷의 목록 길이(기준)와 재료 문단이 가리키는 기준 이상 항목(내 미확정이 덧붙인 것)을 담는다.
+//!   다시 만들 때 그 항목을 지금 문서에 다시 매긴다([`super::renum`]) — 남이 그사이 같은 목록에 덧붙여 번호가 밀려도
+//!   버리지 않는다.
 //!
 //! 이 모듈은 `ot` 의 자식이다(분류·발자국을 다시 쓴다). 문서를 바꾸는 부분(`CollabCore` impl)도 여기 둔다 — `lib.rs`·
 //! `wasm.rs` 를 고치지 않고 JS 표면도 이 파일에 둔다(맨 아래).
@@ -26,6 +29,7 @@ use std::collections::HashMap;
 use serde::Serialize;
 use serde_json::{json, Value};
 
+use super::renum::{self, Carried, List};
 use super::{cell_space_of, classify, touches, Conc, Rec, Space, TOp, Touch};
 use crate::collab::CollabCore;
 use crate::document_core::DocumentCore;
@@ -338,6 +342,29 @@ impl DocInfoMark {
         Ok(())
     }
 
+    /// 8단계 E1: 다시 매기는 목록의 기준 길이(이 표시가 보는 앞부분 항목 수).
+    pub(crate) fn base_len(&self, l: List) -> usize {
+        match l.mark_name() {
+            Some(name) => self.lists.iter().find(|(n, _, _)| *n == name).map_or(0, |(_, k, _)| *k),
+            None => {
+                let List::Font(lang) = l else { return 0 };
+                self.fonts.get(lang as usize).map_or(0, |(k, _)| *k)
+            }
+        }
+    }
+
+    /// 8단계 E1: 재료의 표시 — 다시 매기는 목록·글꼴은 확정 스냅샷의 앞부분(`base`), BinData 는 재료 문단을 뜬 문서의
+    /// 앞부분(`src`)을 본다(BinData 는 다시 매기지 않으므로 지금처럼 재료 때 길이 전체가 그대로여야 한다).
+    pub(crate) fn based(base: &DocInfoMark, src: &DocInfoMark) -> DocInfoMark {
+        let lists = base
+            .lists
+            .iter()
+            .zip(&src.lists)
+            .map(|(b, s)| if b.0.starts_with("bin_data") { s.clone() } else { b.clone() })
+            .collect();
+        DocInfoMark { lists, fonts: base.fonts.clone() }
+    }
+
     pub(crate) fn json(&self) -> Value {
         json!({
             "lists": self.lists.iter().map(|(n, k, h)| json!([n, k, h])).collect::<Vec<_>>(),
@@ -361,10 +388,15 @@ impl DocInfoMark {
 
 /// 복원 재료: 되살린 원본 문단과 그때의 DocInfo 표시. 보낸 쪽의 미확정 복원 state 가 보정되면 이것으로 새 문서 위에서 다시
 /// 만든다. 엔진이 그 state 를 확정·버림·리셋할 때 푼다. studio 스냅샷(redo 쪽 `afterId`)은 redo 직후 지워지므로 따로 둔다.
+///
+/// 8단계 E1: 엔진이 확정 스냅샷(기준)을 주면 `mark` 는 기준의 앞부분이고(BinData 는 재료 때 길이), `carried` 는 재료 문단이
+/// 가리키는 기준 이상 항목이다 — 다시 만들 때 지금 문서에 다시 매긴다. 기준이 없으면 `mark` 는 재료 때 목록 전체이고
+/// `carried` 는 비어 있다(전과 같다).
 struct Recipe {
     section: usize,
     paras: Vec<Paragraph>,
     mark: DocInfoMark,
+    carried: Carried,
 }
 
 thread_local! {
@@ -403,6 +435,11 @@ fn span_of(v: &Value, what: &str) -> Result<(usize, usize), HwpError> {
     }
 }
 
+/// 8단계 E1: 복원 지정의 `base`(엔진의 확정 스냅샷 id, 없으면 전과 같은 재료).
+fn base_of(spec: &Value) -> Option<u32> {
+    spec.get("base").and_then(Value::as_u64).and_then(|v| u32::try_from(v).ok())
+}
+
 fn bad(detail: impl Into<String>) -> HwpError {
     HwpError::RenderError(format!("범위 복원: {}", detail.into()))
 }
@@ -436,6 +473,22 @@ impl CollabCore {
     /// studio 스냅샷 저장소의 문서.
     fn studio_snapshot(&self, id: u32) -> Option<&Document> {
         self.inner.snapshot_store.iter().find(|(sid, _, _)| *sid == id).map(|(_, d, _)| d)
+    }
+
+    /// collab 자체 스냅샷의 문서.
+    fn collab_snapshot(&self, id: u32) -> Option<&Document> {
+        self.snapshots.iter().find(|(sid, _)| *sid == id).map(|(_, s)| &s.document)
+    }
+
+    /// 재료를 만든다. `paras` 는 지금 문서 구역 `section` 에 막 놓인 문단(참조가 지금 문서 번호), `src` 는 그 문단을 뜬
+    /// 문서의 DocInfo 표시, `base` 는 엔진의 확정 스냅샷 id(8단계 E1 — 없거나 찾지 못하면 전과 같은 재료).
+    fn make_recipe(&self, section: usize, mut paras: Vec<Paragraph>, src: DocInfoMark, base: Option<u32>) -> Recipe {
+        let Some(b) = base.and_then(|id| self.collab_snapshot(id)) else {
+            return Recipe { section, paras, mark: src, carried: Vec::new() };
+        };
+        let mark = DocInfoMark::based(&DocInfoMark::of(b), &src);
+        let carried = renum::carry(&self.inner.document.doc_info, &|l| mark.base_len(l), &mut paras);
+        Recipe { section, paras, mark, carried }
     }
 
     /// 범위 복원을 할 수 있는가. `spec = {section, src: {lo, n}, dst: {lo, n}, counts?}` — 스냅샷의 src 를 지금 문서의 dst
@@ -482,8 +535,9 @@ impl CollabCore {
         let (slo, sn) = span_of(&spec["src"], "src")?;
         let (dlo, dn) = span_of(&spec["dst"], "dst")?;
         let snap = self.studio_snapshot(snapshot_id).expect("위에서 확인한 스냅샷");
-        let recipe = Recipe { section, paras: snap.sections[section].paragraphs[slo..slo + sn].to_vec(), mark: DocInfoMark::of(snap) };
-        splice(&mut self.inner, section, dlo, dn, &recipe.paras)?;
+        let (paras, src) = (snap.sections[section].paragraphs[slo..slo + sn].to_vec(), DocInfoMark::of(snap));
+        splice(&mut self.inner, section, dlo, dn, &paras)?;
+        let recipe = self.make_recipe(section, paras, src, base_of(spec));
         Ok(keep_recipe(recipe))
     }
 
@@ -492,15 +546,24 @@ impl CollabCore {
     pub fn undo_reapply_range(&mut self, recipe_id: u32, spec: &Value) -> Result<(), HwpError> {
         let (lo, n) = span_of(spec, "dst")?;
         let section = spec.get("section").and_then(Value::as_u64).ok_or_else(|| bad("section 이 없음"))? as usize;
-        let paras = RECIPES.with(|r| -> Result<Vec<Paragraph>, HwpError> {
+        let (mut paras, mark, carried) = RECIPES.with(|r| -> Result<_, HwpError> {
             let r = r.borrow();
             let recipe = r.1.get(&recipe_id).ok_or_else(|| bad(format!("복원 재료 {recipe_id} 없음")))?;
             if recipe.section != section {
                 return Err(bad("구역이 다름"));
             }
             recipe.mark.matches(&self.inner.document).map_err(bad)?;
-            Ok(recipe.paras.clone())
+            Ok((recipe.paras.clone(), recipe.mark.clone(), recipe.carried.clone()))
         })?;
+        // 8단계 E1: 내 미확정이 덧붙인 항목을 지금 문서에 다시 매긴다(끼우기 전 — 줄 위치 계산이 새 항목을 본다). 끼우기가
+        // 실패하면 부르는 쪽이 이 state 를 버리고, 덧붙인 항목은 다음 되감기 때 사라진다.
+        let doc = &mut self.inner.document;
+        if lo + n > doc.sections.get(section).map_or(0, |s| s.paragraphs.len()) {
+            return Err(bad(format!("구역 {section} 의 [{lo}, {}) 가 문단 수를 넘음", lo + n)));
+        }
+        if renum::apply(&mut doc.doc_info, &|l| mark.base_len(l), &carried, &mut paras).map_err(bad)? {
+            self.inner.rebuild_resolved_styles();
+        }
         splice(&mut self.inner, section, lo, n, &paras)
     }
 
@@ -563,7 +626,8 @@ impl CollabCore {
         splice(&mut self.inner, section, dlo, dn, &paras)?;
         self.inner.fragment_store.remove(pos);
         let mark = DocInfoMark::parse(mark).expect("위에서 확인한 표시");
-        Ok(keep_recipe(Recipe { section, paras, mark }))
+        let recipe = self.make_recipe(section, paras, mark, base_of(spec));
+        Ok(keep_recipe(recipe))
     }
 
     /// 서버 정본: 범위 표시(`{section, lo, before, after}`)가 붙은 state 를 읽은 지금 문서가, 자체 스냅샷 `snapshot_id`
@@ -756,7 +820,9 @@ fn check_doc_info(a: &DocInfo, b: &DocInfo) -> Result<(), String> {
     if extra_records.len() != b.extra_records.len() || extra_records.iter().zip(&b.extra_records).any(|(x, y)| record_digest(x) != record_digest(y)) {
         return Err("DocInfo 기타 레코드가 바뀜".into());
     }
-    if *bullet_count != b.bullet_count
+    // bullet_count 는 글머리표가 있으면 저장 때 그 수로 다시 쓰이는 파생값이다(다시 읽으면 그 수가 된다) — 글머리표
+    // 목록 덧붙이기는 위에서 봤으므로, 둘 다 글머리표가 없을 때만 보존값이 같은지 본다(8단계 E1).
+    if (bullets.is_empty() && b.bullets.is_empty() && *bullet_count != b.bullet_count)
         || *memo_shape_count != b.memo_shape_count
         || memo_properties_xml != &b.memo_properties_xml
         || hwpx_head_tail != &b.hwpx_head_tail
@@ -770,13 +836,24 @@ fn check_doc_info(a: &DocInfo, b: &DocInfo) -> Result<(), String> {
 // ── 7단계 A: 결과 전송에 자동 범위 표시 ───────────────────────────────────────
 
 /// 호출 전 문서 `pre` → 지금 문서 `now` 의 차이가 한 구역의 연속 문단 범위뿐이면 (구역, lo, before, after). 아니면 사유:
-/// `nochange` 바뀐 것 없음, `docinfo` DocInfo·BinData 가 바뀜(덧붙이기 포함 — 다시 만들 때 남이 그사이 덧붙인 항목과 번호가
-/// 겹칠 수 있다), `props` 문서 속성·메모 관계, `sections` 구역 수가 다르거나 둘 이상 바뀜, `section-def` 그 구역의 구역 정의·
-/// 꼬리 기록이 바뀜. 범위는 앞 공통 문단(줄 정보 그대로)과 뒤 공통 문단(줄 세로 위치 뺌 — 서버 확인과 같다)을 깎아 구한다.
+/// `nochange` 바뀐 것 없음, `docinfo-only` DocInfo 에만 덧붙임(문단 범위가 없다), `bindata` BinData 가 바뀜(덧붙이기
+/// 포함 — 그림 번호는 다시 매기지 않는다), `docinfo` DocInfo 의 기존 항목이 바뀜(덧붙이기는 된다 — 8단계 E1, 다시 만들 때
+/// 다시 매긴다), `props` 문서 속성·메모 관계, `sections` 구역 수가 다르거나 둘 이상 바뀜, `section-def` 그 구역의 구역
+/// 정의·꼬리 기록이 바뀜. 범위는 앞 공통 문단(줄 정보 그대로)과 뒤 공통 문단(줄 세로 위치 뺌 — 서버 확인과 같다)을 깎아
+/// 구한다.
 fn state_range(pre: &Document, now: &Document) -> Result<(usize, usize, usize, usize), &'static str> {
-    if DocInfoMark::of(pre) != DocInfoMark::of(now) || check_bins(&pre.bin_data_content, &now.bin_data_content).is_err() || pre.bin_data_content.len() != now.bin_data_content.len() {
+    if pre.doc_info.bin_data_list.len() != now.doc_info.bin_data_list.len()
+        || pre.bin_data_content.len() != now.bin_data_content.len()
+        || check_bins(&pre.bin_data_content, &now.bin_data_content).is_err()
+    {
+        return Err("bindata");
+    }
+    if DocInfoMark::of(pre).matches(now).is_err() {
         return Err("docinfo");
     }
+    // 앞부분이 같으므로 덧붙였는지는 길이로 안다(지금 문서를 한 번 더 해시하지 않는다)
+    let lens = |d: &DocInfo| (List::lens(d), d.font_faces.iter().map(Vec::len).collect::<Vec<_>>());
+    let appended = lens(&pre.doc_info) != lens(&now.doc_info);
     if props_digest(&pre.doc_properties) != props_digest(&now.doc_properties) || pre.memo_parents != now.memo_parents {
         return Err("props");
     }
@@ -785,7 +862,7 @@ fn state_range(pre: &Document, now: &Document) -> Result<(usize, usize, usize, u
     }
     let changed: Vec<usize> = (0..pre.sections.len()).filter(|&i| section_model_digest(&pre.sections[i]) != section_model_digest(&now.sections[i])).collect();
     let sec = match changed.as_slice() {
-        [] => return Err("nochange"),
+        [] => return Err(if appended { "docinfo-only" } else { "nochange" }),
         [one] => *one,
         _ => return Err("sections"),
     };
@@ -821,14 +898,10 @@ impl CollabCore {
     /// 한 번 더 확인한다(DocInfo `check_doc_info`, 그 구역 `compare_section` — 다른 구역은 `state_range` 가 같은
     /// `section_model_digest` 로 이미 견줬으므로 다시 해시하지 않는다. 큰 문서에서 비용의 대부분이 구역 해시다). 엔진은
     /// **내보내기→다시 읽기 전에** 부른다(다시 읽은 문서는 항등이 아니라 범위 밖도 달라 보인다).
+    /// `base` 는 엔진의 확정 스냅샷 id(8단계 E1 — 재료가 기준 이상 항목을 담아 다시 만들 때 다시 매긴다).
     /// 반환 `{"range":{..},"recipe":n}` | `{"reason":".."}`.
-    pub fn state_range_hint(&self, pre_snapshot: u32) -> Result<Value, HwpError> {
-        let pre = self
-            .snapshots
-            .iter()
-            .find(|(id, _)| *id == pre_snapshot)
-            .map(|(_, s)| &s.document)
-            .ok_or_else(|| bad(format!("collab 스냅샷 {pre_snapshot} 없음")))?;
+    pub fn state_range_hint(&self, pre_snapshot: u32, base: Option<u32>) -> Result<Value, HwpError> {
+        let pre = self.collab_snapshot(pre_snapshot).ok_or_else(|| bad(format!("collab 스냅샷 {pre_snapshot} 없음")))?;
         let now = &self.inner.document;
         let found = state_range(pre, now).and_then(|r| {
             check_doc_info(&pre.doc_info, &now.doc_info)
@@ -838,7 +911,8 @@ impl CollabCore {
         });
         Ok(match found {
             Ok((section, lo, before, after)) => {
-                let recipe = keep_recipe(Recipe { section, paras: now.sections[section].paragraphs[lo..lo + after].to_vec(), mark: DocInfoMark::of(now) });
+                let paras = now.sections[section].paragraphs[lo..lo + after].to_vec();
+                let recipe = keep_recipe(self.make_recipe(section, paras, DocInfoMark::of(now), base));
                 json!({ "range": { "section": section, "lo": lo, "before": before, "after": after }, "recipe": recipe })
             }
             Err(reason) => json!({ "reason": reason }),
@@ -846,13 +920,14 @@ impl CollabCore {
     }
 
     /// 7단계 A: 지금 문서의 (구역, `lo`부터 `n` 문단)으로 복원 재료를 만든다 — 엔진이 보내지 않은 범위 state 둘을 한 범위로
-    /// 합칠 때(합친 범위의 after 문단).
-    pub fn state_recipe(&self, section: usize, lo: usize, n: usize) -> Result<u32, HwpError> {
+    /// 합칠 때(합친 범위의 after 문단). `base` 는 [`Self::state_range_hint`] 와 같다.
+    pub fn state_recipe(&self, section: usize, lo: usize, n: usize, base: Option<u32>) -> Result<u32, HwpError> {
         let paras = &self.inner.document.sections.get(section).ok_or_else(|| bad("구역 범위 밖"))?.paragraphs;
         if n == 0 || lo + n > paras.len() {
             return Err(bad("문단 범위 밖"));
         }
-        Ok(keep_recipe(Recipe { section, paras: paras[lo..lo + n].to_vec(), mark: DocInfoMark::of(&self.inner.document) }))
+        let paras = paras[lo..lo + n].to_vec();
+        Ok(keep_recipe(self.make_recipe(section, paras, DocInfoMark::of(&self.inner.document), base)))
     }
 }
 
@@ -946,15 +1021,16 @@ mod js {
         }
 
         /// 7단계 A: state 가 될 호출 직전의 자체 스냅샷과 견주어 범위 표시·복원 재료 `{range, recipe}` 또는 `{reason}`.
+        /// `base` 는 엔진의 확정 스냅샷(8단계 E1 — 재료가 내 미확정이 덧붙인 항목을 담는다. 없으면 전과 같다).
         #[wasm_bindgen(js_name = collabStateRangeHint)]
-        pub fn collab_state_range_hint(&self, pre_snapshot: u32) -> Result<String, JsValue> {
-            self.state_range_hint(pre_snapshot).map(|v| v.to_string()).map_err(js_err)
+        pub fn collab_state_range_hint(&self, pre_snapshot: u32, base: Option<u32>) -> Result<String, JsValue> {
+            self.state_range_hint(pre_snapshot, base).map(|v| v.to_string()).map_err(js_err)
         }
 
-        /// 7단계 A: 지금 문서의 한 범위로 복원 재료(보내지 않은 범위 state 둘을 합칠 때).
+        /// 7단계 A: 지금 문서의 한 범위로 복원 재료(보내지 않은 범위 state 둘을 합칠 때). `base` 는 위와 같다.
         #[wasm_bindgen(js_name = collabStateRecipe)]
-        pub fn collab_state_recipe(&self, section: u32, lo: u32, n: u32) -> Result<u32, JsValue> {
-            self.state_recipe(section as usize, lo as usize, n as usize).map_err(js_err)
+        pub fn collab_state_recipe(&self, section: u32, lo: u32, n: u32, base: Option<u32>) -> Result<u32, JsValue> {
+            self.state_recipe(section as usize, lo as usize, n as usize, base).map_err(js_err)
         }
 
         /// 7단계 A 시험용: 살아 있는 자체 스냅샷 수(미리 뜬 스냅샷이 남지 않는지).

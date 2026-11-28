@@ -18,6 +18,90 @@ index 367e3451..9f5446e5 100644
      }
      recoveryCipher = password !== null ? await RecoveryCipher.create(password) : null;
      if (services.wasm.documentGeneration !== generation) throw new Error('DOCUMENT_CHANGED_DURING_SAVE');
+diff --git a/rhwp-studio/src/command/dispatcher.ts b/rhwp-studio/src/command/dispatcher.ts
+index f3051e6f..d9e20990 100644
+--- a/rhwp-studio/src/command/dispatcher.ts
++++ b/rhwp-studio/src/command/dispatcher.ts
+@@ -1,6 +1,7 @@
+ import type { EventBus } from '@/core/event-bus';
+ import type { CommandRegistry } from './registry';
+ import type { CommandResult, CommandServices, EditorContext } from './types';
++import { isBlockedInReadOnly } from './read-only-commands.ts';
+ 
+ const FORM_MODE_BLOCKED_IDS = new Set([
+   'edit:cut',
+@@ -60,6 +61,11 @@ export class CommandDispatcher {
+     if (isBlockedInFormMode(commandId, ctx)) {
+       return { ok: false, reason: 'blocked-in-form-mode' };
+     }
++    if (isBlockedInReadOnly(commandId, ctx)) {
++      // 화면이 안내한다(InputHandler 가 이 사건을 받아 읽기 전용 문구를 띄운다)
++      this.eventBus.emit('read-only-blocked', commandId);
++      return { ok: false, reason: 'blocked-in-read-only' };
++    }
+     if (def.canExecute && !def.canExecute(ctx)) {
+       // canExecute 실패 — 비활성 상태
+       return { ok: false, reason: 'disabled' };
+@@ -85,6 +91,7 @@ export class CommandDispatcher {
+     if (!def) return false;
+     const ctx = this.services.getContext();
+     if (isBlockedInFormMode(commandId, ctx)) return false;
++    if (isBlockedInReadOnly(commandId, ctx)) return false;
+     if (!def.canExecute) return true;
+     return def.canExecute(ctx);
+   }
+diff --git a/rhwp-studio/src/command/read-only-commands.ts b/rhwp-studio/src/command/read-only-commands.ts
+new file mode 100644
+index 00000000..6c7e0d23
+--- /dev/null
++++ b/rhwp-studio/src/command/read-only-commands.ts
+@@ -0,0 +1,24 @@
++import type { EditorContext } from './types';
++
++/**
++ * cc-rhwp(8단계 E5): 읽기 전용 화면에서 실행할 수 있는 명령(허용 목록). 문서를 고치지 않는 것 — 보기·확대, 파일(열기·저장·
++ * 인쇄·내보내기 — 쪽 설정 제외), 복사·전체 선택·찾기·이동, 설정, 플러그인 명령(`ext:` — 플러그인이 스스로 판단한다).
++ * 그 밖(서식·넣기·표·쪽·편집·되돌리기·찾아 바꾸기·양식 모드 전환 등)은 막는다. 새 명령은 목록에 넣기 전까지 막힌다.
++ */
++const READ_ONLY_ALLOWED_IDS = new Set([
++  'edit:copy',
++  'edit:select-all',
++  'edit:find',
++  'edit:find-again',
++  'edit:goto',
++  'tool:options',
++]);
++const READ_ONLY_ALLOWED_PREFIXES = ['view:', 'file:', 'ext:'];
++const READ_ONLY_BLOCKED_IDS = new Set(['view:form-mode', 'file:page-setup']);
++
++export function isBlockedInReadOnly(commandId: string, ctx: Pick<EditorContext, 'isReadOnly'>): boolean {
++  if (!ctx.isReadOnly) return false;
++  if (READ_ONLY_BLOCKED_IDS.has(commandId)) return true;
++  if (READ_ONLY_ALLOWED_IDS.has(commandId)) return false;
++  return !READ_ONLY_ALLOWED_PREFIXES.some(prefix => commandId.startsWith(prefix));
++}
+diff --git a/rhwp-studio/src/command/types.ts b/rhwp-studio/src/command/types.ts
+index f1b62473..09798c9b 100644
+--- a/rhwp-studio/src/command/types.ts
++++ b/rhwp-studio/src/command/types.ts
+@@ -34,6 +34,8 @@ export interface EditorContext {
+   editMode: EditorEditMode;
+   /** 양식 모드인가? */
+   isFormMode: boolean;
++  /** cc-rhwp(8단계 E5): 읽기 전용 화면인가? (문서를 고치는 명령·입력을 막는다). 없으면 아니다. */
++  isReadOnly?: boolean;
+   /** 현재 커서 위치가 양식 모드에서 수정 가능한 누름틀인가? */
+   canEditFormField: boolean;
+   /** Undo 가능한가? */
+@@ -90,6 +92,8 @@ export type CommandFailure =
+   | 'disabled'
+   /** 양식 모드에서 차단되는 커맨드 */
+   | 'blocked-in-form-mode'
++  /** cc-rhwp(8단계 E5): 읽기 전용 화면에서 차단되는 커맨드 */
++  | 'blocked-in-read-only'
+   /** 다이얼로그가 필요해 자동화가 거절 (`opensDialog`) */
+   | 'needs-dialog'
+   /** `execute` 가 예외를 던짐 */
 diff --git a/rhwp-studio/src/core/document-dirty-state.ts b/rhwp-studio/src/core/document-dirty-state.ts
 index c28ff9b9..5cbcf759 100644
 --- a/rhwp-studio/src/core/document-dirty-state.ts
@@ -1006,8 +1090,137 @@ index 8610bc16..cd1990f4 100644
  
      if (this.undoStack.length > this.maxSize) {
        const evicted = this.undoStack.shift();
+diff --git a/rhwp-studio/src/engine/input-handler-keyboard.ts b/rhwp-studio/src/engine/input-handler-keyboard.ts
+index 6f471e68..3148655f 100755
+--- a/rhwp-studio/src/engine/input-handler-keyboard.ts
++++ b/rhwp-studio/src/engine/input-handler-keyboard.ts
+@@ -24,6 +24,7 @@ import { inlineOfficeClipboardImages, liftImagesToBlockLevel, needsRtfImageInlin
+ import { sanitizeOfficeHtmlForCore } from './office-html-sanitize';
+ import { scrollByPageStep, type PageScrollDirection } from '@/view/page-scroll';
+ import { emitHeaderFooterModeChanged } from './header-footer-mode';
++import { isReadOnlyBlockedKey } from './read-only-keys';
+ 
+ const RHWP_CLIPBOARD_MARKER_RE = /<!--\s*rhwp-studio-clipboard:([A-Za-z0-9._:-]+)\s*-->/;
+ const PAGINATION_BOUNDARY_KEYS = new Set([
+@@ -708,6 +709,12 @@ function hitTestAfterPageScroll(
+  */
+ export function onKeyDown(this: any, e: KeyboardEvent): void {
+   if (!this.active) return;
++  // cc-rhwp(8단계 E5): 읽기 전용 — 글자를 넣거나 지우는 키는 여기서 막는다(이동·선택·단축키는 아래로)
++  if (this.isReadOnly?.() && isReadOnlyBlockedKey(e)) {
++    e.preventDefault();
++    this.blockReadOnlyEdit();
++    return;
++  }
+   if (['Delete', 'Backspace', 'Enter', 'Tab'].includes(e.key)
+     && !(e.key === 'Tab' && this.isFormMode?.())
+     && this.cursor.hasSelection()
+@@ -1945,6 +1952,12 @@ export function onCopy(this: any, e: ClipboardEvent): boolean {
+ 
+ export function onCut(this: any, e: ClipboardEvent): void {
+   if (!this.active) return;
++  // cc-rhwp(8단계 E5): 읽기 전용 — 잘라내기는 막는다(복사는 그대로)
++  if (this.isReadOnly?.()) {
++    e.preventDefault();
++    this.blockReadOnlyEdit();
++    return;
++  }
+   if (this.cursor.hasSelection() && this.canDeleteSelectionInFormMode?.() === false) {
+     e.preventDefault();
+     return;
+@@ -1986,6 +1999,8 @@ export function onCut(this: any, e: ClipboardEvent): void {
+ export function onPaste(this: any, e: ClipboardEvent): void {
+   if (!this.active) return;
+   e.preventDefault();
++  // cc-rhwp(8단계 E5): 읽기 전용 — 붙여넣기는 막는다
++  if (this.blockReadOnlyEdit?.()) return;
+   if (this.cursor.hasSelection() && this.canDeleteSelectionInFormMode?.() === false) return;
+   if (this.isFormMode?.()) return;
+ 
+diff --git a/rhwp-studio/src/engine/input-handler-mouse.ts b/rhwp-studio/src/engine/input-handler-mouse.ts
+index 0c508239..9d51cb13 100644
+--- a/rhwp-studio/src/engine/input-handler-mouse.ts
++++ b/rhwp-studio/src/engine/input-handler-mouse.ts
+@@ -446,6 +446,7 @@ export function onClick(this: any, e: MouseEvent): void {
+               py >= bbox.y && py <= bbox.y + bbox.height) {
+             clickedInsideSelectedTable = true;
+             e.preventDefault();
++            if (this.blockReadOnlyEdit?.()) return; // cc-rhwp(8단계 E5): 읽기 전용 — 개체를 끌어 고치지 않는다
+             this.isMoveDragging = true;
+             this.moveDragState = {
+               tableRef: { sec: ref.sec, ppi: ref.ppi, ci: ref.ci },
+@@ -523,6 +524,7 @@ export function onClick(this: any, e: MouseEvent): void {
+               }
+               if (hasSizeProtected) return;
+               if (multiResizeRefs.length > 0) {
++                if (this.blockReadOnlyEdit?.()) return; // cc-rhwp(8단계 E5): 읽기 전용 — 개체를 끌어 고치지 않는다
+                 this.isPictureResizeDragging = true;
+                 this.pictureResizeState = {
+                   dir,
+@@ -553,6 +555,7 @@ export function onClick(this: any, e: MouseEvent): void {
+             }
+             if (multiMoveRefs.length > 0) {
+               e.preventDefault();
++              if (this.blockReadOnlyEdit?.()) return; // cc-rhwp(8단계 E5): 읽기 전용 — 개체를 끌어 고치지 않는다
+               this.isPictureMoveDragging = true;
+               this.pictureMoveState = {
+                 ref: multiMoveRefs[0] as any,
+@@ -601,6 +604,7 @@ export function onClick(this: any, e: MouseEvent): void {
+                 const po = this.virtualScroll.getPageOffset(picBbox.pageIndex);
+                 const pw = this.virtualScroll.getPageWidth(picBbox.pageIndex);
+                 const pl = this.virtualScroll.getPageLeftResolved(picBbox.pageIndex, sc.clientWidth);
++                if (this.blockReadOnlyEdit?.()) return; // cc-rhwp(8단계 E5): 읽기 전용 — 개체를 끌어 고치지 않는다
+                 this.isLineEndpointDragging = true;
+                 // [Task #2759] 드래그 시작 시 원래 끝점(글로벌 HWPUNIT)을 캡처해 종료 시
+                 // Undo 기록의 before 로 쓴다. (x1,y1)=시작점, (x2,y2)=끝점 — 드래그 중
+@@ -635,6 +639,7 @@ export function onClick(this: any, e: MouseEvent): void {
+                 const origAngle = props.rotationAngle ?? 0;
+                 // 마우스→중심 각도
+                 const startAngle = Math.atan2(cy - objCy, cx - objCx);
++                if (this.blockReadOnlyEdit?.()) return; // cc-rhwp(8단계 E5): 읽기 전용 — 개체를 끌어 고치지 않는다
+                 this.isPictureRotateDragging = true;
+                 this.pictureRotateState = {
+                   ref: { sec: ref.sec, ppi: ref.ppi, ci: ref.ci, type: ref.type, cellPath: ref.cellPath, headerFooter: ref.headerFooter },
+@@ -649,6 +654,7 @@ export function onClick(this: any, e: MouseEvent): void {
+                 return;
+               }
+               // 리사이즈 드래그 시작
++              if (this.blockReadOnlyEdit?.()) return; // cc-rhwp(8단계 E5): 읽기 전용 — 개체를 끌어 고치지 않는다
+               this.isPictureResizeDragging = true;
+               this.pictureResizeState = {
+                 dir,
+@@ -696,6 +702,7 @@ export function onClick(this: any, e: MouseEvent): void {
+                 const props = this.getObjectProperties(ref);
+                 if (!props.treatAsChar) {
+                   e.preventDefault();
++                  if (this.blockReadOnlyEdit?.()) return; // cc-rhwp(8단계 E5): 읽기 전용 — 개체를 끌어 고치지 않는다
+                   this.isPictureMoveDragging = true;
+                   this.pictureMoveState = {
+                     ref: { sec: ref.sec, ppi: ref.ppi, ci: ref.ci, type: ref.type, cellPath: ref.cellPath, headerFooter: ref.headerFooter },
+@@ -1375,6 +1382,8 @@ export function onClick(this: any, e: MouseEvent): void {
+ 
+ export function onDblClick(this: any, e: MouseEvent): void {
+   if (!this.active) return;
++  // cc-rhwp(8단계 E5): 읽기 전용 — 더블클릭은 머리말·꼬리말·각주·글상자 편집 진입과 개체 속성 열기라 막는다
++  if (this.isReadOnly?.()) return;
+   if (this.imagePlacementMode || this.textboxPlacementMode) return;
+ 
+   // 다각형 그리기 모드: 더블클릭으로 완료
+diff --git a/rhwp-studio/src/engine/input-handler-table.ts b/rhwp-studio/src/engine/input-handler-table.ts
+index a0ba0153..3101b193 100644
+--- a/rhwp-studio/src/engine/input-handler-table.ts
++++ b/rhwp-studio/src/engine/input-handler-table.ts
+@@ -278,6 +278,8 @@ export function startResizeDrag(this: any,
+     ? logicalAffectedCellIndices
+     : coordinateAffectedCellIndices;
+   if (affectedCellIndices.length === 0) return;
++  // cc-rhwp(8단계 E5): 읽기 전용 — 표 경계선을 끌어 고치지 않는다
++  if (this.blockReadOnlyEdit?.()) return;
+   const resizeBounds = computeResizePositionBounds(this, edge, pageBboxes);
+ 
+   this.isResizeDragging = true;
 diff --git a/rhwp-studio/src/engine/input-handler.ts b/rhwp-studio/src/engine/input-handler.ts
-index 7d251116..fb99ce2b 100644
+index 7d251116..b15f6799 100644
 --- a/rhwp-studio/src/engine/input-handler.ts
 +++ b/rhwp-studio/src/engine/input-handler.ts
 @@ -15,6 +15,7 @@ import { resolveGlyphStartRect, isCompositionBoxRepresentable } from './line-sta
@@ -1018,16 +1231,57 @@ index 7d251116..fb99ce2b 100644
  import { DeleteSelectionCommand, ApplyCharFormatCommand, ApplyParaFormatCommand, SnapshotCommand, SubmodeSnapshotCommand, SubmodeSelectionSnapshotCommand, SetFormValueCommand, TextMutationEffectAccumulator, IMMEDIATE_TEXT_MUTATION_EFFECTS, applyCharShapeModsToRange, cellAxisPath, cellParaIndexOf } from './command';
  import type { OperationDescriptor, ParaFormatTarget, RefreshPolicy, TextMutationEffects, EditCommand, EditContext, HeaderFooterSelectionSnapshot, FormValueTarget } from './command';
  import { selectCellIndicesInRange, paraFormatTargetsForCellBlock, withCellPathTarget } from './cell-block-format';
-@@ -549,6 +550,8 @@ export class InputHandler {
+@@ -330,6 +331,11 @@ function highlightPenCursor(color: string): string {
+ }
+ 
+ /** 클릭 커서 배치 + 키보드 입력을 처리한다 */
++/** cc-rhwp(8단계 E5): 이미 적용된 뮤테이션의 기록인가(읽기 전용에서도 기록은 남긴다) */
++function isAlreadyAppliedRecord(desc: OperationDescriptor): boolean {
++  return desc.kind === 'record';
++}
++
+ export class InputHandler {
+   private cursor: CursorState;
+   private formActionOnly = false;
+@@ -549,6 +555,12 @@ export class InputHandler {
  
    // IME 조합 상태
    private isComposing = false;
 +  /** cc-rhwp: 되돌리기 기록 중지 안내. null 이면 중지 아님. */
 +  private historySuspendedMessage: string | null = null;
++  /** cc-rhwp(8단계 E5): 읽기 전용 화면의 안내. null 이면 읽기 전용 아님. */
++  private readOnlyMessage: string | null = null;
++  /** 읽기 전용 안내를 마지막으로 띄운 시각(같은 안내가 줄줄이 뜨지 않게) */
++  private readOnlyNoticedAt = 0;
    private compositionAnchor: DocumentPosition | null = null;
    private compositionLength = 0; // 문서에 삽입된 조합 텍스트 길이
    private compositionBodyLogical = false;
-@@ -3036,6 +3039,10 @@ export class InputHandler {
+@@ -772,6 +784,7 @@ export class InputHandler {
+     eventBus.on('highlight-pick', (color) => {
+       if (!this.active) return;
+       if (this.editMode === 'form') return;
++      if (this.blockReadOnlyEdit()) return;
+       // 셀 블록은 텍스트 anchor와 별개이며, 빈 길이 anchor는 선택한 글자가 아니다.
+       // 각주의 기존 서식 지원 경계는 유지하고 지원하는 범위의 공통 판정을 재사용한다.
+       const hasSelectedText = this.cursor.isInFootnote()
+@@ -784,6 +797,8 @@ export class InputHandler {
+       }
+       this.focusTextarea();
+     });
++    // cc-rhwp(8단계 E5): 읽기 전용 화면에서 막힌 명령(메뉴·단축키·명령 팔레트) — 안내만
++    eventBus.on('read-only-blocked', () => { this.blockReadOnlyEdit(); });
+     eventBus.on('highlight-pen-exit', () => {
+       this.setHighlightPen(null);
+       this.focusTextarea();
+@@ -793,6 +808,7 @@ export class InputHandler {
+     eventBus.on('format-char', (props) => {
+       if (!this.active) return;
+       if (this.editMode === 'form') return;
++      if (this.blockReadOnlyEdit()) return;
+       // [#4162] 선택이 없어도(캐럿만) applyCharFormat 이 캐럿 대기 서식으로 예약한다 —
+       // 여기서 선택 유무로 걸러내면 글꼴/크기/색 피커가 다시 무언 no-op 이 된다.
+       this.applyCharFormat(props as Partial<CharProperties>);
+@@ -3036,6 +3052,10 @@ export class InputHandler {
  
    /** Undo 처리 */
    private handleUndo(): void {
@@ -1038,7 +1292,7 @@ index 7d251116..fb99ce2b 100644
      this.withCommandErrorBoundary('undo', () => {
        this.flushDeferredPaginationIfNeeded('before-undo', false);
        let newPos: DocumentPosition | null;
-@@ -3058,6 +3065,10 @@ export class InputHandler {
+@@ -3058,6 +3078,10 @@ export class InputHandler {
  
    /** Redo 처리 */
    private handleRedo(): void {
@@ -1049,16 +1303,43 @@ index 7d251116..fb99ce2b 100644
      this.withCommandErrorBoundary('redo', () => {
        this.flushDeferredPaginationIfNeeded('before-redo', false);
        let newPos: DocumentPosition | null;
-@@ -3511,6 +3522,8 @@ export class InputHandler {
+@@ -3321,6 +3345,7 @@ export class InputHandler {
+   executeOperation(desc: OperationDescriptor): void {
+     this.withCommandErrorBoundary(desc.kind === 'snapshot' ? desc.operationType : desc.command.type, () => {
+       if (!this.isOperationAllowedInEditMode(desc)) {
++        if (this.blockReadOnlyEdit()) return;
+         if (!this.commandErrors) return;
+         this.history.lastFailureRecovery = 'rejected';
+         throw new Error('현재 편집 모드에서는 명령을 실행할 수 없습니다.');
+@@ -3510,7 +3535,10 @@ export class InputHandler {
+ 
    /** IME 조합 완료 — 조합 텍스트를 Command로 기록 */
    private onCompositionEnd(): void {
++    if (this.readOnlyMessage !== null) { this.discardReadOnlyInput(); return; }
      _text.onCompositionEnd.call(this);
 +    // cc-rhwp: 조합이 실제로 끝났을 때만 알린다(셀 단축키 IME 가드가 삼킨 경우 제외).
 +    if (!this.isComposing) this.eventBus.emit('composition-end');
    }
  
    /** 위치에서 텍스트를 읽는다 (본문/셀 자동 분기) */
-@@ -4991,6 +5004,91 @@ export class InputHandler {
+@@ -3520,6 +3548,7 @@ export class InputHandler {
+ 
+   /** 텍스트 입력 처리 (textarea input 이벤트) */
+   private onInput(e?: Event): void {
++    if (this.readOnlyMessage !== null) { this.discardReadOnlyInput(); return; }
+     _text.onInput.call(this, e as InputEvent);
+   }
+ 
+@@ -4912,6 +4941,8 @@ export class InputHandler {
+   }
+ 
+   private isOperationAllowedInEditMode(desc: OperationDescriptor): boolean {
++    // cc-rhwp(8단계 E5): 읽기 전용 — 새 편집은 막고, 이미 적용된 뮤테이션의 기록만 남긴다(양식 모드의 record 와 같은 이유)
++    if (this.readOnlyMessage !== null) return isAlreadyAppliedRecord(desc);
+     if (this.editMode !== 'form') return true;
+     // [Task #2337-review] kind:'record' 는 이미 적용된 뮤테이션을 히스토리에 기록만 한다.
+     // form mode 에서 이를 드롭하면 그 뮤테이션이 undo 불가한 미기록 편집으로 남아(더블클릭
+@@ -4991,6 +5022,137 @@ export class InputHandler {
      this.afterEdit();
    }
  
@@ -1133,6 +1414,52 @@ index 7d251116..fb99ce2b 100644
 +  }
 +
 +  /**
++   * cc-rhwp(8단계 E5): 읽기 전용 화면을 켠다(`null` 이면 끈다). 글자 입력(IME 포함)·지우기·잘라내기·붙여넣기·끌어 놓기·
++   * 개체 끌기·더블클릭 편집 진입·서식 사건·편집 명령을 막고 `message` 를 안내로 띄운다. 캐럿 이동·선택·복사·찾기는 그대로다.
++   * 켤 때 개체 선택에서 나온다(양식 모드와 같이).
++   */
++  setReadOnly(message: string | null): void {
++    this.readOnlyMessage = message;
++    this.textarea.readOnly = message !== null;
++    if (message !== null) {
++      if (this.cursor.isInPictureObjectSelection()) {
++        this.cursor.moveOutOfSelectedPicture();
++        this.pictureObjectRenderer?.clear();
++        this.eventBus.emit('picture-object-selection-changed', false);
++      }
++      if (this.cursor.isInTableObjectSelection()) {
++        this.cursor.moveOutOfSelectedTable();
++        this.tableObjectRenderer?.clear();
++        this.eventBus.emit('table-object-selection-changed', false);
++      }
++    }
++    this.eventBus.emit('command-state-changed');
++  }
++
++  /** cc-rhwp(8단계 E5): 읽기 전용 화면인가 */
++  isReadOnly(): boolean { return this.readOnlyMessage !== null; }
++
++  /**
++   * cc-rhwp(8단계 E5): 읽기 전용이면 안내를 띄우고(1.5초에 한 번) `true` — 부른 쪽은 편집을 하지 않고 돌아간다.
++   * 읽기 전용이 아니면 `false`.
++   */
++  blockReadOnlyEdit(): boolean {
++    if (this.readOnlyMessage === null) return false;
++    const now = Date.now();
++    if (now - this.readOnlyNoticedAt > 1500) {
++      this.readOnlyNoticedAt = now;
++      showToast({ message: this.readOnlyMessage });
++    }
++    return true;
++  }
++
++  /** 읽기 전용 중 textarea 에 들어온 글자를 버린다 */
++  private discardReadOnlyInput(): void {
++    this.textarea.value = '';
++    this.blockReadOnlyEdit();
++  }
++
++  /**
 +   * cc-rhwp(4단계): 공동편집 되돌리기 훅을 건다(`null` 이면 푼다). 걸고 풀 때 히스토리를 비운다.
 +   * 반환은 플러그인이 쓰는 히스토리 조작(스택 읽기·명령 빼기·비우기·위치 표).
 +   */
@@ -1150,7 +1477,7 @@ index 7d251116..fb99ce2b 100644
    exitPictureObjectSelectionAndAfterEdit(): void {
      this.exitPictureObjectSelectionIfNeeded();
      this.afterEdit();
-@@ -5658,10 +5756,11 @@ export class InputHandler {
+@@ -5658,10 +5820,11 @@ export class InputHandler {
    }
  
    /** Undo 가능한가? */
@@ -1164,8 +1491,33 @@ index 7d251116..fb99ce2b 100644
  
    /** Undo 실행 (커맨드 시스템용) */
    performUndo(): void { this.handleUndo(); }
+diff --git a/rhwp-studio/src/engine/read-only-keys.ts b/rhwp-studio/src/engine/read-only-keys.ts
+new file mode 100644
+index 00000000..0ef15593
+--- /dev/null
++++ b/rhwp-studio/src/engine/read-only-keys.ts
+@@ -0,0 +1,19 @@
++/**
++ * cc-rhwp(8단계 E5): 읽기 전용 화면에서 막는 키.
++ *
++ * 글자를 넣거나 지우는 키만 막는다 — 글자 키(조합 중 키 포함), Enter·Backspace·Delete·Tab(수식키와 함께여도).
++ * 캐럿 이동·선택(화살표·Home/End·PgUp/PgDn, Shift 와 함께), Escape, 기능 키, 수식키 단독, Ctrl/Meta 조합은
++ * 그대로 둔다 — Ctrl/Meta 조합은 명령 단축키로 디스패처를 지나며(읽기 전용 허용 목록이 거른다), 잘라내기·붙여넣기는
++ * 클립보드 사건에서 따로 막는다.
++ */
++export type ReadOnlyKeyInput = Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'altKey' | 'isComposing' | 'keyCode'>;
++
++const EDITING_KEYS = new Set(['Enter', 'Backspace', 'Delete', 'Tab']);
++
++export function isReadOnlyBlockedKey(e: ReadOnlyKeyInput): boolean {
++  if (EDITING_KEYS.has(e.key)) return true;
++  if (e.isComposing || e.keyCode === 229 || e.key === 'Process') return true;
++  if (e.ctrlKey || e.metaKey) return false;
++  // 글자 하나(공백 포함, Alt 조합으로 나오는 글자 포함). 'ArrowLeft'·'F5'·'Shift' 처럼 이름이 긴 키는 넣는 키가 아니다.
++  return [...e.key].length === 1;
++}
 diff --git a/rhwp-studio/src/main.ts b/rhwp-studio/src/main.ts
-index 50b4215d..afccf245 100644
+index 50b4215d..ebbef6ad 100644
 --- a/rhwp-studio/src/main.ts
 +++ b/rhwp-studio/src/main.ts
 @@ -6,8 +6,9 @@ import { isPdfInput, type PdfInputSource } from './core/pdf-open';
@@ -1190,7 +1542,7 @@ index 50b4215d..afccf245 100644
  import type { StudioPlugin } from '@/plugin/types';
  import { CommandDispatcher } from '@/command/dispatcher';
  import type { EditorContext, CommandServices, EditorEditMode } from '@/command/types';
-@@ -141,10 +146,19 @@ Object.defineProperty(window, 'rhwpCommandErrors', { value: Object.freeze({
+@@ -141,10 +146,33 @@ Object.defineProperty(window, 'rhwpCommandErrors', { value: Object.freeze({
    getState: () => inputHandler?.getCommandErrorState() ?? null,
  }), configurable: true });
  documentState.installBeforeUnload(window);
@@ -1200,6 +1552,20 @@ index 50b4215d..afccf245 100644
 +const autosaveSuspensions = new Map<symbol, string>();
 +// cc-rhwp: 플러그인이 되돌리기 기록을 멈춘 동안의 토큰과 안내 (PluginHost.suspendHistory).
 +const historySuspensions = new Map<symbol, string>();
++// cc-rhwp(8단계 E5): 플러그인이 읽기 전용 화면을 건 동안의 토큰과 안내 (PluginHost.setReadOnly). 하나라도 있으면 읽기 전용.
++const readOnlyHolds = new Map<symbol, string>();
++function currentReadOnlyMessage(): string | null {
++  const messages = [...readOnlyHolds.values()];
++  return messages.length > 0 ? messages[messages.length - 1] : null;
++}
++function applyReadOnly(): void {
++  const message = currentReadOnlyMessage();
++  inputHandler?.setReadOnly(message);
++  if (message !== null) document.documentElement.dataset.readOnly = 'true';
++  else delete document.documentElement.dataset.readOnly;
++  sbMessage().textContent = message ?? (editMode === 'form' ? t('ui.sbMessage.formMode') : t('ui.sbMessage.editMode'));
++  eventBus.emit('command-state-changed');
++}
 +function applyHistorySuspension(): void {
 +  const messages = [...historySuspensions.values()];
 +  inputHandler?.setHistorySuspended(messages.length > 0 ? messages[messages.length - 1] : null);
@@ -1212,7 +1578,27 @@ index 50b4215d..afccf245 100644
    protectDraft: async draft => {
      if (!wasm.requiresPasswordForSave) return draft;
      const cipher = wasm.recoveryCipher;
-@@ -348,6 +362,14 @@ async function resolvePlugin(id: string): Promise<StudioPlugin> {
+@@ -264,6 +292,7 @@ function getContext(): EditorContext {
+   const hasDoc = wasm.pageCount > 0;
+   const canEditFormField = inputHandler?.canEditCurrentFormField() ?? false;
+   const isFormMode = editMode === 'form';
++  const isReadOnly = readOnlyHolds.size > 0;
+   return {
+     hasDocument: hasDoc,
+     hasSelection: inputHandler?.hasSelection() ?? false,
+@@ -275,9 +304,10 @@ function getContext(): EditorContext {
+     inTableObjectSelection: inputHandler?.isInTableObjectSelection() ?? false,
+     inPictureObjectSelection: inputHandler?.isInPictureObjectSelection() ?? false,
+     inField: inputHandler?.isInField() ?? false,
+-    isEditable: !isFormMode || canEditFormField,
++    isEditable: !isReadOnly && (!isFormMode || canEditFormField),
+     editMode,
+     isFormMode,
++    isReadOnly,
+     canEditFormField,
+     canUndo: inputHandler?.canUndo() ?? false,
+     canRedo: inputHandler?.canRedo() ?? false,
+@@ -348,6 +378,14 @@ async function resolvePlugin(id: string): Promise<StudioPlugin> {
    if (import.meta.env.DEV && id === 'dev-probe') {
      return (await import('@/plugin/dev-probe-plugin')).devProbePlugin;
    }
@@ -1227,7 +1613,7 @@ index 50b4215d..afccf245 100644
    throw new Error(`허용되지 않은 플러그인: ${id}`);
  }
  
-@@ -368,7 +390,12 @@ const plugins = new PluginHostRegistry({
+@@ -368,7 +406,12 @@ const plugins = new PluginHostRegistry({
    automation,
    eventBus,
    getInputHandler: () => inputHandler,
@@ -1241,7 +1627,7 @@ index 50b4215d..afccf245 100644
    createBlankDocument: async (options) => {
      if (options?.confirmUnsaved && !await canReplaceCurrentDocument()) return false;
      await createNewDocument();
-@@ -376,6 +403,36 @@ const plugins = new PluginHostRegistry({
+@@ -376,6 +419,43 @@ const plugins = new PluginHostRegistry({
    },
    resolve: resolvePlugin,
    sidePanels,
@@ -1256,6 +1642,13 @@ index 50b4215d..afccf245 100644
 +    historySuspensions.set(token, message);
 +    applyHistorySuspension();
 +    return () => { historySuspensions.delete(token); applyHistorySuspension(); };
++  },
++  // cc-rhwp(8단계 E5): 읽기 전용 화면 — 공동편집의 보기 권한
++  setReadOnly: (pluginId, message) => {
++    const token = Symbol(pluginId);
++    readOnlyHolds.set(token, message);
++    applyReadOnly();
++    return () => { readOnlyHolds.delete(token); applyReadOnly(); };
 +  },
 +  // cc-rhwp: 공동편집 중 이탈 확인 — studio 의 저장 안 한 변경 확인 대신 플러그인 판정(보내지 못한 편집이 있을 때만)
 +  guardUnload: (_pluginId, check) => documentState.guardUnload(check),
@@ -1278,7 +1671,7 @@ index 50b4215d..afccf245 100644
    selectTextRange: (range) => {
      if (!inputHandler) return false;
      navigateToSearchHit(inputHandler, {
-@@ -478,6 +535,9 @@ function autosaveScheduleFromUserSettings(): AutosaveScheduleSettings {
+@@ -478,6 +558,9 @@ function autosaveScheduleFromUserSettings(): AutosaveScheduleSettings {
  }
  
  function handleAutosaveStatus(status: AutosaveStatus): void {
@@ -1288,7 +1681,7 @@ index 50b4215d..afccf245 100644
    const message = document.getElementById('sb-message');
    if (!message) return;
    if (autosaveStatusRestoreTimer) {
-@@ -564,6 +624,8 @@ function prepareCanvasKitLocalFonts(fontNames: readonly string[] | undefined, re
+@@ -564,6 +647,8 @@ function prepareCanvasKitLocalFonts(fontNames: readonly string[] | undefined, re
      ? rendererSession?.getCanvasKitRenderer() ?? null
      : null;
    if (!renderer || (!fontNames?.length && !refresh)) return;
@@ -1297,7 +1690,7 @@ index 50b4215d..afccf245 100644
    const requestedFonts = [...(fontNames ?? [])];
    void (async () => {
      await loadStoredLocalFonts();
-@@ -693,9 +755,12 @@ async function initialize(): Promise<void> {
+@@ -693,9 +778,12 @@ async function initialize(): Promise<void> {
            try {
              // 저장된 Local Font Access 권한이 있으면 첫 replay부터 원 face의 SFNT bytes를
              // CanvasKit에 전달한다. CSS local()에서 EBDT face가 두부로 바뀌는 경로를 타지 않는다.
@@ -1313,7 +1706,24 @@ index 50b4215d..afccf245 100644
            } catch (error) {
              // 로컬 권한이 만료됐거나 face 읽기에 실패해도 portable bundled face로 계속 연다.
              console.warn(
-@@ -1313,8 +1378,29 @@ function setupEventListeners(): void {
+@@ -764,6 +852,7 @@ async function initialize(): Promise<void> {
+       },
+     });
+     inputHandler.setEditMode(editMode);
++    inputHandler.setReadOnly(currentReadOnlyMessage());
+     documentAgent?.dispose();
+     documentAgent = new DocumentAgentController({
+       wasm,
+@@ -1121,6 +1210,8 @@ function setupFileInput(): void {
+       return;
+     }
+ 
++    // cc-rhwp(8단계 E5): 읽기 전용 — 그림을 끌어 놓아 넣지 않는다(문서 끌어 놓기는 열기라 그대로)
++    if (isImage && inputHandler?.blockReadOnlyEdit()) return;
+     if (isImage) {
+       // [#1439] 이미지 드롭은 로컬 파일을 읽어 편집 중인 문서에 끼워 넣는 편집 동작이므로
+       // 명시 동의를 유지한다. 문서 드롭은 열기 동작이라 확인 없이 바로 연다.
+@@ -1313,8 +1404,29 @@ function setupEventListeners(): void {
      }
    });
  
@@ -1343,7 +1753,7 @@ index 50b4215d..afccf245 100644
      wasm.invalidateCanvasMetricFonts();
      const documentGeneration = wasm.documentGeneration;
      const hostGeneration = getHostFontState().generation;
-@@ -1343,6 +1429,7 @@ function setupEventListeners(): void {
+@@ -1343,6 +1455,7 @@ function setupEventListeners(): void {
        clearDeclaredLocalPrograms();
      }
      if (!canvasView || wasm.pageCount === 0) return;
@@ -1351,7 +1761,7 @@ index 50b4215d..afccf245 100644
      const state = getLocalFontState();
      const generation = `${state.detectedAt ?? 'none'}:${state.source ?? 'none'}:${state.count}`;
      if (generation === lastAppliedLocalFontGeneration) return;
-@@ -1535,11 +1622,13 @@ async function initializeDocument(
+@@ -1535,11 +1648,13 @@ async function initializeDocument(
    try {
      signal.throwIfAborted();
      // 이미 승인된 snapshot을 권한 prompt 없이 준비한 뒤 프로그램을 선택한다.
@@ -1367,7 +1777,7 @@ index 50b4215d..afccf245 100644
        await promptLocalFontsIfNeeded(displayName);
        signal.throwIfAborted();
      }
-@@ -1821,7 +1910,7 @@ async function loadBytes(
+@@ -1821,7 +1936,7 @@ async function loadBytes(
    fileName: string,
    fileHandle: typeof wasm.currentFileHandle,
    startTime = performance.now(),
@@ -1376,7 +1786,7 @@ index 50b4215d..afccf245 100644
  ): Promise<void> {
    // 바이트로 여는 모든 경로(파일 열기 · ?url= · 자동저장 복구 · 호스트 API)의 공통 깔때기다.
    const signal = options.signal ?? beginDocumentOpen();
-@@ -1858,6 +1947,7 @@ async function loadBytes(
+@@ -1858,6 +1973,7 @@ async function loadBytes(
          wasm.requiresPasswordForSave = true;
          wasm.setRecoveryCipher(options.recoveryCipher);
        }
@@ -1384,7 +1794,7 @@ index 50b4215d..afccf245 100644
        prepareCanvasRendererDocument(signal);
        // 문서가 갈렸다 — 빌린 핸들을 쥔 플러그인에 새 lease 를 준다. 알리지 않으면 그쪽만 옛
        // 문서를 계속 만진다(세대 검사가 잡아 DOCUMENT_RELEASED 로 끊긴다).
-@@ -1995,9 +2085,20 @@ async function renderRecentSubmenu(): Promise<void> {
+@@ -1995,9 +2111,20 @@ async function renderRecentSubmenu(): Promise<void> {
    panel.closest('.md-sub')?.classList.toggle('disabled', recents.length === 0);
  }
  
@@ -1406,7 +1816,7 @@ index 50b4215d..afccf245 100644
  }
  
  async function offerAutosaveRecoveryIfIdle(): Promise<void> {
-@@ -2306,6 +2407,14 @@ void initPromise.then(() => {
+@@ -2306,6 +2433,14 @@ void initPromise.then(() => {
    if (__RHWP_AI__ && sidePanels && window.parent === window) {
      plugins.load('ai-assistant').catch((error) => console.error('[main] AI 도우미 로드 실패', error));
    }
@@ -1487,7 +1897,7 @@ index 00000000..011add1c
 +  };
 +}
 diff --git a/rhwp-studio/src/plugin/host.ts b/rhwp-studio/src/plugin/host.ts
-index 07a99843..fd2e0d42 100644
+index 07a99843..9b571a2e 100644
 --- a/rhwp-studio/src/plugin/host.ts
 +++ b/rhwp-studio/src/plugin/host.ts
 @@ -15,6 +15,8 @@ import type { StudioAutomation } from '@/automation/types';
@@ -1517,7 +1927,7 @@ index 07a99843..fd2e0d42 100644
    createBlankDocument: (options?: { confirmUnsaved?: boolean }) => Promise<boolean>;
    /**
     * id 로 플러그인을 가져온다. **allowlist 는 이 훅이 쥔다** — 여기서 거절하면 호스트는
-@@ -57,8 +61,36 @@ export interface PluginHostDeps {
+@@ -57,8 +61,38 @@ export interface PluginHostDeps {
    sidePanels?: SidePanelRegistry;
    /** 편집기 선택 이동. 찾기 대화상자와 같은 경로를 쓰도록 studio 가 넘긴다. */
    selectTextRange?: (range: PluginTextRange) => boolean;
@@ -1535,6 +1945,8 @@ index 07a99843..fd2e0d42 100644
 +  ) => () => void;
 +  /** 되돌리기 기록 중지(cc-rhwp). 반환값은 재개 함수. 없으면 중지 요청은 아무 일도 하지 않는다. */
 +  suspendHistory?: (pluginId: string, message: string) => () => void;
++  /** 읽기 전용 화면(cc-rhwp 8단계 E5). 반환값은 해제 함수. 없으면 요청은 아무 일도 하지 않는다. */
++  setReadOnly?: (pluginId: string, message: string) => () => void;
 +  /** 이탈 확인 판정(cc-rhwp). 반환값은 해제 함수. 없으면 판정 요청은 아무 일도 하지 않는다(studio 기본 확인 그대로). */
 +  guardUnload?: (pluginId: string, check: () => boolean) => () => void;
 +  /** 지금 문서의 보호 상태(cc-rhwp 5단계 D3·D5). 없으면 보호 없음으로 본다. */
@@ -1554,7 +1966,7 @@ index 07a99843..fd2e0d42 100644
  /** `getSelectionText` 가 한 번에 돌려주는 글자 수 상한. */
  const SELECTION_TEXT_MAX_CHARS = 20000;
  
-@@ -69,7 +101,8 @@ const UNLOAD_TX_POLL_MS = 20;
+@@ -69,7 +103,8 @@ const UNLOAD_TX_POLL_MS = 20;
  function emptyLedger(): PluginLedger {
    return {
      commands: new Set(), menuItems: new Set(),
@@ -1564,7 +1976,7 @@ index 07a99843..fd2e0d42 100644
    };
  }
  
-@@ -238,8 +271,8 @@ class PluginHostFacade implements PluginHost {
+@@ -238,8 +273,8 @@ class PluginHostFacade implements PluginHost {
      };
    }
  
@@ -1575,7 +1987,7 @@ index 07a99843..fd2e0d42 100644
    }
  
    createBlankDocument(options?: { confirmUnsaved?: boolean }): Promise<boolean> {
-@@ -290,6 +323,14 @@ class PluginHostFacade implements PluginHost {
+@@ -290,6 +325,14 @@ class PluginHostFacade implements PluginHost {
  
    events = {
      on: (name: string, cb: (payload?: unknown) => void): (() => void) => {
@@ -1590,7 +2002,7 @@ index 07a99843..fd2e0d42 100644
        const off = this.deps.eventBus.on(name, cb);
        this.ledger.eventUnsubs.push(off);
        return off;
-@@ -305,6 +346,155 @@ class PluginHostFacade implements PluginHost {
+@@ -305,6 +348,162 @@ class PluginHostFacade implements PluginHost {
      return off;
    }
  
@@ -1622,6 +2034,13 @@ index 07a99843..fd2e0d42 100644
 +  suspendHistory(message: string = HISTORY_SUSPENDED_MESSAGE): () => void {
 +    const resume = this.deps.suspendHistory?.(this.pluginId, message) ?? (() => {});
 +    return this.ledgerOnce(this.ledger.historyResumes, resume);
++  }
++
++  setReadOnly(message: string): () => void {
++    if (typeof message !== 'string' || message === '') throw new TypeError('setReadOnly: 안내 문구가 필요합니다');
++    const release = this.deps.setReadOnly?.(this.pluginId, message) ?? (() => {});
++    // 되돌리기 기록 중지와 같은 원장 — unload 때 풀린다
++    return this.ledgerOnce(this.ledger.historyResumes, release);
 +  }
 +
 +  guardUnload(check: () => boolean): () => void {
@@ -1746,7 +2165,7 @@ index 07a99843..fd2e0d42 100644
    /** 문서가 교체됐음을 이 플러그인에 알린다. 호스트도 외부 교체 때 부른다. */
    notifySwap(): void {
      const lease = this.borrowDocument();
-@@ -435,6 +625,18 @@ export class PluginHostRegistry {
+@@ -435,6 +634,18 @@ export class PluginHostRegistry {
      for (const off of ledger.uiUnsubs.reverse()) {
        try { off(); } catch { /* noop */ }
      }
@@ -1765,7 +2184,7 @@ index 07a99843..fd2e0d42 100644
      for (const off of ledger.swapUnsubs.reverse()) {
        try { off(); } catch { /* noop */ }
      }
-@@ -448,6 +650,10 @@ export class PluginHostRegistry {
+@@ -448,6 +659,10 @@ export class PluginHostRegistry {
        this.deps.automation.unregisterCommand(commandId);
      }
      ledger.uiUnsubs.length = 0;
@@ -1777,7 +2196,7 @@ index 07a99843..fd2e0d42 100644
      ledger.eventUnsubs.length = 0;
      ledger.menuItems.clear();
 diff --git a/rhwp-studio/src/plugin/types.ts b/rhwp-studio/src/plugin/types.ts
-index 571e2b4d..9729114e 100644
+index 571e2b4d..7a82c753 100644
 --- a/rhwp-studio/src/plugin/types.ts
 +++ b/rhwp-studio/src/plugin/types.ts
 @@ -9,6 +9,7 @@
@@ -1829,7 +2248,7 @@ index 571e2b4d..9729114e 100644
    /**
     * 빈 문서로 교체한다. 끝날 때까지 기다릴 수 있다. `confirmUnsaved` 면 메뉴의 「새 문서」처럼
     * 저장 안 된 변경을 먼저 묻는다 — 사용자가 취소하면 `false` 이고 문서는 그대로다.
-@@ -173,6 +199,99 @@ export interface PluginHost {
+@@ -173,6 +199,107 @@ export interface PluginHost {
  
    /** 문서가 교체되면 새 lease 를 받는다. 반환값은 해지 함수다. */
    onDocumentSwap(cb: (lease: DocumentLease) => void): () => void;
@@ -1869,6 +2288,14 @@ index 571e2b4d..9729114e 100644
 +   * 원장에 담겨 unload 때 회수된다.
 +   */
 +  suspendHistory(message?: string): () => void;
++
++  /**
++   * cc-rhwp(8단계 E5): 읽기 전용 화면을 건다. 건 동안 studio 는 글자 입력(IME 포함)·지우기·잘라내기·붙여넣기·그림 끌어 놓기·
++   * 개체 끌기·더블클릭 편집 진입·편집 메뉴와 단축키를 막고, 막을 때 `message` 를 안내로 띄운다. 캐럿 이동·선택·복사·찾기·
++   * 인쇄·확대·저장은 그대로다. `applyExternal`(다른 사람의 편집)은 막지 않는다. 화면 쪽 장치다 — 문서를 지키는 일은 플러그인의
++   * 몫이다(가로채기). 반환값은 해제 함수(여러 번 불러도 안전)이며 원장에 담겨 unload 때 회수된다. 호스트가 지원하지 않으면 아무 일도 하지 않는다.
++   */
++  setReadOnly(message: string): () => void;
 +
 +  /**
 +   * 공동편집 되돌리기(cc-rhwp 4단계). 기록을 멈추는 대신 훅을 걸어, 플러그인이 남의 편집에 맞춰 되돌리기
@@ -1929,7 +2356,7 @@ index 571e2b4d..9729114e 100644
  }
  
  /**
-@@ -212,6 +331,14 @@ export interface PluginLedger {
+@@ -212,6 +339,14 @@ export interface PluginLedger {
    swapUnsubs: Array<() => void>;
    /** `ui.registerSidePanel` 이 돌려준 해지 함수 */
    uiUnsubs: Array<() => void>;
@@ -1944,6 +2371,41 @@ index 571e2b4d..9729114e 100644
    /** 진행 중인 트랜잭션 수. 0 이 될 때까지 unload 는 기다린다. */
    activeTx: number;
  }
+diff --git a/rhwp-studio/src/ui/find-dialog.ts b/rhwp-studio/src/ui/find-dialog.ts
+index 6407dd3b..64e6d105 100644
+--- a/rhwp-studio/src/ui/find-dialog.ts
++++ b/rhwp-studio/src/ui/find-dialog.ts
+@@ -362,6 +362,8 @@ export class FindDialog {
+   }
+ 
+   private applyMode(): void {
++    // cc-rhwp(8단계 E5): 읽기 전용 화면에서는 찾기만(바꾸기 칸·단추를 보이지 않는다)
++    if (this.isReadOnly()) this.mode = 'find';
+     const isReplace = this.mode === 'replace';
+     this.titleLabel.textContent = isReplace ? t('dialog.find.titleLabel.text') : t('dialog.find.titleLabel.text.xcea914');
+     this.replaceRow.style.display = isReplace ? '' : 'none';
+@@ -465,7 +467,13 @@ export class FindDialog {
+     navigateToSearchHit(this.services.getInputHandler(), hit);
+   }
+ 
++  /** cc-rhwp(8단계 E5): 읽기 전용 화면인가 */
++  private isReadOnly(): boolean {
++    return this.services.getContext().isReadOnly === true;
++  }
++
+   private doReplace(): void {
++    if (this.isReadOnly()) return;
+     if (!this.currentHit || !this.currentHit.found) {
+       this.doSearch(true);
+       return;
+@@ -515,6 +523,7 @@ export class FindDialog {
+   }
+ 
+   private doReplaceAll(): void {
++    if (this.isReadOnly()) return;
+     const query = this.queryInput.value;
+     if (!query) return;
+ 
 diff --git a/rhwp-studio/src/ui/hwp-password-dialog.ts b/rhwp-studio/src/ui/hwp-password-dialog.ts
 index f0ae3abb..189f662f 100644
 --- a/rhwp-studio/src/ui/hwp-password-dialog.ts
@@ -2996,6 +3458,167 @@ index 00000000..792a6f3f
 +  // 개발 서버 프록시는 COLLAB_DEV_SERVER 가 있을 때만(빌드에는 영향 없음 — server 설정)
 +  assert.match(config, /\.\.\.\(collabDevServer \? \{ '\/rooms': \{ target: collabDevServer \}, '\/healthz': \{ target: collabDevServer \} \} : \{\}\)/);
 +  assert.match(config, /'@cc-rhwp\/collab-launcher': resolve\(/);
++});
+diff --git a/rhwp-studio/tests/plugin-read-only.test.ts b/rhwp-studio/tests/plugin-read-only.test.ts
+new file mode 100644
+index 00000000..ccdbdd39
+--- /dev/null
++++ b/rhwp-studio/tests/plugin-read-only.test.ts
+@@ -0,0 +1,155 @@
++// cc-rhwp(8단계 E5): 보기 권한의 읽기 전용 화면 (docs/collab-stage8.md E5).
++//
++// 플러그인이 `setReadOnly(message)` 로 건 동안 studio 는 문서를 고치는 입력·명령을 막고 안내를 띄운다. 캐럿 이동·선택·복사·
++// 찾기·인쇄·확대·저장은 그대로다. 화면 쪽 장치다 — 문서를 지키는 것은 공동편집 엔진의 권한 문(그대로 둔다).
++//
++// 키 판정·디스패처·호스트 facade 는 실행으로, InputHandler·main.ts·찾기 대화상자(DOM·WASM 이 필요)는 소스 가드로 본다.
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import { readFileSync } from 'node:fs';
++import { dirname, join } from 'node:path';
++import { fileURLToPath } from 'node:url';
++
++import { isReadOnlyBlockedKey, type ReadOnlyKeyInput } from '../src/engine/read-only-keys.ts';
++import { isBlockedInReadOnly } from '../src/command/read-only-commands.ts';
++import { PluginHostRegistry, type PluginHostDeps } from '../src/plugin/host.ts';
++import { PLUGIN_API_VERSION, type PluginHost, type StudioPlugin } from '../src/plugin/types.ts';
++import { codeOnly, functionBodyFrom } from './support/source-guard.ts';
++
++const rootDir = dirname(dirname(fileURLToPath(import.meta.url)));
++const source = (rel: string): string => codeOnly(readFileSync(join(rootDir, rel), 'utf8'));
++
++const key = (k: string, mods: Partial<ReadOnlyKeyInput> = {}): ReadOnlyKeyInput =>
++  ({ key: k, ctrlKey: false, metaKey: false, altKey: false, isComposing: false, keyCode: 0, ...mods });
++
++test('읽기 전용 키: 글자를 넣거나 지우는 키만 막고, 이동·선택·단축키·기능 키는 그대로', () => {
++  for (const e of [key('a'), key('가'), key(' '), key('A', { altKey: true }), key('Enter'), key('Backspace'), key('Delete'),
++    key('Tab'), key('Tab', { shiftKey: true } as Partial<ReadOnlyKeyInput>), key('Backspace', { ctrlKey: true }),
++    key('Delete', { metaKey: true }), key('Process'), key('ㅎ', { isComposing: true }), key('a', { keyCode: 229 })]) {
++    assert.equal(isReadOnlyBlockedKey(e), true, `막음: ${JSON.stringify(e)}`);
++  }
++  for (const e of [key('ArrowLeft'), key('ArrowRight', { shiftKey: true } as Partial<ReadOnlyKeyInput>), key('Home'), key('End'),
++    key('PageDown'), key('Escape'), key('F5'), key('Shift'), key('Control'), key('Meta'), key('c', { ctrlKey: true }),
++    key('a', { metaKey: true }), key('f', { ctrlKey: true }), key('p', { ctrlKey: true }), key('=', { ctrlKey: true })]) {
++    assert.equal(isReadOnlyBlockedKey(e), false, `둠: ${JSON.stringify(e)}`);
++  }
++});
++
++test('읽기 전용 명령: 허용 목록(보기·파일·복사·전체 선택·찾기·이동·설정·플러그인)만, 그 밖과 새 명령은 막는다', () => {
++  const ro = { isReadOnly: true };
++  for (const id of ['edit:copy', 'edit:select-all', 'edit:find', 'edit:find-again', 'edit:goto', 'tool:options',
++    'view:zoom-in', 'view:zoom-fit-page', 'view:ctrl-mark', 'file:print', 'file:save', 'file:save-as', 'file:export-html', 'ext:collab.start']) {
++    assert.equal(isBlockedInReadOnly(id, ro), false, `허용: ${id}`);
++  }
++  for (const id of ['edit:paste', 'edit:cut', 'edit:delete', 'edit:undo', 'edit:redo', 'edit:find-replace', 'edit:format-paste',
++    'edit:document-history', 'format:bold', 'insert:table', 'table:insert-row', 'page:setup', 'hyperlink:edit', 'field:edit',
++    'view:form-mode', 'file:page-setup', 'future:new-edit']) {
++    assert.equal(isBlockedInReadOnly(id, ro), true, `막음: ${id}`);
++  }
++  assert.equal(isBlockedInReadOnly('format:bold', { isReadOnly: false }), false, '읽기 전용이 아니면 그대로');
++  assert.equal(isBlockedInReadOnly('format:bold', {}), false, '모르는 컨텍스트(필드 없음)는 읽기 전용 아님');
++});
++
++test('디스패처: 실행(dispatch·dispatchWithResult)과 활성 판정(isEnabled)이 같은 읽기 전용 관문을 지나고, 막으면 안내 사건', () => {
++  const d = source('src/command/dispatcher.ts');
++  const run = functionBodyFrom(d, 'dispatchWithResult(commandId: string');
++  assert.match(run, /if \(isBlockedInReadOnly\(commandId, ctx\)\) \{\s*this\.eventBus\.emit\('read-only-blocked', commandId\);\s*return \{ ok: false, reason: 'blocked-in-read-only' \};\s*\}/);
++  assert.ok(run.indexOf('isBlockedInReadOnly(commandId, ctx)') < run.indexOf('def.canExecute'), 'canExecute 보다 먼저');
++  assert.match(functionBodyFrom(d, 'isEnabled(commandId: string)'), /if \(isBlockedInReadOnly\(commandId, ctx\)\) return false;/, '메뉴·도구 막대는 비활성으로 보인다');
++  assert.match(d, /dispatch\(commandId: string, params\?: Record<string, unknown>\): boolean \{\s*return this\.dispatchWithResult\(commandId, params\)\.ok;/, '단일 경로');
++});
++
++test('setReadOnly: 호스트에 플러그인 id·문구로 걸고, 해제는 멱등이며 unload 가 회수한다, 빈 문구는 거절, 훅이 없으면 아무 일도 없음', async () => {
++  const log: string[] = [];
++  let captured!: PluginHost;
++  const plugin: StudioPlugin = { id: 'probe', apiVersion: PLUGIN_API_VERSION, activate(host) { captured = host; return {}; } };
++  const make = (withHook: boolean) => new PluginHostRegistry({
++    wasm: { borrowDocumentHandle: () => null, documentGeneration: 1 },
++    automation: { removeMenuItem: () => {}, unregisterCommand: () => {} },
++    eventBus: { on: () => () => {} },
++    getInputHandler: () => null,
++    loadDocument: async () => {},
++    createBlankDocument: async () => true,
++    resolve: async () => plugin,
++    ...(withHook ? { setReadOnly: (id: string, message: string) => { log.push(`on ${id} ${message}`); return () => log.push('off'); } } : {}),
++  } as unknown as PluginHostDeps);
++  const r = make(true);
++  await r.load('probe');
++  const release = captured.setReadOnly('보기 권한');
++  assert.deepEqual(log, ['on probe 보기 권한']);
++  release();
++  release();
++  assert.deepEqual(log, ['on probe 보기 권한', 'off']);
++  captured.setReadOnly('다시');
++  await r.unload('probe');
++  assert.deepEqual(log.slice(2), ['on probe 다시', 'off'], 'unload 가 회수');
++  await r.load('probe');
++  assert.throws(() => captured.setReadOnly(''), TypeError);
++  await r.unload('probe');
++
++  const bare = make(false);
++  await bare.load('probe');
++  assert.doesNotThrow(() => captured.setReadOnly('보기 권한')());
++  await bare.unload('probe');
++});
++
++test('main.ts: 토큰마다 걸고(마지막 문구), 컨텍스트·입력 처리기·뿌리 표지·상태 표시줄에 반영, 그림 끌어 놓기를 막는다', () => {
++  const main = source('src/main.ts');
++  assert.match(main, /setReadOnly: \(pluginId, message\) => \{\s*const token = Symbol\(pluginId\);\s*readOnlyHolds\.set\(token, message\);\s*applyReadOnly\(\);\s*return \(\) => \{ readOnlyHolds\.delete\(token\); applyReadOnly\(\); \};/);
++  const apply = functionBodyFrom(main, 'function applyReadOnly(');
++  assert.match(apply, /inputHandler\?\.setReadOnly\(message\);/);
++  assert.match(apply, /document\.documentElement\.dataset\.readOnly = 'true'/);
++  assert.match(apply, /eventBus\.emit\('command-state-changed'\)/);
++  const ctx = functionBodyFrom(main, 'function getContext(');
++  assert.match(ctx, /const isReadOnly = readOnlyHolds\.size > 0;/);
++  assert.match(ctx, /isEditable: !isReadOnly && \(!isFormMode \|\| canEditFormField\),/);
++  assert.match(ctx, /\bisReadOnly,/);
++  assert.match(main, /inputHandler\.setEditMode\(editMode\);\s*inputHandler\.setReadOnly\(currentReadOnlyMessage\(\)\);/, '입력 처리기를 새로 만들 때도 건다');
++  const drop = main.indexOf("if (isImage && inputHandler?.blockReadOnlyEdit()) return;");
++  assert.ok(drop >= 0 && drop < main.indexOf('if (!await showDropConfirmDialog(file.name)) return;'), '그림 넣기 확인 창보다 먼저');
++});
++
++test('InputHandler: 켜면 textarea 를 readOnly 로·개체 선택에서 나옴, 실행 관문은 기록만, 거절은 안내(경고 창 없이), 입력·조합·서식 사건·막힌 명령', () => {
++  const ih = source('src/engine/input-handler.ts');
++  const set = functionBodyFrom(ih, '  setReadOnly(message: string | null): void');
++  assert.match(set, /this\.textarea\.readOnly = message !== null;/);
++  assert.match(set, /moveOutOfSelectedPicture\(\)/);
++  assert.match(set, /moveOutOfSelectedTable\(\)/);
++  const allowed = functionBodyFrom(ih, 'private isOperationAllowedInEditMode(');
++  const roGate = allowed.indexOf('if (this.readOnlyMessage !== null) return isAlreadyAppliedRecord(desc);');
++  assert.ok(roGate >= 0 && roGate < allowed.indexOf("if (this.editMode !== 'form') return true;"), '양식 판정보다 먼저');
++  assert.match(functionBodyFrom(ih, 'function isAlreadyAppliedRecord('), /return desc\.kind === 'record';/);
++  const exec = functionBodyFrom(ih, 'executeOperation(desc: OperationDescriptor): void');
++  assert.ok(exec.indexOf('if (this.blockReadOnlyEdit()) return;') < exec.indexOf('if (!this.commandErrors) return;'), '읽기 전용 거절은 던지지 않는다');
++  assert.match(functionBodyFrom(ih, 'private onInput('), /if \(this\.readOnlyMessage !== null\) \{ this\.discardReadOnlyInput\(\); return; \}/);
++  assert.match(functionBodyFrom(ih, 'private onCompositionEnd('), /if \(this\.readOnlyMessage !== null\) \{ this\.discardReadOnlyInput\(\); return; \}/);
++  assert.match(ih, /eventBus\.on\('read-only-blocked', \(\) => \{ this\.blockReadOnlyEdit\(\); \}\);/);
++  assert.equal((ih.match(/if \(this\.editMode === 'form'\) return;\s*if \(this\.blockReadOnlyEdit\(\)\) return;/g) ?? []).length, 2, 'highlight-pick·format-char');
++  const block = functionBodyFrom(ih, '  blockReadOnlyEdit(): boolean');
++  assert.match(block, /showToast\(\{ message: this\.readOnlyMessage \}\)/);
++});
++
++test('키보드·마우스: 입력 키·잘라내기·붙여넣기·더블클릭·개체 끌기 7곳·표 경계선 끌기를 막는다(복사는 그대로)', () => {
++  const kb = source('src/engine/input-handler-keyboard.ts');
++  const down = functionBodyFrom(kb, 'export function onKeyDown(');
++  const gate = down.indexOf('if (this.isReadOnly?.() && isReadOnlyBlockedKey(e))');
++  assert.ok(gate >= 0 && gate < down.indexOf('_imeNavigationGuard'), '다른 처리보다 먼저');
++  assert.match(functionBodyFrom(kb, 'export function onCut('), /if \(this\.isReadOnly\?\.\(\)\) \{\s*e\.preventDefault\(\);\s*this\.blockReadOnlyEdit\(\);\s*return;\s*\}/);
++  assert.match(functionBodyFrom(kb, 'export function onPaste('), /if \(this\.blockReadOnlyEdit\?\.\(\)\) return;/);
++  assert.doesNotMatch(functionBodyFrom(kb, 'export function onCopy('), /ReadOnly/, '복사는 막지 않는다');
++  const mouse = source('src/engine/input-handler-mouse.ts');
++  assert.match(functionBodyFrom(mouse, 'export function onDblClick('), /if \(this\.isReadOnly\?\.\(\)\) return;/);
++  const flags = mouse.match(/this\.is(?:Move|PictureResize|PictureMove|LineEndpoint|PictureRotate)Dragging = true;/g) ?? [];
++  const guarded = mouse.match(/if \(this\.blockReadOnlyEdit\?\.\(\)\) return;\s*this\.is(?:Move|PictureResize|PictureMove|LineEndpoint|PictureRotate)Dragging = true;/g) ?? [];
++  assert.equal(flags.length, 7);
++  assert.equal(guarded.length, flags.length, '개체 끌기를 시작하는 모든 곳 앞에 관문');
++  const table = source('src/engine/input-handler-table.ts');
++  assert.match(table, /if \(this\.blockReadOnlyEdit\?\.\(\)\) return;\s*const resizeBounds = computeResizePositionBounds\(this, edge, pageBboxes\);\s*this\.isResizeDragging = true;/);
++});
++
++test('찾기 대화상자: 읽기 전용이면 찾기만(바꾸기 칸을 감추고 바꾸기·모두 바꾸기는 아무것도 하지 않음)', () => {
++  const find = source('src/ui/find-dialog.ts');
++  assert.match(functionBodyFrom(find, 'private applyMode('), /if \(this\.isReadOnly\(\)\) this\.mode = 'find';/);
++  assert.match(functionBodyFrom(find, 'private doReplace('), /^private doReplace\(\): void \{\s*if \(this\.isReadOnly\(\)\) return;/);
++  assert.match(functionBodyFrom(find, 'private doReplaceAll('), /^private doReplaceAll\(\): void \{\s*if \(this\.isReadOnly\(\)\) return;/);
 +});
 diff --git a/rhwp-studio/tests/plugin-save-password.test.ts b/rhwp-studio/tests/plugin-save-password.test.ts
 new file mode 100644

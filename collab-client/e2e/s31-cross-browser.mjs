@@ -19,6 +19,16 @@
 //     어떤 문서 글꼴을 OS 글꼴로 그렸는지 0단계에 적는다.
 //   - 편집 단계는 라운드마다 맡는 참여자를 한 칸씩 돌린다(S31_ROUNDS, 기본 참여자 수) — 모든 참여자가 모든 종류의
 //     편집(긴 글·문단 나눔·정렬·줄 간격·각주·범위 서식)을 한 번씩 하고, 매 라운드 끝에 모두가 동시에 입력한다.
+//   - 글 입력: Chromium·WebKit 은 keyboard.insertText(input 사건 하나). Firefox 는 키 경로(keyboard.type — keydown·
+//     keypress·input)로 친다. Playwright 의 Firefox insertText 는 미리보기 없는 IME 확정(compositionstart →
+//     compositionend → 그 뒤 input)으로 들어오는데, studio 는 조합 중 input 에서만 조합 글을 넣고 compositionend 에서
+//     textarea 를 비우므로 그 글을 버린다(플러그인 없는 studio 도 같다). 키 경로는 US 배열 글자만 칠 수 있고 Playwright
+//     에는 Firefox 의 IME 조합을 몰 방법이 없어, Firefox 몫의 글은 라틴 글로 친다(한글 조판은 다른 참여자가 친 글을
+//     Firefox 엔진이 적용하는 것으로 본다).
+//   - 각주를 넣은 참여자는 각주 편집 모드에 남는다. 다음 편집 전에 사용자처럼 Esc 로 빠져나온다(caretAt).
+//   - 편집 확인(묶음마다 "· 서버 기록"): 그 묶음에 서버가 기록한 연산(늦은 참여자 welcome 의 기록)이 맡은 참여자가
+//     보낸 것이고, 뜻한 종류·문단이며(본문 글은 insertText 또는 8글자 이하 빠른 경로 replaceBodyTextLocal — 각주 안
+//     연산이 아님), 하나 이상인지 본다. 편집이 조용히 빠지거나 엉뚱한 곳에 들어가면 digest 가 같아도 실패한다.
 //   - S31_SHOTS=<디렉터리>: 들어온 직후와 끝에 참여자별 화면을 PNG 로(업스트림 문서 내용이 담기므로 저장소 밖).
 //   - 문서를 주지 않으면 업스트림 samples/biz_plan.hwp.
 import { createRequire } from 'node:module';
@@ -87,14 +97,14 @@ if (w0.base !== null) throw new Error('새 방이어야 한다');
 seed.ws.send(JSON.stringify({ type: 'base', data: base }));
 
 // ── 브라우저 ──
-/** 참여자 정의: {name, chromiumLike, open() → Browser} */
+/** 참여자 정의: {name, engine, chromiumLike, open() → Browser} */
 function participant(spec) {
-  if (spec === 'chromium') return { name: 'Chromium', chromiumLike: true, open: () => pw.chromium.launch({ executablePath: CHROME, headless: HEADLESS, args: ['--lang=ko-KR'] }) };
-  if (spec === 'webkit') return { name: 'WebKit', chromiumLike: false, open: () => pw.webkit.launch({ headless: HEADLESS }) };
-  if (spec === 'firefox') return { name: 'Firefox', chromiumLike: false, open: () => pw.firefox.launch({ headless: HEADLESS }) };
+  if (spec === 'chromium') return { name: 'Chromium', engine: 'chromium', chromiumLike: true, open: () => pw.chromium.launch({ executablePath: CHROME, headless: HEADLESS, args: ['--lang=ko-KR'] }) };
+  if (spec === 'webkit') return { name: 'WebKit', engine: 'webkit', chromiumLike: false, open: () => pw.webkit.launch({ headless: HEADLESS }) };
+  if (spec === 'firefox') return { name: 'Firefox', engine: 'firefox', chromiumLike: false, open: () => pw.firefox.launch({ headless: HEADLESS }) };
   if (spec.startsWith('cdp:')) {
     const url = spec.slice(4);
-    return { name: 'RemoteChrome', chromiumLike: true, remote: url, open: () => pw.chromium.connectOverCDP(url) };
+    return { name: 'RemoteChrome', engine: 'chromium', chromiumLike: true, remote: url, open: () => pw.chromium.connectOverCDP(url) };
   }
   throw new Error(`모르는 브라우저: ${spec}`);
 }
@@ -129,6 +139,8 @@ async function openTab(browser, p) {
   await page.goto(`${STUDIO}/?collab=${encodeURIComponent(COLLAB)}&room=${room}&name=${p.name}`, { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.__collab?.status().ready && window.__inputHandler, null, { timeout: 120_000 });
   page.tabName = p.name;
+  page.engine = p.engine;
+  page.clientId = await page.evaluate(() => window.__collab.status().clientId);
   page.primed = primed;
   return page;
 }
@@ -154,6 +166,12 @@ async function settle(pages, timeoutMs = 30_000) {
 }
 const caretAt = async (page, para, offset) => {
   await page.bringToFront();
+  // 각주 편집 모드(각주를 넣은 뒤)면 사용자처럼 Esc 로 본문에 돌아온다(studio 각주 모드 키 처리). cursor.moveTo 만으로는
+  // 각주 모드가 풀리지 않아 다음 편집이 각주 안으로 들어간다.
+  if (await page.evaluate(() => { const ih = window.__inputHandler; ih.textarea.focus(); return ih.cursor.isInFootnote(); })) {
+    await page.keyboard.press('Escape');
+    if (await page.evaluate(() => window.__inputHandler.cursor.isInFootnote())) throw new Error(`${page.tabName}: Esc 로 각주 편집을 빠져나오지 못함`);
+  }
   await page.evaluate(([p, o]) => {
     const ih = window.__inputHandler;
     ih.cursor.clearSelection();
@@ -214,25 +232,75 @@ async function nodeDigest() {
   const d = doc.collabDigest();
   engine.detach();
   doc.free();
-  return { seq: w.seq, digest: d };
+  return { seq: w.seq, digest: d, log: w.log };
 }
 
 const LONG_KO = '공동편집 기기 간 시험: 줄나눔이 브라우저마다 같아야 한다. 한글과 English, 숫자 1234567890, 기호 ※·「」·— 가 섞인 긴 문장으로 여러 줄을 만든다. ';
-/** 편집 종류 — 라운드마다 맡는 참여자가 한 칸씩 돈다 */
+/** Firefox 몫(키 경로 — US 배열 글자만): LONG_KO 와 비슷한 길이·구성의 라틴 글 */
+const LONG_EN = 'Cross-device test: line breaks must be the same in every browser. Words, English, digits 1234567890, symbols (*) [-] / & ? typed key by key make several lines. ';
+/**
+ * 글을 친다. Chromium·WebKit 은 insertText(한글 그대로), Firefox 는 키 경로 keyboard.type(라틴 글) — 머리말 참고.
+ * Playwright 의 Firefox insertText 는 studio 가 버리는 IME 확정으로 들어와 글이 문서에 들어가지 않는다.
+ */
+const typeText = async (page, ko, latin) => {
+  if (page.engine !== 'firefox') return page.keyboard.insertText(ko);
+  if (!/^[\x20-\x7e]*$/.test(latin)) throw new Error(`Firefox 키 경로로 칠 수 없는 글자: ${JSON.stringify(latin)}`);
+  return page.keyboard.type(latin);
+};
+/** 본문 글 연산: 8글자 이하는 studio 의 쪽 단위 빠른 경로(replaceBodyTextLocal), 더 길면 insertText */
+const BODY_TEXT = ['insertText', 'replaceBodyTextLocal'];
+/**
+ * 편집 종류 — 라운드마다 맡는 참여자가 한 칸씩 돈다.
+ * need: 그 묶음에 서버가 기록해야 하는 연산 — 맡은 참여자가 보낸, m 중 하나, para 가 있으면 그 문단(인자 a[1]), min 개 이상.
+ * 그 밖의 연산(다른 참여자·다른 종류·다른 문단)이 있으면 실패다.
+ */
 const KINDS = [
-  ['문단 0 앞에 긴 글(여러 줄)', async (p) => { await caretAt(p, 0, 0); await p.keyboard.insertText(LONG_KO + LONG_KO); }],
-  ['문단 1 끝에 글 + Enter + 글', async (p) => { await caretAt(p, 1, await paraLen(p, 1)); await p.keyboard.insertText(LONG_KO); await p.keyboard.press('Enter'); await p.keyboard.insertText(`${p.tabName} 이 친 새 문단 `.repeat(6)); }],
-  ['문단 0 가운데 정렬(조판 의존 applyParaFormat)', async (p) => { await caretAt(p, 0, 3); await exec(p, 'format:align-center'); }],
-  ['문단 1 오른쪽 정렬 + 줄 간격 늘림', async (p) => { await caretAt(p, 1, 2); await exec(p, 'format:align-right'); await exec(p, 'format:line-spacing-increase'); }],
-  ['각주 넣기(조판 의존 insertFootnote)', async (p) => { await caretAt(p, 0, 10); await exec(p, 'insert:footnote'); await p.keyboard.insertText(`각주 안의 글 ${p.tabName}`); }],
-  ['굵게(범위) + 양쪽 정렬', async (p) => {
-    await caretAt(p, 0, 0);
-    await p.evaluate(() => { const ih = window.__inputHandler; ih.cursor.setAnchor?.(); });
-    for (let i = 0; i < 12; i += 1) await p.keyboard.press('Shift+ArrowRight');
-    await exec(p, 'format:bold');
-    await exec(p, 'format:align-justify');
-  }],
+  { label: '문단 0 앞에 긴 글(여러 줄)', need: [{ m: BODY_TEXT, para: 0 }],
+    run: async (p) => { await caretAt(p, 0, 0); await typeText(p, LONG_KO + LONG_KO, LONG_EN + LONG_EN); } },
+  { label: '문단 1 끝에 글 + Enter + 글', need: [{ m: BODY_TEXT, para: 1 }, { m: ['splitParagraph'], para: 1 }, { m: BODY_TEXT, para: 2 }],
+    run: async (p) => {
+      await caretAt(p, 1, await paraLen(p, 1));
+      await typeText(p, LONG_KO, LONG_EN);
+      await p.keyboard.press('Enter');
+      await typeText(p, `${p.tabName} 이 친 새 문단 `.repeat(6), `${p.tabName} typed this new paragraph `.repeat(6));
+    } },
+  { label: '문단 0 가운데 정렬(조판 의존 applyParaFormat)', need: [{ m: ['applyParaFormat'], para: 0 }],
+    run: async (p) => { await caretAt(p, 0, 3); await exec(p, 'format:align-center'); } },
+  { label: '문단 1 오른쪽 정렬 + 줄 간격 늘림', need: [{ m: ['applyParaFormat'], para: 1, min: 2 }],
+    run: async (p) => { await caretAt(p, 1, 2); await exec(p, 'format:align-right'); await exec(p, 'format:line-spacing-increase'); } },
+  { label: '각주 넣기(조판 의존 insertFootnote)', need: [{ m: ['insertFootnote'], para: 0 }, { m: ['insertTextInFootnote'] }],
+    run: async (p) => { await caretAt(p, 0, 10); await exec(p, 'insert:footnote'); await typeText(p, `각주 안의 글 ${p.tabName}`, `footnote text ${p.tabName}`); } },
+  { label: '굵게(범위) + 양쪽 정렬', need: [{ m: ['applyCharFormat'], para: 0 }, { m: ['applyParaFormat'], para: 0 }],
+    run: async (p) => {
+      await caretAt(p, 0, 0);
+      await p.evaluate(() => { const ih = window.__inputHandler; ih.cursor.setAnchor?.(); });
+      for (let i = 0; i < 12; i += 1) await p.keyboard.press('Shift+ArrowRight');
+      await exec(p, 'format:bold');
+      await exec(p, 'format:align-justify');
+    } },
 ];
+
+/**
+ * 묶음의 서버 기록(fromSeq 뒤 ~ n.seq)이 need 와 맞는가. needs: [{author(이름), m[], para?, min?}].
+ * 반환 {ok, detail, ops}. 기록이 묶음의 seq 를 모두 담지 못하면(state 기준점으로 잘림 등) 실패로 본다.
+ */
+function coverage(n, fromSeq, needs, nameOf) {
+  const items = (n.log ?? []).filter((it) => it.seq > fromSeq && it.seq <= n.seq);
+  const problems = [];
+  if (items.length !== n.seq - fromSeq) problems.push(`기록 ${items.length}개 / seq ${fromSeq + 1}..${n.seq}`);
+  const ops = items.flatMap((it) => it.entries.map((e) => ({ author: nameOf(it.clientId), m: e?.kind === 'state' ? 'STATE' : e?.m, para: Array.isArray(e?.a) ? e.a[1] : undefined })));
+  const fits = (need, op) => op.author === need.author && need.m.includes(op.m) && (need.para === undefined || op.para === need.para);
+  const keyOf = (op) => `${op.author}:${op.m}${op.para === undefined ? '' : `@${op.para}`}`;
+  const countBy = (list) => { const t = new Map(); for (const op of list) t.set(keyOf(op), (t.get(keyOf(op)) ?? 0) + 1); return [...t].map(([k, c]) => `${k}×${c}`); };
+  // 키 경로 입력은 글자마다 연산이라, 뜻밖의 연산은 종류·문단별 개수로 묶어 적는다
+  for (const k of countBy(ops.filter((op) => !needs.some((need) => fits(need, op))))) problems.push(`뜻밖 ${k}`);
+  for (const need of needs) {
+    const count = ops.filter((op) => fits(need, op)).length;
+    if (count < (need.min ?? 1)) problems.push(`없음 ${need.author}:${need.m.join('|')}${need.para === undefined ? '' : `@${need.para}`} ${count}/${need.min ?? 1}`);
+  }
+  const summary = countBy(ops).join(' ') || '연산 없음';
+  return { ok: problems.length === 0, detail: problems.length ? `${problems.join(', ')} — ${summary}` : summary, ops };
+}
 
 const browsers = [];
 try {
@@ -268,25 +336,35 @@ try {
   record('0. 열자마자 digest 가 모든 브라우저·Node 에서 같음', d0.every((d) => d === n0.digest), `${d0.map((d) => d.slice(0, 10)).join(' ')} node ${n0.digest.slice(0, 10)}`);
 
   const ROUNDS = Number(process.env.S31_ROUNDS ?? N);
-  const check = async (label) => {
+  const nameById = new Map(pages.map((pg) => [pg.clientId, pg.tabName]));
+  const nameOf = (clientId) => nameById.get(clientId) ?? clientId;
+  let checkedSeq = n0.seq;
+  /** 참여자별 서버에 들어간 연산 수(종류별) — 끝에 기록용으로 적는다 */
+  const landed = new Map(pages.map((pg) => [pg.tabName, new Map()]));
+  const check = async (label, needs) => {
     const st = await settle(pages);
     const ds = await Promise.all(pages.map(digest));
     const n = await nodeDigest();
     const ok = st.every((s) => !s.desynced && !s.left) && ds.every((d) => d === n.digest) && st.every((s) => s.lastSeq === n.seq);
     record(label, ok, `seq ${st.map((s) => s.lastSeq).join('/')} node ${n.seq}, digest ${[...new Set(ds.map((d) => d.slice(0, 10)))].join(' ')} node ${n.digest.slice(0, 10)}${st.some((s) => s.desynced) ? ' DESYNCED' : ''}`);
+    const cov = coverage(n, checkedSeq, needs, nameOf);
+    record(`${label} · 서버 기록`, cov.ok, cov.detail);
+    for (const op of cov.ops) { const t = landed.get(op.author); if (t) t.set(op.m, (t.get(op.m) ?? 0) + 1); }
+    checkedSeq = n.seq;
   };
   for (let r = 0; r < ROUNDS; r += 1) {
     for (let k = 0; k < KINDS.length; k += 1) {
       const p = pages[(k + r) % N];
-      await KINDS[k][1](p);
-      await check(`${r + 1}-${k + 1}. ${p.tabName}: ${KINDS[k][0]}`);
+      await KINDS[k].run(p);
+      await check(`${r + 1}-${k + 1}. ${p.tabName}: ${KINDS[k].label}`, KINDS[k].need.map((need) => ({ ...need, author: p.tabName })));
     }
-    await Promise.all(pages.map(async (p, i) => { await caretAt(p, 4 + i, 0); await p.keyboard.insertText(`동시 ${p.tabName} `.repeat(8)); }));
-    await check(`${r + 1}-${KINDS.length + 1}. 동시에: ${N}개 브라우저가 서로 다른 문단에 입력`);
+    await Promise.all(pages.map(async (p, i) => { await caretAt(p, 4 + i, 0); await typeText(p, `동시 ${p.tabName} `.repeat(8), `concurrent ${p.tabName} `.repeat(8)); }));
+    await check(`${r + 1}-${KINDS.length + 1}. 동시에: ${N}개 브라우저가 서로 다른 문단에 입력`, pages.map((p, i) => ({ m: BODY_TEXT, para: 4 + i, author: p.tabName })));
   }
   await shoot(pages, 'end');
   const final = await Promise.all(pages.map(status));
   record('끝까지 어긋남·재동기화 없음', final.every((s) => !s.desynced && !s.left && s.resyncCount === 0), final.map((s) => `${s.name}: resync ${s.resyncCount}`).join(', '));
+  for (const [name, t] of landed) console.log(`INFO  서버에 들어간 연산 — ${name}: ${[...t].map(([m, c]) => `${m} ${c}`).join(', ') || '없음'}`);
 } catch (error) {
   record('시나리오 실행', false, error.stack ?? String(error));
 } finally {

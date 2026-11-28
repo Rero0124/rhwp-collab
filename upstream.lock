@@ -1,5 +1,6 @@
 # 업스트림 rhwp 고정 버전. scripts/bootstrap.sh 가 읽는다.
 repo=https://github.com/edwardkim/rhwp.git
+# 업스트림 #9570 이 고쳐지기 전에는 #9177(dc5f347ae) 이후로 올리지 않는다. 이유: 서식 적용 이력에 따라 줄나눔이 갈려 digest 가 갈린다.
 rev=981ce66b4183b13c1a3b5907e04a8969c8c42034
 # 희소 체크아웃 경로(cone). 업스트림 전체는 4GB+ 라 필요한 디렉터리만 받는다.
 # tests/* 는 lib 단위 테스트가 include!/include_bytes! 로 읽는다. rev 를 올리면 다시 확인한다.

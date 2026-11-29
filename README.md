@@ -356,8 +356,8 @@ node collab-client/test/sim.mjs --seeds 500 --ops 200 --clients 3
 브라우저 시험은 `collab-client/e2e/`에 있으며 Chrome이 필요합니다. 각 파일 첫머리에 준비할 것과 실행 방법이
 적혀 있습니다. 배포 구성(HTTPS, 인증, 파일로 방 만들기)은 `collab-client/e2e/s5-deploy.mjs` 로 시험합니다.
 
-GitHub Actions(`.github/workflows/ci.yml`)가 커밋마다 위 시험(무작위 동시 편집은 짧게)과 분류표 지문 확인을 Linux 에서
-돌립니다. WASM 빌드는 입력(업스트림 rev·패치·collab-core)이 같으면 캐시를 씁니다. 브라우저 간 시험
+GitHub Actions(`.github/workflows/ci.yml`)가 기본 가지(`collab/poc`)에 올린 커밋과 PR 마다 위 시험(무작위 동시 편집은 짧게)과
+분류표 지문 확인을 Linux 에서 돌립니다. 다른 가지는 Actions 화면에서 그 가지를 골라 수동으로 돌립니다. WASM 빌드는 입력(업스트림 rev·패치·collab-core)이 같으면 캐시를 씁니다. 브라우저 간 시험
 (`s31-cross-browser` — Chromium·Firefox·WebKit)은 Actions 화면에서 `ci` 를 수동으로 돌릴 때 `e2e` 를 고르면 돕니다.
 
 ### rhwp 버전 올리기

@@ -5,7 +5,7 @@
   "description": "cc-rhwp 공동편집 클라이언트: studio 플러그인과 collab 엔진",
   "type": "module",
   "scripts": {
-    "test": "node --test test/"
+    "test": "node --test \"test/*.test.mjs\""
   },
   "engines": {
     "node": ">=23.6"

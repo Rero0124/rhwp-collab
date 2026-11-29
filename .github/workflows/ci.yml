@@ -12,8 +12,12 @@
 #          수동 실행(workflow_dispatch 의 e2e)에서만 돈다.
 name: ci
 
+# push 는 기본 가지(collab/poc)만. GitHub 캐시는 ref 범위라 다른 가지는 기본 가지가 만든 캐시만 읽을 수 있고, 같은 커밋을
+# 두 가지에 올리면 실행이 둘 생겨 둘 다 캐시 없이 빌드한다(첫 실행 때 collab/poc·collab/deploy 에 같은 커밋 — run 46249831067·
+# 46249829563). 다른 가지는 PR 이나 수동 실행(workflow_dispatch — 그 가지를 고른다)으로 돌린다. 그때는 기본 가지의 캐시를 읽는다.
 on:
   push:
+    branches: [collab/poc]
   pull_request:
   workflow_dispatch:
     inputs:
@@ -25,9 +29,11 @@ on:
 permissions:
   contents: read
 
+# 같은 ref 의 앞 실행은 PR 에서만 취소한다. push 는 끝까지 돈다 — 첫 실행에서 뒤따른 push 가 WASM 빌드(러너에서 15분 넘음)를
+# 취소해 캐시가 한 번도 저장되지 않았다(run 46248476115).
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   NODE_VERSION: '24'
@@ -45,9 +51,10 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - name: 업스트림 체크아웃 + 패치
         run: scripts/bootstrap.sh
-      - name: WASM 산출물 캐시
+      # 캐시는 빌드 바로 뒤에 저장한다(뒤 단계가 실패해도 다음 실행이 빌드를 건너뛰게)
+      - name: WASM 산출물 캐시(가져오기)
         id: pkg
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: upstream/rhwp/pkg
           key: pkg-${{ hashFiles('upstream.lock', 'patches/rhwp/*.patch', 'collab-core/src/**', 'scripts/build-wasm.sh', 'upstream/rhwp/rust-toolchain.toml', 'upstream/rhwp/Cargo.lock') }}
@@ -78,6 +85,12 @@ jobs:
         run: |
           (cd upstream/rhwp && rustup show active-toolchain)
           scripts/build-wasm.sh
+      - name: WASM 산출물 캐시(저장)
+        if: steps.pkg.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: upstream/rhwp/pkg
+          key: ${{ steps.pkg.outputs.cache-primary-key }}
       - name: 분류표 지문(올린 catalog.ts 가 지금 소스와 같은가)
         run: |
           node scripts/gen-catalog.mjs
@@ -106,8 +119,9 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - name: 업스트림 체크아웃 + 패치
         run: scripts/bootstrap.sh
-      - name: cargo 캐시
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      - name: cargo 캐시(가져오기)
+        id: cargo
+        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
         with:
           path: |
             ~/.cargo/registry/index
@@ -119,10 +133,27 @@ jobs:
           key: rust-test-${{ hashFiles('upstream/rhwp/Cargo.lock', 'upstream/rhwp/rust-toolchain.toml', 'upstream.lock') }}-${{ hashFiles('patches/rhwp/*.patch', 'collab-core/src/**') }}
           restore-keys: |
             rust-test-${{ hashFiles('upstream/rhwp/Cargo.lock', 'upstream/rhwp/rust-toolchain.toml', 'upstream.lock') }}-
-      - name: collab-core 시험
+      - name: collab-core 시험(빌드)
         working-directory: upstream/rhwp
         run: |
           rustup show active-toolchain
+          CARGO_TARGET_DIR=../../target cargo test -p rhwp --lib --locked --no-run collab::
+      # 시험이 실패해도 빌드는 다음 실행이 다시 쓴다
+      - name: cargo 캐시(저장)
+        if: steps.cargo.outputs.cache-hit != 'true'
+        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: ${{ steps.cargo.outputs.cache-primary-key }}
+      - name: collab-core 시험
+        working-directory: upstream/rhwp
+        run: |
           CARGO_TARGET_DIR=../../target cargo test -p rhwp --lib --locked collab::
 
   node:

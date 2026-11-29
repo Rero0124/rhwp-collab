@@ -2188,3 +2188,264 @@ fn confined_form_edit_passes_in_a_document_with_an_rhwp_managed_section() {
     let v = confined(&mut c, "form", |c| { c.set_field_value_by_id(id, "홍길동").unwrap(); });
     assert!(passes(&v), "관리 구역이 있는 문서의 누름틀 채우기: {v}");
 }
+
+// ── 8단계: 범위 밖 문단의 내보내기 조판 값은 정본 E 에서 받는다(range_adopt, 남은 거절 46건) ───────────────────────
+
+/// 범위 받기 시험 문서: 구역 0 에 표 문단이 있고, 그 앞·뒤 모두에 글 문단이 있는 샘플과 (표 문단, 표 앞 글 문단, 표 뒤 글 문단).
+fn adopt_room() -> (Vec<u8>, usize, usize, usize) {
+    for name in ["samples/table-vpos-01.hwp", "samples/hwp_table_test.hwp", "samples/issue1835_tac_stale_height.hwp"] {
+        let room = sample(name);
+        let d = DocumentCore::from_bytes(&room).unwrap();
+        let text = e2_text_paras(&d, 0);
+        let tables: Vec<usize> = d.document.sections[0]
+            .paragraphs
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.controls.iter().any(|c| matches!(c, crate::model::control::Control::Table(_))))
+            .map(|(i, _)| i)
+            .collect();
+        for &t in &tables {
+            if let (Some(&a), Some(&b)) = (text.iter().rev().find(|&&x| x < t), text.iter().find(|&&x| x > t)) {
+                return (room, t, a, b);
+            }
+        }
+    }
+    panic!("구역 0 에 표 문단 앞뒤로 글 문단이 있는 샘플이 없다");
+}
+
+fn table_height(d: &Document, para: usize) -> i64 {
+    d.sections[0].paragraphs[para]
+        .controls
+        .iter()
+        .find_map(|c| match c {
+            crate::model::control::Control::Table(t) => Some(t.common.height as i64),
+            _ => None,
+        })
+        .expect("표 문단")
+}
+
+fn vpos_of(d: &Document, para: usize) -> Vec<i32> {
+    d.sections[0].paragraphs[para].line_segs.iter().map(|l| l.vertical_pos).collect()
+}
+
+/// S 를 읽어 `f` 로 고친 뒤 구역 0 을 모델에서 다시 쓴 state — 보낸 쪽이 범위 밖의 값만 바꾼(또는 세션 이력 때문에 다르게 쓴) 결과.
+fn tamper_state(s: &[u8], f: impl FnOnce(&mut Document)) -> Vec<u8> {
+    let mut d = DocumentCore::from_bytes(&unpack_state(s).unwrap()).unwrap();
+    f(&mut d.document);
+    d.document.sections[0].raw_stream = None;
+    d.document.sections[0].raw_provenance = None;
+    let raw = match d.source_format {
+        crate::parser::FileFormat::Hwpx => d.export_hwpx_native(),
+        _ => d.export_hwp_native(),
+    };
+    pack_state(&raw.unwrap()).unwrap()
+}
+
+/// 정본 세 길(새 길·옛 길·비교 모드)로 범위 표시 state 를 읽는다 → 판정과 정본, 그리고 판정이 S′ 를 만들었으면 그 바이트를 읽은 참여자.
+fn adopt_three_ways(room: &[u8], s: &[u8], hint: &Value) -> Vec<(Value, CollabCore, Option<CollabCore>)> {
+    let open = || {
+        let mut c = CollabCore::new(DocumentCore::from_bytes(room).unwrap());
+        c.track_raw_seen();
+        c
+    };
+    let participant = |c: &mut CollabCore| {
+        c.take_adopted_state().map(|bytes| {
+            let mut p = CollabCore::new(blank());
+            p.load_state(&bytes).unwrap();
+            p
+        })
+    };
+    let mut out = Vec::new();
+    let mut live = open();
+    let v = live.load_state_hinted(s, hint).unwrap();
+    let p = participant(&mut live);
+    out.push((v, live, p));
+    let mut reload = open();
+    let pre = reload.snapshot_save();
+    reload.load_state(s).unwrap();
+    let v = reload.check_range_hint(pre, hint).unwrap();
+    reload.snapshot_discard(pre);
+    let p = participant(&mut reload);
+    out.push((v, reload, p));
+    let mut cmp = open();
+    let mut v = cmp.load_state_hinted_compare(s, hint).unwrap();
+    assert_eq!(v["mismatch"], Value::Null, "비교 모드: {v}");
+    v.as_object_mut().unwrap().remove("mismatch");
+    let p = participant(&mut cmp);
+    out.push((v, cmp, p));
+    out
+}
+
+#[test]
+fn range_adopt_overwrites_layout_values_changed_outside_the_range_with_the_canonical_ones() {
+    // 범위 밖 문단에서 내보내기가 조판 상태로 쓰는 값(표 개체 높이·줄 세로 위치)만 다른 state: 고치기 전에는 "범위 앞/뒤 문단 N 가
+    // 다름"으로 거절했다(보낸 쪽의 세션 이력이 정본과 다른 정상 참여자도 — R5 `--base` 46건). 이제 정본이 그 문단을 E 에서 받아 S′ 를
+    // 만든다: 세 길 모두 통과하고, 정본과 S′ 를 읽은 참여자 모두 E 의 값을 갖고, 정직한 state 를 읽은 정본과 digest 가 같다(몰래 바꾼
+    // 값이 아무 데도 남지 않는다).
+    let (room, t, a, b) = adopt_room();
+    let open = || CollabCore::new(DocumentCore::from_bytes(&room).unwrap());
+    let pre = open();
+    let (pre_h, pre_vpos_a) = (table_height(&pre.inner.document, t), vpos_of(&pre.inner.document, a));
+    // (이름, 범위 문단, 고치기, 받기 없이 거절했나). 범위 뒤 세로 위치는 판정이 빼고 보므로 받기 없이도 지나갔다 — 그 값이 모두에게
+    // 갔다(범위 뒤 vpos 틈). 이제 정본이 이은 값으로 바뀐다.
+    for (label, p, f, rejected_before) in [
+        // 표가 범위 뒤(범위 = 표 앞 글 문단 a): 표 높이 +3000, 범위 뒤 문단 전부의 세로 위치 +980
+        ("범위 뒤 표 높이", a, Box::new(move |d: &mut Document| bump_table(d, t, 3000)) as Box<dyn Fn(&mut Document)>, true),
+        ("범위 뒤 세로 위치", a, Box::new(move |d: &mut Document| bump_vpos(d, a + 1.., 980)), false),
+        // 표가 범위 앞(범위 = 표 뒤 글 문단 b): 표 높이 +3000, 범위 앞 문단 a 의 세로 위치 +980
+        ("범위 앞 표 높이", b, Box::new(move |d: &mut Document| bump_table(d, t, 3000)), true),
+        ("범위 앞 세로 위치", b, Box::new(move |d: &mut Document| bump_vpos(d, a..a + 1, 980)), true),
+    ] {
+        let mut sender = open();
+        sender.inner.insert_text_native(0, p, 0, "범위안").unwrap();
+        let c_bytes = sender.export_state().unwrap();
+        let hint = json!({ "section": 0, "lo": p, "before": 1, "after": 1 });
+        let mut honest_canon = open();
+        honest_canon.track_raw_seen();
+        let s = honest_canon.rewrite_state(&c_bytes).unwrap();
+        let honest = adopt_three_ways(&room, &s, &hint);
+        let lie = tamper_state(&s, &*f);
+        let lied = DocumentCore::from_bytes(&unpack_state(&lie).unwrap()).unwrap().document;
+        assert!(
+            table_height(&lied, t) != pre_h || vpos_of(&lied, a) != pre_vpos_a || vpos_of(&lied, a + 1) != vpos_of(&honest[0].1.inner.document, a + 1),
+            "{label}: 고친 값이 state 에 실려야 한다(시험의 전제)"
+        );
+        // 고치기 전 판정(받기 없이 그대로 견줌)은 거절이다
+        let e = DocumentCore::from_bytes(&unpack_state(&s).unwrap()).unwrap();
+        let mut base_room = open();
+        let e_bytes = base_room.export_like_sent(&e.document, e.source_format, Some(0)).unwrap();
+        let base = DocumentCore::from_bytes(&e_bytes).unwrap().document;
+        let old = ot::undo_restore::compare_hint(&base, &lied, 0, p, 1, 1);
+        assert_eq!(old.is_err(), rejected_before, "{label}: 받기 없이 견준 판정 — {old:?}");
+        for (way, (v, canon, part)) in ["새 길", "옛 길", "비교 모드"].iter().zip(adopt_three_ways(&room, &lie, &hint)) {
+            assert_eq!(v, json!({ "ok": true, "adopted": true }), "{label} {way}");
+            let d = &canon.inner.document;
+            assert_eq!(table_height(d, t), pre_h, "{label} {way}: 정본의 표 높이는 E 의 값");
+            assert_eq!(canon.digest(), honest[0].1.digest(), "{label} {way}: 정직한 state 를 읽은 정본과 같다");
+            let part = part.expect("S′ 바이트");
+            assert_eq!(part.digest(), canon.digest(), "{label} {way}: S′ 를 읽은 참여자 = 정본");
+            assert_eq!(table_height(&part.inner.document, t), pre_h, "{label} {way}: 참여자의 표 높이도 E 의 값");
+        }
+    }
+}
+
+#[test]
+fn range_adopt_leaves_an_honest_one_paragraph_state_unchanged_and_still_rejects_real_changes() {
+    // 정직한 한 문단 state: 범위 밖이 E 와 그대로 같아 받을 문단이 없고 다시 잇지도 않는다 — S′ = S, `adopted` 없음, S 를 그대로
+    // 기록·방송한다(보통 문서에서 S′ ≠ S 가 드물어야 정본이 S′ 를 내보내 다시 읽는 몫이 늘지 않는다). 범위 밖 글자를 바꾼 거짓 표시는
+    // 지운 내용도 달라 받지 않고 거절한다(문서도 S′ 로 바꾸지 않는다).
+    let (room, t, a, b) = adopt_room();
+    for p in [a, b] {
+        let mut sender = CollabCore::new(DocumentCore::from_bytes(&room).unwrap());
+        sender.inner.insert_text_native(0, p, 0, "범위안").unwrap();
+        let c_bytes = sender.export_state().unwrap();
+        let hint = json!({ "section": 0, "lo": p, "before": 1, "after": 1 });
+        let mut canon = CollabCore::new(DocumentCore::from_bytes(&room).unwrap());
+        canon.track_raw_seen();
+        let s = canon.rewrite_state(&c_bytes).unwrap();
+        for (way, (v, canon, part)) in ["새 길", "옛 길", "비교 모드"].iter().zip(adopt_three_ways(&room, &s, &hint)) {
+            assert_eq!(v, json!({ "ok": true }), "정직한 문단 {p} {way}");
+            assert!(part.is_none(), "정직한 문단 {p} {way}: S′ 바이트가 없다");
+            assert_eq!(canon.digest(), sender.digest(), "정직한 문단 {p} {way}: 정본 = 보낸 쪽");
+        }
+        let other = if p == a { b } else { a };
+        let lie = tamper_state(&s, |d| d.sections[0].paragraphs[other].text.push('몰'));
+        for (way, (v, _, part)) in ["새 길", "옛 길", "비교 모드"].iter().zip(adopt_three_ways(&room, &lie, &hint)) {
+            assert_eq!(v["ok"], json!(false), "범위 밖 글자를 바꾼 표시 {way}: {v}");
+            assert!(part.is_none(), "{way}: 거절이면 S′ 바이트가 없다");
+        }
+    }
+    let _ = t;
+}
+
+#[test]
+fn range_adopt_relinks_the_suffix_the_way_the_hint_says_and_rejects_unknown_kinds() {
+    // 범위 표시의 잇기 종류(`relink`): 범위 뒤 문단을 받으면 정본은 보낸 쪽이 이은 방식대로 잇는다. 방 문서의 문단 1·2 사이에 스타일
+    // gap 을 넘는 저장 간격(+500)이 있고 보낸 쪽이 문단 1 을 키우는 편집을 하면, 업스트림 편집 계산(보낸 쪽 편집도 거친다)은 그
+    // 간격을 버리고 되돌리기 복원의 평행 이동은 남긴다. 편집 종류(없음·"edit")는 S′ = S, "shift" 는 정본이 평행 이동한 S′ 다 — 어느
+    // 쪽이든 결과는 정본 계산(S 의 범위 문단·E 의 범위 밖 문단)이고 S′ 를 읽은 참여자 = 정본. 모르는 종류는 범위 표시 형식 거절.
+    let _g = ManagedLineCacheOff::set(true);
+    let mut d = blank();
+    for i in 0..5 {
+        if i > 0 {
+            let len = d.document.sections[0].paragraphs[i - 1].text.chars().count();
+            d.split_paragraph_native(0, i - 1, len, None).unwrap();
+        }
+        d.insert_text_native(0, i, 0, &format!("p{i}")).unwrap();
+    }
+    bump_vpos(&mut d.document, 2.., 500);
+    d.document.sections[0].raw_stream = None;
+    d.document.sections[0].raw_provenance = None;
+    let room = d.export_hwp_native().unwrap();
+    let e = DocumentCore::from_bytes(&room).unwrap().document;
+    let end = |doc: &Document, p: usize| crate::renderer::composer::paragraph_flow_end(&doc.sections[0].paragraphs[p]).unwrap();
+    assert_eq!(vpos_of(&e, 2)[0] - end(&e, 1), 500 + (vpos_of(&e, 1)[0] - end(&e, 0)), "방 문서: 문단 1·2 사이 저장 간격 = 스타일 gap + 500");
+    let mut sender = CollabCore::new(DocumentCore::from_bytes(&room).unwrap());
+    sender.inner.insert_text_native(0, 1, 0, &"가나다라 ".repeat(12)).unwrap();
+    let grow = end(&sender.inner.document, 1) - end(&e, 1);
+    assert!(grow > 0, "문단 1 이 자란다");
+    let mut canon = CollabCore::new(DocumentCore::from_bytes(&room).unwrap());
+    canon.track_raw_seen();
+    let s = canon.rewrite_state(&sender.export_state().unwrap()).unwrap();
+    let sent = DocumentCore::from_bytes(&unpack_state(&s).unwrap()).unwrap().document;
+    let hint = |relink: Option<Value>| {
+        let mut h = json!({ "section": 0, "lo": 1, "before": 1, "after": 1 });
+        if let Some(r) = relink {
+            h["relink"] = r;
+        }
+        h
+    };
+    for kind in [None, Some(json!("edit"))] {
+        for (way, (v, canon, part)) in ["새 길", "옛 길", "비교 모드"].iter().zip(adopt_three_ways(&room, &s, &hint(kind.clone()))) {
+            assert_eq!(v, json!({ "ok": true }), "편집 종류 {kind:?} {way}: 보낸 쪽 편집과 같은 계산이라 S′ = S");
+            assert!(part.is_none());
+            assert_eq!(vpos_of(&canon.inner.document, 2), vpos_of(&sent, 2), "편집 종류 {kind:?} {way}");
+        }
+    }
+    for (way, (v, canon, part)) in ["새 길", "옛 길", "비교 모드"].iter().zip(adopt_three_ways(&room, &s, &hint(Some(json!("shift"))))) {
+        assert_eq!(v, json!({ "ok": true, "adopted": true }), "평행 이동 {way}");
+        let d = &canon.inner.document;
+        for p in 2..5 {
+            assert_eq!(vpos_of(d, p)[0], vpos_of(&e, p)[0] + grow, "평행 이동 {way}: 문단 {p} = E + 문단 1 이 자란 만큼(저장 간격 그대로)");
+        }
+        assert_ne!(vpos_of(d, 2), vpos_of(&sent, 2), "평행 이동 {way}: 편집 계산과 다른 자리(+500 간격을 남김)");
+        let part = part.expect("S′ 바이트");
+        assert_eq!(part.digest(), canon.digest(), "평행 이동 {way}: S′ 를 읽은 참여자 = 정본");
+    }
+    for bad in [json!("move"), json!(1), Value::Null] {
+        for (way, (v, _, part)) in ["새 길", "옛 길", "비교 모드"].iter().zip(adopt_three_ways(&room, &s, &hint(Some(bad.clone())))) {
+            assert_eq!(v, json!({ "ok": false, "reason": "range", "detail": "범위 표시 형식" }), "잇기 종류 {bad} {way}");
+            assert!(part.is_none());
+        }
+    }
+}
+
+fn bump_table(d: &mut Document, para: usize, by: i32) {
+    for c in d.sections[0].paragraphs[para].controls.iter_mut() {
+        if let crate::model::control::Control::Table(t) = c {
+            let h = (t.common.height as i64 + by as i64) as u32;
+            t.sync_ctrl_height(h as _);
+            return;
+        }
+    }
+    panic!("표 문단이 아니다");
+}
+
+fn bump_vpos(d: &mut Document, paras: impl std::ops::RangeBounds<usize>, by: i32) {
+    let n = d.sections[0].paragraphs.len();
+    let (lo, hi) = (
+        match paras.start_bound() {
+            std::ops::Bound::Included(&x) => x,
+            _ => 0,
+        },
+        match paras.end_bound() {
+            std::ops::Bound::Excluded(&x) => x.min(n),
+            _ => n,
+        },
+    );
+    for p in &mut d.sections[0].paragraphs[lo..hi] {
+        for l in p.line_segs.iter_mut() {
+            l.vertical_pos += by;
+        }
+    }
+}

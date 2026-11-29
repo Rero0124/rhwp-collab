@@ -235,6 +235,8 @@ export class Server {
     /** 4단계 U3: 정본이 확인해 거절한 범위 표시 / 확인을 거친 범위 표시 state 수 */
     this.rangeRejects = 0;
     this.rangeChecks = 0;
+    /** 8단계: 범위 확인이 범위 밖 문단을 적용 전 쪽에서 받아 S′ ≠ S 를 만든 수(rangeChecks 대비 비율을 잰다) */
+    this.rangeAdopts = 0;
     /**
      * 8단계 E2: 범위 표시 확인 방식 — live(기본, 서버와 같다: collabLoadStateHinted) | reload(옛 길) | compare(두 길을 모두
      * 계산해 E 바이트·판정을 견주고 옛 길의 판정을 쓴다). compare 의 불일치 수와 그 범위 표시
@@ -310,6 +312,7 @@ export class Server {
           // 묶음의 앞 연산까지 적용한 정본과 비교해야 하므로 하나씩 적용하며 state 를 바꾼다(canonical-worker 와 같은 순서:
           // 적용 전 정본으로 S 를 만들고 → S 를 읽음 → 범위 표시면 S 를 읽은 정본이 범위 밖 그대로인지 확인)
           entries = structuredClone(entries);
+          let adopted = false;
           for (const e of entries) {
             if (e.kind === 'state') {
               const S = this.rewriteState ? doc.collabRewriteState(base64ToBytes(e.data)) : null;
@@ -325,12 +328,18 @@ export class Server {
                   if (this.rangeRejectDetails.length < 20) this.rangeRejectDetails.push({ range: e.range, detail: v.detail });
                   throw new Error(`range: ${v.detail}`);
                 }
+                // 8단계(canonical-worker 와 같다): S′ 를 만들었으면 S 대신 S′ 를 기록·방송한다
+                if (v.adopted === true) {
+                  e.data = bytesToBase64(doc.collabTakeAdoptedState());
+                  this.rangeAdopts += 1;
+                  adopted = true;
+                }
                 continue;
               }
             }
             engine.replay([e]);
           }
-          replaced = this.rewriteState;
+          replaced = this.rewriteState || adopted;
         } else {
           engine.replay(entries);
         }

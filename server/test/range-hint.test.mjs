@@ -17,7 +17,7 @@ import { LocalDocStore } from '../doc-store.mjs';
 import { hs256Auth } from '../auth.mjs';
 import { CollabEngine } from '../../collab-client/src/engine/engine.ts';
 import { ENGINE_FINGERPRINT } from '../../collab-client/src/engine/catalog.ts';
-import { hasEvil, injectEvil } from './support/hwp-forge.mjs';
+import { hasEvil, injectEvil, patchRecords, TAG } from './support/hwp-forge.mjs';
 
 const wasm = await import(pathToFileURL(`${DEFAULT_PKG}/rhwp.js`).href);
 wasm.initSync({ module: readFileSync(`${DEFAULT_PKG}/rhwp_bg.wasm`) });
@@ -107,12 +107,14 @@ async function tableThenRangeRestore(E) {
   return { data: Buffer.from(E.doc.collabExportState()).toString('base64'), range: { section: 0, lo: 1, before: 1 + pd, after: 1 } };
 }
 
-/** 참인 범위 표시 흐름 — 지금 `server` 에서 */
-async function trueHint() {
+/** 참인 범위 표시 흐름 — 지금 `server` 에서. `extra` 는 범위 표시에 더할 칸(8단계 `relink`) */
+async function trueHint(extra = {}) {
   const { room } = await makeRoom();
   const W = await client(room, 'W');
   const E = await client(room, 'E');
-  const { data, range } = await tableThenRangeRestore(E);
+  const restored = await tableThenRangeRestore(E);
+  const { data } = restored;
+  const range = { ...restored.range, ...extra };
   const table = await W.next();
   W.apply(table);
   W.seq = table.seq;
@@ -131,7 +133,9 @@ async function trueHint() {
   W.close(); E.close();
 }
 
-test('참인 범위 표시: 기록·방송되고 S1 다시 쓰기 뒤에도 range 가 남는다, 모든 참여자·정본 digest 같음', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, trueHint);
+test('참인 범위 표시: 기록·방송되고 S1 다시 쓰기 뒤에도 range 가 남는다, 모든 참여자·정본 digest 같음', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, () => trueHint());
+
+test('8단계: 범위 표시의 잇기 종류 relink "shift"(되돌리기 복원) 를 받아 그대로 기록·방송한다', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, () => trueHint({ relink: 'shift' }));
 
 /** 거짓 범위 표시 흐름 — 지금 `server` 에서 */
 async function falseHint() {
@@ -167,6 +171,7 @@ test('8단계 E2: COLLAB_RANGE_CHECK=reload(옛 길)에서도 참인 표시는 �
   await server.ready;
   try {
     await trueHint();
+    await trueHint({ relink: 'shift' });
     await falseHint();
     await managedSectionFlow();
   } finally {
@@ -219,11 +224,97 @@ async function managedSectionFlow() {
 
 test('8단계 E2-b: rhwp 관리 구역이 있는 문서에서 다른 구역의 범위 표시 state 가 통과한다(구역 0 → 구역 1 → 구역 0)', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, managedSectionFlow);
 
-test('범위 표시 모양이 틀리면(다른 키·0 문단) 형식 오류로 거절', async () => {
+/** 문단 다섯(p0…p4)과 p2 끝에 만든 2×2 표 */
+function paragraphsWithTable() {
+  const d = new wasm.HwpDocument(DOC);
+  d.createTable(0, 2, d.getParagraphLength(0, 2), 2, 2);
+  const raw = gunzipSync(Buffer.from(d.collabExportState()));
+  d.free();
+  return raw;
+}
+const TABLE_DOC = paragraphsWithTable();
+const textAt = (doc, i) => doc.getTextRange(0, i, 0, doc.getParagraphLength(0, i));
+
+/**
+ * 8단계 range_adopt 흐름 — 지금 `server` 에서: E 가 글 문단 `text` 에 글자를 넣은 state 에 참인 범위 표시를 달고, `forge` 로 범위 밖
+ * 조판 값만 바꿔 보낸다(null 이면 정직하게). → {ack, canon(정본 digest), w, e(두 참여자 digest)}
+ */
+async function adoptFlow(text, forge) {
+  const { room } = await makeRoom(TABLE_DOC);
+  const W = await client(room, 'W');
+  const E = await client(room, 'E');
+  const d = E.doc;
+  const p = Array.from({ length: d.getParagraphCount(0) }, (_, i) => i).find((i) => textAt(d, i) === text);
+  const pre = d.collabSnapshotSave();
+  d.insertText(0, p, 0, '범위안');
+  const hint = JSON.parse(d.collabStateRangeHint(pre));
+  d.collabSnapshotDiscard(pre);
+  if (typeof hint.recipe === 'number') d.collabUndoRecipeDiscard(hint.recipe);
+  assert.deepEqual(hint.range, { section: 0, lo: p, before: 1, after: 1 }, JSON.stringify(hint));
+  let raw = gunzipSync(Buffer.from(d.collabExportState()));
+  if (forge) {
+    raw = patchRecords(raw, (records, plain) => forge(records, plain, p));
+    assert.ok(raw, '고친 구역이 남는 자리에 들어간다');
+  }
+  const ack = await E.ops([{ kind: 'state', data: gzipSync(raw).toString('base64'), range: hint.range }]);
+  assert.equal(ack.type, 'ops', JSON.stringify(ack).slice(0, 200));
+  const got = await W.next();
+  W.apply(got);
+  const out = { ack, canon: await canonicalDigest(room), w: W.doc.collabDigest(), e: E.doc.collabDigest() };
+  W.close(); E.close();
+  return out;
+}
+
+/** 범위 밖 표 개체 높이 +3000(표 문단은 p2 — 범위가 p0·p1 이면 뒤, p3·p4 면 앞) */
+const tallerTable = (records, plain) => {
+  const r = records.find((x) => x.tag === TAG.CTRL_HEADER && plain.subarray(x.at, x.at + 4).toString('latin1') === ' lbt');
+  assert.ok(r, '표 개체 머리');
+  plain.writeUInt32LE(plain.readUInt32LE(r.at + 20) + 3000, r.at + 20);
+};
+/** 범위(문단 p) 뒤 본문 문단 줄 전부의 세로 위치 +980 — 판정이 빼고 보던 자리(범위 뒤 vpos 틈) */
+const lowerSuffix = (records, plain, p) => {
+  let n = 0;
+  for (const r of records.filter((x) => x.tag === TAG.PARA_LINE_SEG && x.level === 1 && x.para > p)) {
+    for (let k = 0; k + 36 <= r.size; k += 36) { plain.writeInt32LE(plain.readInt32LE(r.at + k + 4) + 980, r.at + k + 4); n += 1; }
+  }
+  assert.ok(n > 0, '범위 뒤 줄');
+};
+
+/** 범위 밖 조판 값만 바꾼 state: 정본이 그 문단을 적용 전 쪽에서 받아 S′ 로 바꿔 기록·방송한다 — 정직하게 보낸 것과 같은 문서 */
+async function adoptsOutsideLayoutValues() {
+  for (const [label, text, forge] of [['범위 뒤 표 높이', 'p1', tallerTable], ['범위 앞 표 높이', 'p4', tallerTable], ['범위 뒤 세로 위치', 'p1', lowerSuffix]]) {
+    const honest = await adoptFlow(text, null);
+    assert.equal(honest.w, honest.canon, `${label} 정직: 참여자 = 정본`);
+    const lie = await adoptFlow(text, forge);
+    assert.equal(lie.ack.replaced, true, `${label}: 정본이 바꾼 state 로 확정`);
+    assert.equal(lie.canon, honest.canon, `${label}: 바꾼 값이 남지 않는다 — 정직하게 보낸 것과 같은 정본`);
+    assert.equal(lie.w, lie.canon, `${label}: 받은 참여자 = 정본`);
+    assert.equal(lie.e, lie.canon, `${label}: 보낸 쪽도 정본의 바이트로 바꿔 같다`);
+  }
+}
+
+test('8단계: 범위 밖 표 높이·범위 뒤 세로 위치만 바꾼 범위 표시 state 는 정본 값으로 바꿔 기록·방송한다(모두 정직한 것과 같은 문서)', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, adoptsOutsideLayoutValues);
+
+test('8단계: COLLAB_RANGE_CHECK=reload(옛 길)도 범위 밖 조판 값을 정본 값으로 바꾼다', { skip: !SUPPORTED && '범위 확인 보조가 없는 빌드' }, async () => {
+  const live = server;
+  const dir = mkdtempSync(path.join(tmpdir(), 'cc-rhwp-adopt-reload-'));
+  dirs.push(dir);
+  server = startServer({ port: 0, log: (m) => lines.push(m), delayMs: 0, auth, store: new LocalDocStore(dir), rangeCheck: 'reload' });
+  await server.ready;
+  try {
+    await adoptsOutsideLayoutValues();
+  } finally {
+    await server.close();
+    server = live;
+  }
+});
+
+test('범위 표시 모양이 틀리면(다른 키·0 문단·모르는 잇기 종류) 형식 오류로 거절', async () => {
   const { room } = await makeRoom();
   const X = await client(room, 'X');
   const data = Buffer.from(X.doc.collabExportState()).toString('base64');
-  for (const range of [{ section: 0, lo: 0, before: 1, after: 1, extra: 1 }, { section: 0, lo: 0, before: 0, after: 1 }, { section: -1, lo: 0, before: 1, after: 1 }, 'x']) {
+  for (const range of [{ section: 0, lo: 0, before: 1, after: 1, extra: 1 }, { section: 0, lo: 0, before: 0, after: 1 }, { section: -1, lo: 0, before: 1, after: 1 }, 'x',
+    { section: 0, lo: 0, before: 1, after: 1, relink: 'move' }, { section: 0, lo: 0, before: 1, after: 1, relink: null }]) {
     const res = await X.ops([{ kind: 'state', data, range }]);
     assert.equal(res.type, 'invalid', JSON.stringify(range));
     assert.match(res.reason, /range 형식/);

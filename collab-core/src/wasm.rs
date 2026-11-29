@@ -45,11 +45,20 @@ impl HwpDocument {
     }
 
     /// 8단계 E2 서버 정본: 범위 표시가 붙은 결과를 적재하고 범위 밖이 그대로인지 본다(옛 순서 스냅샷 → `collabLoadState` →
-    /// `collabCheckRangeHint` 와 같은 판정). `{"ok":true}` | `{"ok":false,"reason":"range","detail":..}`.
+    /// `collabCheckRangeHint` 와 같은 판정). `{"ok":true}`(범위 밖을 E 에서 받아 S′ 를 만들었으면 `"adopted":true` —
+    /// `collabTakeAdoptedState`) | `{"ok":false,"reason":"range","detail":..}`.
     #[wasm_bindgen(js_name = collabLoadStateHinted)]
     pub fn collab_load_state_hinted(&mut self, bytes: &[u8], range_json: &str) -> Result<String, JsValue> {
         let range = parse(range_json, "range")?;
         self.load_state_hinted(bytes, &range).map(|v| v.to_string()).map_err(js_err)
+    }
+
+    /// 범위 확인(`collabLoadStateHinted`·`collabCheckRangeHint`)이 `"adopted":true` 로 통과했을 때, 범위 밖 문단을 정본 E 에서
+    /// 받아 만든 S′ 바이트(`collabExportState` 와 같은 gzip 감싸기). 정본은 이미 S′ 를 다시 읽어 두었다 — 서버는 S 대신 이것을
+    /// 기록·방송한다. 없으면 undefined. 한 번 꺼내면 비운다.
+    #[wasm_bindgen(js_name = collabTakeAdoptedState)]
+    pub fn collab_take_adopted_state(&mut self) -> Option<Vec<u8>> {
+        self.take_adopted_state()
     }
 
     /// 8단계 E2 비교 모드(시험): 새 길과 옛 길을 모두 계산한다. 옛 길의 판정에 `mismatch`(null | "e" | "verdict")를 더한다.

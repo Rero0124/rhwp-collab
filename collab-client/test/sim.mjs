@@ -754,7 +754,7 @@ function finish(seed, server, clients, made, edits) {
       hinted: clients.reduce((n, c) => n + c.engine.stateHints.hinted, 0),
       plain: clients.reduce((n, c) => n + c.engine.stateHints.plain, 0),
       reasons: clients.reduce((o, c) => { for (const [k, v] of Object.entries(c.engine.stateHints.reasons)) o[k] = (o[k] ?? 0) + v; return o; }, {}),
-      rangeChecks: server.rangeChecks, rangeRejects: server.rangeRejects,
+      rangeChecks: server.rangeChecks, rangeRejects: server.rangeRejects, rangeAdopts: server.rangeAdopts,
       ...(COMPARE ? { rangeMismatches: server.rangeMismatches, rangeMismatchDetails: server.rangeMismatchDetails } : {}),
       ...(server.rangeRejects ? { rangeRejectDetails: server.rangeRejectDetails } : {}),
     },
@@ -857,7 +857,7 @@ const base = (() => { const b = BASE_FILE ? fileBaseBytes(m) : MIX === 'tn' ? ta
 const total = { seeds: 0, failed: [], edits: 0, made: {}, dropped: 0, droppedByClass: {}, reasons: {}, dropPairs: {},
   fast: { fast: 0, slow: 0, fallback: 0, blocks: {}, fastMs: 0, slowMs: 0 }, mismatches: [], mismatchSeeds: [],
   s3: { generations: 0, newcomers: 0, restarts: 0, invalids: 0, catchups: 0, welcomes: 0 }, rewrite: { rewrites: 0, replacedAcks: 0 }, range: {},
-  stateHints: { hinted: 0, plain: 0, reasons: {}, rangeChecks: 0, rangeRejects: 0, ...(COMPARE ? { rangeMismatches: 0, rangeMismatchSeeds: [] } : {}) } };
+  stateHints: { hinted: 0, plain: 0, reasons: {}, rangeChecks: 0, rangeRejects: 0, rangeAdopts: 0, ...(COMPARE ? { rangeMismatches: 0, rangeMismatchSeeds: [] } : {}) } };
 for (let seed = FROM; seed < FROM + SEEDS; seed += 1) {
   const res = REALISTIC ? await runRealisticSeed(seed, base) : await runSeed(seed, base);
   for (const k of ['fast', 'slow', 'fallback', 'fastMs', 'slowMs']) total.fast[k] += res.fast[k];
@@ -871,7 +871,7 @@ for (let seed = FROM; seed < FROM + SEEDS; seed += 1) {
   if (res.s3) for (const k of Object.keys(total.s3)) total.s3[k] += res.s3[k];
   if (res.rewrite) for (const k of Object.keys(total.rewrite)) total.rewrite[k] += res.rewrite[k];
   if (res.stateHints) {
-    for (const k of ['hinted', 'plain', 'rangeChecks', 'rangeRejects']) total.stateHints[k] += res.stateHints[k];
+    for (const k of ['hinted', 'plain', 'rangeChecks', 'rangeRejects', 'rangeAdopts']) total.stateHints[k] += res.stateHints[k];
     if (COMPARE) {
       total.stateHints.rangeMismatches += res.stateHints.rangeMismatches;
       if (res.stateHints.rangeMismatches) total.stateHints.rangeMismatchSeeds.push({ seed, details: res.stateHints.rangeMismatchDetails });

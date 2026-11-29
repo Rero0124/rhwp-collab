@@ -66,3 +66,35 @@ export function injectEvil(hwp, stream = 'Section0', payload = Buffer.from('EVIL
   out.writeUInt32LE(forged.length, s.entry + 0x78);
   return out;
 }
+
+/**
+ * HWP 바이트의 스트림(기본 구역 0) 레코드를 **같은 길이로** 고친다 — 범위 밖 문단의 조판 값만 바꾼 state(8단계 range_adopt 시험).
+ * fn(records, plain): records = [{tag, level, at(내용 시작), size, para(그 레코드가 속한 본문 문단 번호 — 수준 0 PARA_HEADER 차례)}],
+ * plain 은 풀린 레코드 바이트(제자리에서 고친다). 다시 압축해 남는 자리에 들어가지 않으면 null.
+ */
+export function patchRecords(hwp, fn, stream = 'Section0') {
+  const s = cfbStream(hwp, stream);
+  const plain = Buffer.from(inflateRawSync(Buffer.from(s.offsets.slice(0, s.size).map((o) => hwp[o]))));
+  const records = [];
+  let para = -1;
+  for (let p = 0; p + 4 <= plain.length;) {
+    const h = plain.readUInt32LE(p);
+    let size = h >>> 20;
+    let hdr = 4;
+    if (size === 0xfff) { size = plain.readUInt32LE(p + 4); hdr = 8; }
+    const tag = h & 0x3ff;
+    const level = (h >>> 10) & 0x3ff;
+    if (tag === TAG.PARA_HEADER && level === 0) para += 1;
+    records.push({ tag, level, at: p + hdr, size, para });
+    p += hdr + size;
+  }
+  fn(records, plain);
+  const forged = deflateRawSync(plain, { level: 9 });
+  if (forged.length > s.offsets.length || (s.mini && forged.length >= s.cutoff)) return null;
+  const out = Buffer.from(hwp);
+  forged.forEach((b, i) => { out[s.offsets[i]] = b; });
+  out.writeUInt32LE(forged.length, s.entry + 0x78);
+  return out;
+}
+/** 레코드 태그(rhwp src/parser/tags.rs) */
+export const TAG = { PARA_HEADER: 0x10 + 50, PARA_LINE_SEG: 0x10 + 53, CTRL_HEADER: 0x10 + 55 };

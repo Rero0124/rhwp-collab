@@ -47,6 +47,9 @@ scripts/build-wasm.sh                                            # rhwp를 WebAs
 `bootstrap.sh`는 rhwp 저장소에서 필요한 부분만 받아 `upstream/rhwp`에 둡니다. 처음 받을 때 430MB 정도
 내려받습니다.
 
+`build-wasm.sh`가 만드는 WASM 은 공동편집 전용입니다. rhwp 가 저장한 구역의 표 칸 줄을 열 때·저장할 때 다시 재는 동작을
+늘 끄므로, 이 빌드의 편집기를 공동편집 없이 써도 그 동작이 없습니다.
+
 패치(`patches/`)나 `upstream.lock`이 바뀐 커밋을 받았으면 `scripts/bootstrap.sh`를 다시 실행하고 WASM 을 다시
 빌드합니다. `bootstrap.sh`는 적용한 패치의 사본을 `upstream/rhwp/.git/cc-applied/`에 남겨 두었다가, 패치가 바뀌면
 옛 패치를 되돌리고 새 패치를 적용합니다. `upstream/rhwp`에 패치가 아닌 변경이 섞여 있으면 덮어쓰지 않고 멈춥니다.

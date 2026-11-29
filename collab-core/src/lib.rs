@@ -37,6 +37,8 @@ pub mod ot;
 mod confine;
 // 6단계 결과 다시 쓰기 강화: 모델 안 날 바이트 자리(규약 §8.1)
 mod rewrite_raw;
+// 8단계 E2-b 뒤: 범위 확인의 범위 밖 문단을 정본 E 에서 받는다(남은 거절 46건)
+mod range_adopt;
 
 #[cfg(feature = "wasm-api")]
 #[path = "wasm.rs"]
@@ -387,9 +389,11 @@ pub fn unpack_state(bytes: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, HwpError
 }
 
 /// 범위 표시 `{section, lo, before, after}` 의 값 — `check_range_hint`(ot::undo_restore)와 같은 형식 규칙(before·after 는 1 이상).
-fn range_hint_parts(range: &Value) -> Option<(usize, usize, usize, usize)> {
+/// 범위 표시 `{section, lo, before, after, relink?}` 의 칸(before·after ≥ 1, relink 는 없음·"edit"·"shift" — `range_adopt::Relink`).
+/// 모양이 틀리면 None(범위 표시 형식 거절). 옛 길(`check_range_hint`)·새 길이 같이 쓴다.
+fn range_hint_parts(range: &Value) -> Option<(usize, usize, usize, usize, range_adopt::Relink)> {
     let g = |k: &str| range.get(k).and_then(Value::as_u64).map(|v| v as usize);
-    let parts = (g("section")?, g("lo")?, g("before")?, g("after")?);
+    let parts = (g("section")?, g("lo")?, g("before")?, g("after")?, range_adopt::Relink::of(range)?);
     (parts.2 != 0 && parts.3 != 0).then_some(parts)
 }
 
@@ -428,6 +432,9 @@ pub struct CollabCore {
     /// 점검이 다시 읽지 않게(큰 문서는 읽기만 몇 초). 배치 점검이 가져가거나 다음 왕복 점검이 바꿀 때까지 문서 두 벌을 든다.
     /// 그 사이 문서가 바뀌었으면(저장본이 다르면) 쓰지 않는다.
     roundtrip_docs: std::sync::Mutex<Option<RoundtripDocs>>,
+    /// 범위 표시 state 확인이 범위 밖 문단을 E 에서 받아 만든 S′ 의 바이트([`Self::adopt_hinted`]). 서버가
+    /// [`Self::take_adopted_state`] 로 꺼내 S 대신 기록·방송한다. 다음 범위 확인이 비운다.
+    adopted_state: Option<Vec<u8>>,
 }
 
 /// S3-0 BinData 내용 해시 캐시 (docs/collab-stage3.md S3-0).
@@ -544,7 +551,7 @@ fn bad_args(method: &str, detail: impl std::fmt::Display) -> HwpError {
 
 impl CollabCore {
     pub fn new(inner: DocumentCore) -> Self {
-        Self { inner, snapshots: Vec::new(), next_snapshot_id: 1, clipboard_stash: Vec::new(), bin_digest: Default::default(), state_loads: 0, raw_seen: None, roundtrip_docs: Default::default() }
+        Self { inner, snapshots: Vec::new(), next_snapshot_id: 1, clipboard_stash: Vec::new(), bin_digest: Default::default(), state_loads: 0, raw_seen: None, roundtrip_docs: Default::default(), adopted_state: None }
     }
 
     // ── 자체 스냅샷 (§5) ────────────────────────────────────────────────
@@ -1140,6 +1147,7 @@ impl CollabCore {
     fn load_state_hinted_inner(&mut self, bytes: &[u8], range: &Value) -> Result<(Value, Option<Vec<u8>>), HwpError> {
         // 옛 길의 정본은 적재 전에 스냅샷을 뜨며 셀 서식의 미룬 세로 위치를 문서에 반영한다(`snapshot_save`) — 같게 한다
         self.inner.flush_cell_format_vpos();
+        self.adopted_state = None;
         let raw = unpack_state(bytes)?;
         let parsed = DocumentCore::from_bytes(&raw)?;
         let hint = range_hint_parts(range);
@@ -1148,15 +1156,46 @@ impl CollabCore {
             None => None,
         };
         self.install_loaded(parsed);
-        let (Some((sec, lo, before, after)), Some(e)) = (hint, e) else {
+        let (Some((sec, lo, before, after, relink)), Some(e)) = (hint, e) else {
             return Ok((range_fail("범위 표시 형식".into()), None));
         };
         let base = DocumentCore::from_bytes(&e)?.document;
-        let verdict = match ot::undo_restore::compare_hint(&base, &self.inner.document, sec, lo, before, after) {
+        let adopted = self.adopt_hinted(&base, sec, lo, before, after, relink)?;
+        Ok((self.hint_verdict(&base, sec, lo, before, after, adopted), Some(e)))
+    }
+
+    /// 범위 표시 state 를 읽은 뒤(지금 문서 = S, `base` = 적용 전 쪽 E): 범위 밖 문단 중 내보내기 조판 값만 다른 것을 E 에서 받고
+    /// 줄 세로 위치를 다시 이어 S′ 를 만든다(`range_adopt` — 보낸 쪽과 정본의 세션 이력에 따라 갈리는 값). S′ ≠ S 이면 S′ 를
+    /// 내보내 **다시 읽은 문서를 설치**하고(내보내기 → 다시 읽기는 항등이 아니다 — 참여자가 읽을 바이트와 같은 문서여야 한다) 그
+    /// 바이트를 [`Self::take_adopted_state`] 로 꺼낼 수 있게 둔다. 판정은 부른 쪽이 그 뒤 문서로 한다. 옛 길·새 길이 함께 쓴다.
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_hinted(&mut self, base: &Document, sec: usize, lo: usize, before: usize, after: usize, relink: range_adopt::Relink) -> Result<bool, HwpError> {
+        self.adopted_state = None;
+        if !range_adopt::adopt_outside_range(&mut self.inner, base, sec, lo, before, after, relink) {
+            return Ok(false);
+        }
+        let bytes = self.export_state()?;
+        self.load_state(&bytes)?;
+        self.adopted_state = Some(bytes);
+        Ok(true)
+    }
+
+    /// 범위 확인 판정(지금 문서 대 `base`). 통과하고 S′ 를 만들었으면 `"adopted": true` 를 더한다. 거절이면 S′ 바이트를 버린다
+    /// (부른 쪽이 묶음을 되돌린다).
+    pub(crate) fn hint_verdict(&mut self, base: &Document, sec: usize, lo: usize, before: usize, after: usize, adopted: bool) -> Value {
+        match ot::undo_restore::compare_hint(base, &self.inner.document, sec, lo, before, after) {
+            Ok(()) if adopted => json!({ "ok": true, "adopted": true }),
             Ok(()) => json!({ "ok": true }),
-            Err(detail) => range_fail(detail),
-        };
-        Ok((verdict, Some(e)))
+            Err(detail) => {
+                self.adopted_state = None;
+                range_fail(detail)
+            }
+        }
+    }
+
+    /// 범위 확인이 만든 S′ 바이트(`export_state` 와 같은 gzip 감싸기)를 꺼낸다 — 판정에 `"adopted": true` 가 있을 때만 있다.
+    pub fn take_adopted_state(&mut self) -> Option<Vec<u8>> {
+        self.adopted_state.take()
     }
 
     /// 적용 전 쪽 E: 지금 문서(설치 전)를, 읽은 S(`sent`)와 원본 바이트가 다른 구역·DocInfo 만 모델에서 쓰게 해 S 의 형식
@@ -1199,11 +1238,13 @@ impl CollabCore {
     }
 
     fn load_state_hinted_compare_with(&mut self, pre: u32, bytes: &[u8], range: &Value) -> Result<Value, HwpError> {
-        let (new_verdict, new_e) = self.load_state_hinted_inner(bytes, range)?;
+        // 새 길이 S′ 를 만들었으면 지금 문서는 S′ 다 — 옛 길도 그 문서로 판정한다(S′ 끼리 견줌). 판정 비교에서는 `adopted` 를 뺀다.
+        let (mut new_verdict, new_e) = self.load_state_hinted_inner(bytes, range)?;
+        let adopted = new_verdict.as_object_mut().and_then(|o| o.remove("adopted"));
         // 여기부터 옛 길: 지금 문서는 S 를 적재한 문서다(`install_loaded` — `load_state` 와 같다)
         let (old_verdict, old_e) = match range_hint_parts(range) {
             None => (range_fail("범위 표시 형식".into()), None),
-            Some((sec, lo, before, after)) => {
+            Some((sec, lo, before, after, _)) => {
                 let e = self.export_like_current(pre, Some(sec))?;
                 let base = DocumentCore::from_bytes(&e)?.document;
                 let verdict = match ot::undo_restore::compare_hint(&base, &self.inner.document, sec, lo, before, after) {
@@ -1222,6 +1263,9 @@ impl CollabCore {
         };
         let mut out = old_verdict;
         out["mismatch"] = mismatch;
+        if let (Some(a), true) = (adopted, out["ok"] == json!(true)) {
+            out["adopted"] = a;
+        }
         Ok(out)
     }
 

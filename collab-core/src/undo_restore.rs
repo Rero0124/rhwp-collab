@@ -638,21 +638,19 @@ impl CollabCore {
     /// (캐럿 제외), 메모 답글 관계, DocInfo(목록은 덧붙이기만), BinData(덧붙이기만). 범위 뒤 문단은 줄 정보의 세로 위치
     /// (`vertical_pos`)를 빼고 본다 — 범위 높이가 바뀌면 보낸 쪽이 다시 이어 계산한다. 파일 머리·미리보기·부속 스트림·출처
     /// 표지는 보지 않는다 — S1 다시 쓰기가 정본의 것으로 바꾼다.
-    /// 반환 `{"ok":true}` | `{"ok":false,"reason":"range","detail":..}`.
+    /// 8단계: 판정 전에 범위 밖 문단 중 내보내기 조판 값만 다른 것을 E 에서 받고 세로 위치를 다시 이은 S′ 를 설치한다
+    /// (`CollabCore::adopt_hinted`). 그래서 범위 뒤 세로 위치도 보낸 쪽 값이 아니라 정본이 이은 값이 된다.
+    /// 반환 `{"ok":true}` (S′ 를 만들었으면 `"adopted":true` — 바이트는 `take_adopted_state`) | `{"ok":false,"reason":"range","detail":..}`.
     pub fn check_range_hint(&mut self, snapshot_id: u32, range: &Value) -> Result<Value, HwpError> {
         let fail = |detail: String| json!({ "ok": false, "reason": "range", "detail": detail });
-        let g = |k: &str| range.get(k).and_then(Value::as_u64).map(|v| v as usize);
-        let (Some(sec), Some(lo), Some(before), Some(after)) = (g("section"), g("lo"), g("before"), g("after")) else {
+        // 모양(잇기 종류 `relink` 포함)은 새 길과 같은 함수로 본다
+        let Some((sec, lo, before, after, relink)) = crate::collab::range_hint_parts(range) else {
             return Ok(fail("범위 표시 형식".into()));
         };
-        if before == 0 || after == 0 {
-            return Ok(fail("범위 표시 형식".into()));
-        }
         let base = self.reparsed_like_current_in(snapshot_id, Some(sec))?;
-        Ok(match compare_hint(&base, &self.inner.document, sec, lo, before, after) {
-            Ok(()) => json!({ "ok": true }),
-            Err(detail) => fail(detail),
-        })
+        // 8단계: 범위 밖 문단의 내보내기 조판 값은 E 에서 받는다(새 길 `load_state_hinted` 와 같은 한 함수) — S′ 를 설치하고 판정
+        let adopted = self.adopt_hinted(&base, sec, lo, before, after, relink)?;
+        Ok(self.hint_verdict(&base, sec, lo, before, after, adopted))
     }
 }
 

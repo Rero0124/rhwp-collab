@@ -15,6 +15,8 @@
 //                     바꿔 정본도 S 를 다시 읽는다 → {replaced: [{index, data}]}(묶음 안 위치와 S, base64(gzip))
 //                     범위 표시가 붙은 state(4단계 U3, `range: {section, lo, before, after}`)는 C 를 읽은 뒤 그 범위 밖이
 //                     적용 전과 같은지 확인한다(collabCheckRangeHint). 아니면 되돌리고 {reason: 'range', detail}
+//                     8단계: 범위 밖 문단 중 내보내기 조판 값만 다른 것은 정본이 적용 전 쪽에서 받아 S′ 를 만든다 — 그러면
+//                     replaced 에 S 대신 S′ 가 간다(collabTakeAdoptedState)
 //   roundtrip {}      6단계 S2: 모든 부분을 모델에서 다시 쓴 결과를 원본과 견준다(collabRoundtripCheck) →
 //                     {supported, result: {ok, lost: [{kind, count, detail}], irDiff}, ms}. 보조가 없으면 {supported: false}
 //   decrypt {data, password}  암호 문서(원본 바이트, base64)를 암호로 열어 결과 전송 형식(암호 없음, gzip)으로 → {data}.
@@ -59,11 +61,16 @@ function validate(entries) {
   return null;
 }
 
-/** 4단계 U3 범위 표시 `{section, lo, before, after}`(문단 수, before·after ≥ 1)의 모양. 다른 키는 받지 않는다. */
+/**
+ * 4단계 U3 범위 표시 `{section, lo, before, after, relink?}`(문단 수, before·after ≥ 1)의 모양. 다른 키는 받지 않는다.
+ * 8단계 `relink`(선택): 보낸 쪽이 범위 뒤 문단을 이은 방식 — 'edit'(없을 때와 같다) | 'shift'(되돌리기 복원의 평행 이동).
+ */
 function validRange(r) {
   if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
   const keys = Object.keys(r);
-  if (keys.length !== 4 || !['section', 'lo', 'before', 'after'].every((k) => keys.includes(k))) return false;
+  const base = ['section', 'lo', 'before', 'after'];
+  if (!base.every((k) => keys.includes(k)) || keys.some((k) => !base.includes(k) && k !== 'relink')) return false;
+  if (r.relink !== undefined && r.relink !== 'edit' && r.relink !== 'shift') return false;
   const n = (v, min) => Number.isSafeInteger(v) && v >= min;
   return n(r.section, 0) && n(r.lo, 0) && n(r.before, 1) && n(r.after, 1);
 }
@@ -89,7 +96,7 @@ function loadHinted(e, bytes) {
   if (RANGE_CHECK === 'live' && typeof doc.collabLoadStateHinted === 'function') {
     const res = JSON.parse(doc.collabLoadStateHinted(bytes, JSON.stringify(e.range)));
     if (res.ok !== true) throw new RangeHintError(String(res.detail ?? res.reason ?? ''));
-    return;
+    return adoptedOf(res);
   }
   if (typeof doc.collabCheckRangeHint !== 'function') throw new RangeHintError('collabCheckRangeHint 가 없다');
   const pre = doc.collabSnapshotSave();
@@ -97,9 +104,21 @@ function loadHinted(e, bytes) {
     doc.collabLoadState(bytes);
     const res = JSON.parse(doc.collabCheckRangeHint(pre, JSON.stringify(e.range)));
     if (res.ok !== true) throw new RangeHintError(String(res.detail ?? res.reason ?? ''));
+    return adoptedOf(res);
   } finally {
     doc.collabSnapshotDiscard(pre);
   }
+}
+
+/**
+ * 8단계: 범위 확인이 범위 밖 문단을 적용 전 쪽에서 받아 S′ 를 만들었으면(`adopted`) 그 바이트 — 정본은 이미 S′ 를 다시 읽었다.
+ * 보낸 쪽·참여자·저장소가 모두 S′ 를 받아야 정본과 같다. 아니면 null(S 를 그대로 쓴다).
+ */
+function adoptedOf(res) {
+  if (res.adopted !== true) return null;
+  const S2 = doc.collabTakeAdoptedState?.();
+  if (!S2) throw new Error('범위 확인이 S′ 를 만들었다는데 바이트가 없다');
+  return S2;
 }
 
 /**
@@ -238,9 +257,9 @@ parentPort.on('message', ({ id, op, ...p }) => {
               if (e?.kind !== 'state') return engine.replay([e]);
               const S = rewriteState(e.data);
               const bytes = S ?? b64ToBytes(e.data);
-              if (e.range) loadHinted(e, bytes);
-              else doc.collabLoadState(bytes);
-              if (S) replaced.push({ index, data: Buffer.from(S).toString('base64') });
+              // 8단계: 범위 확인이 S′ 를 만들었으면 S 대신 S′ 를 기록·방송한다(정본은 S′ 를 읽은 상태)
+              const out = (e.range ? loadHinted(e, bytes) : (doc.collabLoadState(bytes), null)) ?? S;
+              if (out) replaced.push({ index, data: Buffer.from(out).toString('base64') });
             });
           } else if (owner !== null && p.entries.some((e) => OWNED_MEMO_OPS.has(e?.m))) {
             // 묶음 안에서 만든 메모를 바로 고치는 경우도 보려고 하나씩 적용하며 확인한다

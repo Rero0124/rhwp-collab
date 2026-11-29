@@ -846,3 +846,86 @@ fn e8_shift_meta_blocks_the_fast_path_for_later_paragraphs() {
     let v = rebase(&[ins(1, 1, "Q")], &[ins(3, 0, "Qa")], &cat(), &Value::Null);
     assert!(!v["fastRemote"].is_null(), "{v}");
 }
+
+// ── 9단계 Q10: 메모 함수의 발자국(앵커 = 메모가 든 문단) ─────────────────────────────
+
+fn cat_memo() -> Value {
+    let mut c = cat4();
+    c["insertMemo"] = json!({ "conc": "structural", "section": 0, "roles": [{ "kind": "anchor", "arg": 1 }] });
+    c["removeMemo"] = json!({ "conc": "structural", "section": null, "roles": [{ "kind": "anchor", "memo": 0 }] });
+    c["insertMemoReply"] = json!({ "conc": "structural", "section": null, "roles": [{ "kind": "anchor", "memo": 0 }] });
+    c["setMemoText"] = json!({ "conc": "neutral", "section": null, "roles": [{ "kind": "para", "memo": 0 }] });
+    c
+}
+fn memo_ins(p: usize) -> Value {
+    json!({ "kind": "op", "m": "insertMemo", "a": [0, p, 0, 2, "{}"], "meta": { "pd": 0 }, "ctx": { "memoTime": "1" } })
+}
+/// 메모 id 로 부르는 함수 — 기록 쪽 엔진이 담은 자리 `meta.at`
+fn memo_id_op(m: &str, id: u64, at: Option<(usize, usize)>) -> Value {
+    let a = if m == "setMemoText" { json!([id, "글"]) } else if m == "insertMemoReply" { json!([id, "{}"]) } else { json!([id]) };
+    let meta = match (m, at) {
+        ("setMemoText", Some((s, p))) => json!({ "at": [s, p] }),
+        (_, Some((s, p))) => json!({ "pd": 0, "at": [s, p] }),
+        ("setMemoText", None) => json!({}),
+        (_, None) => json!({ "pd": 0 }),
+    };
+    json!({ "kind": "op", "m": m, "a": a, "meta": meta })
+}
+fn rbm(pending: &[Value], remote: &[Value]) -> Value {
+    rebase(pending, remote, &cat_memo(), &Value::Null)
+}
+fn mpm(recs: &[Value], item: Value) -> Option<String> {
+    map_positions(recs, &cat_memo(), &[item])[0]["hit"].as_str().map(String::from)
+}
+
+#[test]
+fn memo_insert_conflicts_only_with_its_paragraph() {
+    // 다른 문단 글자와는 겹치지 않는다(전에는 발자국이 없어 같은 구역의 모든 편집과 충돌)
+    let out = rbm(&[ins(5, 0, "x")], &[memo_ins(2)]);
+    assert_eq!((names_args(&out), out["dropFrom"].clone()), (one("insertText", json!([0, 5, 0, "x"])), Value::Null));
+    let out = rbm(&[memo_ins(2)], &[ins(5, 0, "x")]);
+    assert_eq!(out["dropFrom"], Value::Null);
+    // 같은 문단은 충돌(메모 자리의 글자 좌표·개체 번호가 갈린다)
+    assert_eq!(rbm(&[ins(2, 0, "x")], &[memo_ins(2)])["dropFrom"], json!(0));
+    assert_eq!(rbm(&[memo_ins(2)], &[ins(2, 5, "x")])["dropFrom"], json!(0));
+    // 앞 문단 Enter 는 메모 문단 번호를 민다
+    assert_eq!(names_args(&rbm(&[memo_ins(2)], &[split(0, 1)])), one("insertMemo", json!([0, 3, 0, 2, "{}"])));
+}
+
+#[test]
+fn memo_id_functions_use_the_recorded_place_and_move_it() {
+    for m in ["removeMemo", "insertMemoReply"] {
+        // 다른 문단 편집과 겹치지 않음, 같은 문단은 충돌
+        assert_eq!(rbm(&[ins(5, 0, "x")], &[memo_id_op(m, 1, Some((0, 2)))])["dropFrom"], Value::Null, "{m}");
+        assert_eq!(rbm(&[ins(2, 0, "x")], &[memo_id_op(m, 1, Some((0, 2)))])["dropFrom"], json!(0), "{m}");
+        // 다른 구역의 편집과는 무관
+        assert_eq!(rbm(&[ins_sec(1, 2, 0, "x")], &[memo_id_op(m, 1, Some((0, 2)))])["dropFrom"], Value::Null, "{m}");
+        // 미확정 메모 함수가 앞 문단 Enter 뒤로 옮겨지면 meta.at 의 문단이 밀린다(인자는 그대로)
+        let out = rbm(&[memo_id_op(m, 1, Some((0, 2)))], &[split(0, 1)]);
+        assert_eq!(out["pending"][0]["meta"]["at"], json!([0, 3]), "{m}");
+        assert_eq!(out["pending"][0]["a"][0], json!(1), "{m}");
+        // 자리가 없는 옛 기록은 전처럼 문서 전체와 충돌
+        assert_eq!(rbm(&[ins(5, 0, "x")], &[memo_id_op(m, 1, None)])["dropFrom"], json!(0), "{m}");
+    }
+    // setMemoText(neutral): 미확정이 앞 문단 Enter·합침 뒤로 옮겨지면 자리도 옮긴다, 문단이 사라지면 버린다
+    let out = rbm(&[memo_id_op("setMemoText", 1, Some((0, 2)))], &[split(0, 1)]);
+    assert_eq!(out["pending"][0]["meta"]["at"], json!([0, 3]));
+    let out = rbm(&[memo_id_op("setMemoText", 1, Some((0, 2)))], &[merge(2, 4)]);
+    assert_eq!(out["pending"][0]["meta"]["at"], json!([0, 1]));
+}
+
+#[test]
+fn memo_functions_block_undo_only_in_their_paragraph() {
+    for r in [memo_ins(2), memo_id_op("removeMemo", 1, Some((0, 2))), memo_id_op("insertMemoReply", 1, Some((0, 2))), memo_id_op("setMemoText", 1, Some((0, 2)))] {
+        let m = r["m"].as_str().unwrap().to_string();
+        assert!(mpm(&[r.clone()], body(2, 1)).is_some(), "{m}: 같은 문단의 내 명령은 막는다");
+        assert_eq!(mpm(&[r.clone()], body(5, 1)), None, "{m}: 다른 문단은 막지 않는다");
+        assert_eq!(mpm(&[r.clone()], json!({ "section": 1, "para": 2, "offset": 1 })), None, "{m}: 다른 구역은 막지 않는다");
+        // 명령 발자국(U1)도 그 문단
+        let f = footprint(&[r.clone()], &cat_memo());
+        assert_eq!((f["whole"].clone(), f["items"][0]["para"].clone()), (json!(false), json!(2)), "{m}: {f}");
+    }
+    // 자리가 없는 옛 기록: 전처럼 넓게(구역을 모르면 문서 전체)
+    assert!(mpm(&[memo_id_op("removeMemo", 1, None)], body(5, 1)).is_some());
+    assert!(mpm(&[memo_id_op("setMemoText", 1, None)], body(5, 1)).is_some());
+}

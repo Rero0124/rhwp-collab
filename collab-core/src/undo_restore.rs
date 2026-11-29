@@ -526,6 +526,9 @@ impl CollabCore {
         if let Err(detail) = DocInfoMark::of(snap).matches(now) {
             return Ok(fail("docinfo", detail));
         }
+        if let Err(detail) = same_memos(&ss.paragraphs[slo..slo + sn], &cs.paragraphs[dlo..dlo + dn]) {
+            return Ok(fail("memo", detail));
+        }
         Ok(json!({ "ok": true }))
     }
 
@@ -619,6 +622,10 @@ impl CollabCore {
         if let Err(detail) = m.matches(now) {
             return Ok(fail("docinfo", detail));
         }
+        let captured = self.inner.fragment_store.iter().find(|(fid, _)| *fid == frag_id).map(|(_, f)| f.captured_paras.as_slice()).unwrap_or(&[]);
+        if let Err(detail) = same_memos(captured, &cs.paragraphs[dlo..dlo + dn]) {
+            return Ok(fail("memo", detail));
+        }
         Ok(json!({ "ok": true }))
     }
 
@@ -703,6 +710,39 @@ fn prefix_digest<T: Serialize>(a: &[T], b: &[T]) -> bool {
     b.len() >= a.len() && a.iter().zip(b).all(|(x, y)| record_digest(x) == record_digest(y))
 }
 
+/// 문단들(표 칸·글상자·머리말 안까지)에 든 메모 필드를 (번호, 레코드 다이제스트)로, 번호 순으로.
+fn memo_fields(paras: &[Paragraph]) -> Vec<(u32, [u8; 32])> {
+    use crate::model::control::Control;
+    use crate::model::identity::walk::{walk_ref, RefNode};
+    let mut out = Vec::new();
+    let _ = walk_ref(paras, &crate::storage::Unbounded, |node| {
+        if let RefNode::Paragraph(p) = node {
+            for c in &p.controls {
+                if let Control::Field(f) = c {
+                    if crate::document_core::queries::memo_query::is_memo_field(f) {
+                        out.push((f.field_id, record_digest(f)));
+                    }
+                }
+            }
+        }
+        Ok(())
+    });
+    out.sort();
+    out
+}
+
+/// 9단계: 범위 복원(U3·U3-b)은 문단만 바꾸고 구역 꼬리(메모 목록)·메모 답글 관계는 지금 문서 그대로 둔다. 그래서 되살릴
+/// 문단(`src`)과 지금 범위(`dst`)의 메모 필드가 같아야 한다 — 범위 안에서 메모를 넣거나 지우거나 고쳤으면(명령이 메모를 걸쳐
+/// 지운 것 포함) 범위 밖이 맞지 않아 정본이 거절한다. 다르면 범위로 하지 않는다(남의 기록이 없으면 업스트림 복원, 있으면 막음).
+fn same_memos(src: &[Paragraph], dst: &[Paragraph]) -> Result<(), String> {
+    let (a, b) = (memo_fields(src), memo_fields(dst));
+    if a == b {
+        return Ok(());
+    }
+    let ids = |v: &[(u32, [u8; 32])]| v.iter().map(|(i, _)| i.to_string()).collect::<Vec<_>>().join(",");
+    Err(format!("범위 안의 메모가 다름 (되살릴 [{}], 지금 [{}])", ids(&a), ids(&b)))
+}
+
 /// `base`(적용 전, 정규화) → `now`(적용 뒤)의 변경이 구역 `sec` 의 [lo, lo+before) → [lo, lo+after) 뿐인가.
 pub(crate) fn compare_hint(base: &Document, now: &Document, sec: usize, lo: usize, before: usize, after: usize) -> Result<(), String> {
     // 문서 필드를 빠짐없이 나열한다 — 업스트림이 필드를 더하면 컴파일 오류로 판단을 강제한다.
@@ -723,7 +763,10 @@ pub(crate) fn compare_hint(base: &Document, now: &Document, sec: usize, lo: usiz
     if props_digest(doc_properties) != props_digest(&now.doc_properties) {
         return Err("문서 속성이 다름".into());
     }
-    if memo_parents != &now.memo_parents {
+    // 9단계: 저장되는 관계(댓글·부모가 모두 있는 것 — 업스트림 `live_links`)로 견준다. 모델의 목록에는 글 지우기로 사라진 메모의
+    // 관계가 남을 수 있고(업스트림은 메모 지우기 때만 정리한다), 다시 읽은 문서에는 없다 — 그것만 다른 것은 같은 문서다.
+    let _ = memo_parents;
+    if crate::model::memo_extended::live_links(base) != crate::model::memo_extended::live_links(now) {
         return Err("메모 답글 관계가 다름".into());
     }
     check_doc_info(doc_info, &now.doc_info)?;
@@ -848,7 +891,7 @@ fn check_doc_info(a: &DocInfo, b: &DocInfo) -> Result<(), String> {
 // ── 7단계 A: 결과 전송에 자동 범위 표시 ───────────────────────────────────────
 
 /// 호출 전 문서 `pre` → 지금 문서 `now` 의 차이가 한 구역의 연속 문단 범위뿐이면 (구역, lo, before, after). 아니면 사유:
-/// `nochange` 바뀐 것 없음, `docinfo-only` DocInfo 에만 덧붙임(문단 범위가 없다), `bindata` BinData 가 바뀜(덧붙이기
+/// `nochange` 바뀐 것 없음, `memo` 그 구역의 메모 필드가 바뀜(9단계), `docinfo-only` DocInfo 에만 덧붙임(문단 범위가 없다), `bindata` BinData 가 바뀜(덧붙이기
 /// 포함 — 그림 번호는 다시 매기지 않는다), `docinfo` DocInfo 의 기존 항목이 바뀜(덧붙이기는 된다 — 8단계 E1, 다시 만들 때
 /// 다시 매긴다), `props` 문서 속성·메모 관계, `sections` 구역 수가 다르거나 둘 이상 바뀜, `section-def` 그 구역의 구역
 /// 정의·꼬리 기록이 바뀜. 범위는 앞 공통 문단(줄 정보 그대로)과 뒤 공통 문단(줄 세로 위치 뺌 — 서버 확인과 같다)을 깎아
@@ -866,7 +909,9 @@ fn state_range(pre: &Document, now: &Document) -> Result<(usize, usize, usize, u
     // 앞부분이 같으므로 덧붙였는지는 길이로 안다(지금 문서를 한 번 더 해시하지 않는다)
     let lens = |d: &DocInfo| (List::lens(d), d.font_faces.iter().map(Vec::len).collect::<Vec<_>>());
     let appended = lens(&pre.doc_info) != lens(&now.doc_info);
-    if props_digest(&pre.doc_properties) != props_digest(&now.doc_properties) || pre.memo_parents != now.memo_parents {
+    if props_digest(&pre.doc_properties) != props_digest(&now.doc_properties)
+        || crate::model::memo_extended::live_links(pre) != crate::model::memo_extended::live_links(now)
+    {
         return Err("props");
     }
     if pre.sections.len() != now.sections.len() {
@@ -881,6 +926,11 @@ fn state_range(pre: &Document, now: &Document) -> Result<(usize, usize, usize, u
     let (a, b) = (&pre.sections[sec], &now.sections[sec]);
     if record_digest(&a.section_def) != record_digest(&b.section_def) || record_digest(&a.trailing_lists) != record_digest(&b.trailing_lists) {
         return Err("section-def");
+    }
+    // 9단계: 그 구역의 메모 필드가 바뀌었으면(조각·스냅샷 복원이 메모를 되살림 등) 범위로 보내지 않는다 — 구역 꼬리(메모 목록)는
+    // 내보내기→다시 읽기 때 필드에 맞춰 다시 만들어지므로, 여기서 같아 보여도 정본이 다시 쓴 S 에서는 범위 밖(꼬리)이 달라진다.
+    if memo_fields(&a.paragraphs) != memo_fields(&b.paragraphs) {
+        return Err("memo");
     }
     let (na, nb) = (a.paragraphs.len(), b.paragraphs.len());
     let mut lo = 0;

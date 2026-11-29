@@ -74,6 +74,9 @@ export const UNDO_TRIMMED_NOTICE = '되돌릴 수 없는 단계가 있어 그 �
 /** U3: 범위 복원의 전제(스냅샷의 DocInfo 목록이 지금 문서의 앞부분과 같음)가 어긋남 — 원인이 남의 편집이 아니므로 따로 알린다. */
 export const UNDO_DOCINFO_NOTICE = '문서의 서식 목록이 바뀌어 이 단계는 되돌릴 수 없습니다';
 export const REDO_DOCINFO_NOTICE = '문서의 서식 목록이 바뀌어 이 단계는 다시 실행할 수 없습니다';
+/** 9단계: 범위 복원의 전제(되살릴 문단과 지금 범위의 메모가 같음)가 어긋남 — 범위 안에서 메모를 넣거나 지우거나 고쳤다. */
+export const UNDO_MEMO_NOTICE = '메모가 바뀐 부분이라 이 단계는 되돌릴 수 없습니다';
+export const REDO_MEMO_NOTICE = '메모가 바뀐 부분이라 이 단계는 다시 실행할 수 없습니다';
 
 /** U3 스위치: `always` 면 범위가 있는 스냅샷 명령은 언제나 범위 복원, `remote` 면 남의 기록이 있을 때만(없으면 문서 전체 복원). */
 export type RangeRestoreMode = 'always' | 'remote';
@@ -473,6 +476,7 @@ export class CollabUndo {
     if (!v.ok) {
       if (!m.remoteSeen) return null; // 남의 기록이 없으면 업스트림 복원(문서 전체·조각)이 정확하다
       if (v.reason === 'docinfo') return dir === 'undo' ? UNDO_DOCINFO_NOTICE : REDO_DOCINFO_NOTICE;
+      if (v.reason === 'memo') return dir === 'undo' ? UNDO_MEMO_NOTICE : REDO_MEMO_NOTICE;
       return message;
     }
     m.rangeMode = true;

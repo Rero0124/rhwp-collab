@@ -182,11 +182,17 @@ fn hinted_state_is_a_structural_footprint_in_rebase() {
 
 #[test]
 fn hinted_state_moves_undo_positions_instead_of_whole() {
-    let out = map_positions(&[hinted(2, 1, 3)], &cat(), &[json!({ "section": 0, "para": 7, "offset": 1 }), json!({ "section": 1, "para": 7, "offset": 1 })]);
+    let out = map_positions(
+        &[hinted(2, 1, 3)],
+        &cat(),
+        &[json!({ "section": 0, "para": 7, "offset": 1 }), json!({ "section": 1, "para": 7, "offset": 1 }), json!({ "section": 0, "para": 2, "offset": 0 })],
+    );
     assert_eq!(out[0]["para"], json!(9));
-    assert_eq!(out[0]["hit"], json!("structural"), "같은 구역의 구조 편집(3.2-2)");
+    // 9단계 Q10: 범위 밖은 번호만 옮기고 막지 않는다(정본이 범위 밖이 그대로임을 확인한다 — 3.2-2 를 발자국 있는 구조 편집에서 풂)
+    assert_eq!(out[0]["hit"], Value::Null, "같은 구역이라도 범위 밖은 막지 않는다");
     assert_eq!(out[1]["para"], json!(7));
     assert_eq!(out[1]["hit"], Value::Null, "다른 구역은 막지 않는다 — 문서 전체(whole)가 아님");
+    assert_eq!(out[2]["hit"], json!("structural"), "범위 안은 막는다");
 }
 
 // ── 실제 문서 ────────────────────────────────────────────────────────────
@@ -1090,4 +1096,102 @@ fn e1_renum_maps_inner_refs_self_next_style_and_rolls_back_on_overflow() {
     let lens = (full.font_faces[0].len(), full.char_shapes.len(), full.styles.len());
     assert!(renum::apply(&mut full, &base, &carried, &mut paras.clone()).is_err());
     assert_eq!((full.font_faces[0].len(), full.char_shapes.len(), full.styles.len()), lens, "되돌림");
+}
+
+// ── 9단계: 범위 안의 메모가 바뀌면 범위로 되살리지 않는다 ─────────────────────────────
+
+#[test]
+fn memo_changes_inside_the_range_refuse_the_range_restore() {
+    let memo = r#"{"author":"A","text":"메모"}"#;
+    // U3 표 만들기: 명령 뒤 범위 안에 메모를 넣으면 범위 복원이 구역 꼬리(메모 목록)를 맞추지 못한다 → memo
+    let mut c = doc_with(5);
+    let snap = c.save_snapshot_native();
+    let r = range_of(&[create_table(&mut c, 2)], &cat());
+    let (lo, before, after) = (r["lo"].as_u64().unwrap() as usize, r["before"].as_u64().unwrap() as usize, r["after"].as_u64().unwrap() as usize);
+    let s = spec(0, (lo, before), (lo, after));
+    assert_eq!(c.undo_range_check(snap, &s).unwrap()["ok"], json!(true));
+    c.insert_memo_json_native(0, 0, 0, 1, memo).unwrap();
+    assert_eq!(c.undo_range_check(snap, &s).unwrap()["ok"], json!(true), "범위 밖 메모는 상관없다");
+    c.insert_memo_json_native(0, lo, 0, 1, memo).unwrap();
+    let v = c.undo_range_check(snap, &s).unwrap();
+    assert_eq!(v["reason"], json!("memo"), "{v}");
+
+    // 명령 전부터 있던 범위 안 메모의 글을 고치거나 지워도 → memo
+    let mut c = doc_with(5);
+    c.insert_memo_json_native(0, 2, 0, 1, memo).unwrap();
+    let id = serde_json::from_str::<Value>(&c.get_memo_list_json()).unwrap()[0]["id"].as_u64().unwrap() as u32;
+    let snap = c.save_snapshot_native();
+    let r = range_of(&[create_table(&mut c, 2)], &cat());
+    let s = spec(0, (2, r["before"].as_u64().unwrap() as usize), (2, r["after"].as_u64().unwrap() as usize));
+    assert_eq!(c.undo_range_check(snap, &s).unwrap()["ok"], json!(true), "그대로면 범위 복원");
+    c.remove_memo(id).unwrap();
+    assert_eq!(c.undo_range_check(snap, &s).unwrap()["reason"], json!("memo"));
+
+    // U3-b: 메모를 걸쳐 지운 조각 — 실행 직후부터 범위가 아니다(지운 메모의 목록 항목은 조각 밖)
+    let mut c = doc_with(6);
+    c.insert_memo_json_native(0, 2, 0, 1, memo).unwrap();
+    let (_, frag, mark) = select_delete(&mut c, 1, 1, 3, 1);
+    let mut first = spec(0, (1, 3), (1, 1));
+    first["counts"] = json!(true);
+    assert_eq!(c.undo_fragment_check(frag, &first, &mark).unwrap()["reason"], json!("memo"));
+    // 조각 밖 메모는 상관없다
+    let mut c = doc_with(6);
+    c.insert_memo_json_native(0, 5, 0, 1, memo).unwrap();
+    let (_, frag, mark) = select_delete(&mut c, 1, 1, 3, 1);
+    assert_eq!(c.undo_fragment_check(frag, &first, &mark).unwrap(), json!({ "ok": true }));
+}
+
+#[test]
+fn state_hint_is_refused_when_the_section_memo_fields_change() {
+    let memo = r#"{"author":"A","text":"메모"}"#;
+    // 메모를 걸쳐 지운 조각을 업스트림 복원으로 되살림(U1 길의 결과 전송) — 메모 필드가 돌아오므로 범위가 아니다
+    let mut c = doc_with(6);
+    c.insert_memo_json_native(0, 2, 0, 1, memo).unwrap();
+    let (_, frag, _) = select_delete(&mut c, 1, 1, 3, 1);
+    let v = hint_after(&mut c, |c| {
+        c.restore_delete_fragment_native(frag).unwrap();
+    });
+    assert_eq!(v["reason"], json!("memo"), "{v}");
+    // 메모가 없는 조각은 전처럼 범위
+    let mut c = doc_with(6);
+    let (_, frag, _) = select_delete(&mut c, 1, 1, 3, 1);
+    let v = hint_after(&mut c, |c| {
+        c.restore_delete_fragment_native(frag).unwrap();
+    });
+    assert!(v.get("range").is_some(), "{v}");
+}
+
+#[test]
+fn stale_reply_links_do_not_count_as_a_change() {
+    // 업스트림: 글을 지워 메모·답글 필드가 사라져도 모델의 답글 관계(memo_parents)는 남는다(메모 지우기만 정리). 다시 읽은
+    // 문서에는 없다(저장할 때 살아 있는 관계만 쓴다). 그것만 다른 두 문서는 같은 문서로 본다.
+    let m = |t: &str| format!(r#"{{"author":"A","text":"{t}"}}"#);
+    let mut c = doc_with(4);
+    c.insert_memo_json_native(0, 2, 0, 2, &m("부모")).unwrap();
+    let id = serde_json::from_str::<Value>(&c.get_memo_list_json()).unwrap()[0]["id"].as_u64().unwrap() as u32;
+    c.insert_memo_reply_json_native(id, &m("답글")).unwrap();
+    let len = c.document.sections[0].paragraphs[2].text.chars().count();
+    c.delete_text_native(0, 2, 0, len).unwrap();
+    assert!(!c.document.memo_parents.is_empty(), "모델에 지운 메모의 관계가 남는다(업스트림 동작)");
+    // 그 문서에서 다른 문단을 바꾼 결과 전송에 범위 표시가 붙는다(관계 목록 차이는 바뀐 것이 아님)
+    let v = hint_after(&mut c, |c| {
+        c.insert_text_native(0, 0, 0, "x").unwrap();
+    });
+    assert!(v.get("range").is_some(), "{v}");
+    // 다시 읽은 문서에는 그 관계가 없다(저장은 살아 있는 관계만)
+    let mut reread = CollabCore::new(blank());
+    reread.load_state(&c.export_state().unwrap()).unwrap();
+    assert!(reread.document.memo_parents.is_empty());
+    // 서버 확인: 남은 관계만 다른 두 문서(모델 ↔ 관계를 비운 사본)는 범위 밖이 같다
+    let mut cleared = c.document.clone();
+    cleared.memo_parents.clear();
+    assert_eq!(compare_hint(&c.document, &cleared, 0, 0, 1, 1), Ok(()));
+    // 살아 있는 관계가 다르면 여전히 다르다
+    let mut c2 = doc_with(4);
+    c2.insert_memo_json_native(0, 2, 0, 2, &m("부모")).unwrap();
+    let id = serde_json::from_str::<Value>(&c2.get_memo_list_json()).unwrap()[0]["id"].as_u64().unwrap() as u32;
+    c2.insert_memo_reply_json_native(id, &m("답글")).unwrap();
+    let mut lost = c2.document.clone();
+    lost.memo_parents.clear();
+    assert_eq!(compare_hint(&c2.document, &lost, 0, 0, 1, 1), Err("메모 답글 관계가 다름".into()));
 }

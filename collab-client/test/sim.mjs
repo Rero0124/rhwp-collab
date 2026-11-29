@@ -19,6 +19,10 @@
 // --base <파일> [--base-split N]  8단계 E2-b: 기준 문서를 파일로(한/글 샘플). --base-split 이면 구역 0 을 문단 N 에서 나눠
 //                rhwp 로 저장한 것 — 뒤 구역이 편집 없이도 내보낼 때 칸 줄을 다시 재는 rhwp 관리 구역이 된다(상시 회귀:
 //                --base upstream/rhwp/samples/multi-table-001.hwp --base-split 16 --rewrite-state --range-undo --verify-fast).
+// --memo        9단계 Q10: 편집의 8% 를 메모 일로(메모 넣기 50%·답글 20%·메모 글 고치기 15%·메모 지우기 15%). 검토자가
+//                메모를 다는 공동편집 — 요약의 취소 수(dropped)로 메모 발자국의 효과를 본다.
+// --memo-wide    9단계 Q10 대조군: 메모 함수의 분류표 역할(앵커·meta.at)을 떼고 돈다(고치기 전처럼 발자국 없는 구조 — 같은 구역의
+//                모든 편집과 충돌).
 // --realistic    R9 현실 조건: 시간 축 위에서 사람 속도(클라이언트마다 초당 약 5타, 서식·구조 드물게),
 //                편도 50ms(왕복 100ms), 입력 묶음 전송. 분류별 충돌률을 낸다.
 //
@@ -33,6 +37,7 @@ import { loadWasm, blankBytes, paragraphs, Client, Server } from './support/harn
 import { classify } from '../src/engine/classify.ts';
 import { CollabUndo } from '../src/undo.ts';
 import { describeCollabUndo } from '../../upstream/rhwp/rhwp-studio/src/engine/collab-undo.ts';
+import { CATALOG } from '../src/engine/catalog.ts';
 
 const arg = (name, fallback) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -56,6 +61,12 @@ const FAST = !flag('no-fast');
 const REALISTIC = flag('realistic');
 /** --realistic 에서 표 만들기·붙여넣기를 빼려면 --no-struct (그 자리는 글자 입력) */
 const NO_STRUCT = flag('no-struct');
+const MEMO = flag('memo') || flag('memo-wide');
+if (flag('memo-wide')) {
+  // 고치기 전 분류표(메모 함수에 역할 없음)를 흉내 낸다 — 엔진·보정이 같은 표를 본다
+  for (const m of ['insertMemo', 'insertMemoByPath', 'insertMemoReply', 'removeMemo']) delete CATALOG[m].roles;
+  CATALOG.setMemoText.roles = [];
+}
 /** 6단계 S1: 서버가 다시 쓴 state(`replaced`) + 섞기에 state 편집 */
 const REWRITE_STATE = flag('rewrite-state');
 /** 4단계 U3: 스냅샷 명령의 범위 되돌리기를 섞는다 */
@@ -167,12 +178,36 @@ function offsetIn(r, len) {
 }
 
 /** 무작위 편집 하나를 문서에 가한다(기록 훅이 기록한다). 반환: 분류 이름. 유효하지 않으면 null. */
+/** 9단계 Q10 `--memo`: 메모 일 하나(본문 메모만 — 답글·고치기·지우기는 있는 메모에서 고른다) */
+function memoEdit(r, doc, p, len) {
+  const memos = JSON.parse(doc.getMemoList()).filter((m) => m.place === 'body');
+  const k = r.next();
+  if (k < 0.5 || memos.length === 0) {
+    if (len < 1) return null;
+    const a = r.int(len), b = a + 1 + r.int(len - a);
+    doc.insertMemo(0, p, a, b, JSON.stringify({ author: 'sim', text: word(r, 2) }));
+    return 'insertMemo';
+  }
+  const m = r.pick(memos);
+  if (k < 0.7) {
+    doc.insertMemoReply(m.id, JSON.stringify({ author: 'sim', text: word(r, 2) }));
+    return 'insertMemoReply';
+  }
+  if (k < 0.85) {
+    doc.setMemoText(m.id, word(r, 3));
+    return 'setMemoText';
+  }
+  doc.removeMemo(m.id);
+  return 'removeMemo';
+}
+
 function randomEdit(r, doc) {
   const s = survey(doc);
   const p = r.int(s.paras);
   const len = s.lens[p];
   const kind = r.next();
   try {
+    if (MEMO && r.chance(0.08)) return memoEdit(r, doc, p, len);
     if (kind < 0.27 || (kind < 0.30 && s.tables.length === 0)) {
       doc.insertText(0, p, offsetIn(r, len), word(r));
       return 'insertText';
@@ -908,7 +943,7 @@ console.log(JSON.stringify({
   seeds: total.seeds, ops: OPS, clients: CLIENTS, failed: total.failed.length, failedSeeds: total.failed.slice(0, 20),
   edits: total.edits, made: total.made, madeByClass, dropped: total.dropped, droppedByClass: total.droppedByClass,
   conflictRateByClass: rate, dropReasons: total.reasons,
-  mix: MIX, realistic: REALISTIC, noStruct: NO_STRUCT, ...(DOCINFO ? { docinfo: true } : {}), ...(S3 ? { s3: total.s3 } : {}), ...(REWRITE_STATE ? { rewrite: total.rewrite } : {}), ...(RANGE_UNDO ? { range: total.range } : {}), stateHints: total.stateHints, cellRatio: REALISTIC ? CELL_RATIO : undefined, fastEnabled: FAST, verifyFast: VERIFY_FAST,
+  mix: MIX, realistic: REALISTIC, noStruct: NO_STRUCT, ...(MEMO ? { memo: flag('memo-wide') ? 'wide' : 'anchored' } : {}), ...(DOCINFO ? { docinfo: true } : {}), ...(S3 ? { s3: total.s3 } : {}), ...(REWRITE_STATE ? { rewrite: total.rewrite } : {}), ...(RANGE_UNDO ? { range: total.range } : {}), stateHints: total.stateHints, cellRatio: REALISTIC ? CELL_RATIO : undefined, fastEnabled: FAST, verifyFast: VERIFY_FAST,
   dropRate: total.edits ? `${((total.dropped / total.edits) * 100).toFixed(2)}%` : '-',
   dropPairs: Object.fromEntries(Object.entries(total.dropPairs).sort((a, b) => b[1] - a[1])),
   dropEvents: Object.values(total.reasons).reduce((n, v) => n + v, 0),

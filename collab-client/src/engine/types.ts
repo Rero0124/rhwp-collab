@@ -54,7 +54,12 @@ export type Role =
   | { kind: 'para'; arg: number }
   | { kind: 'range'; para: number; start: number; end: number }
   /** R13: 구조 연산이면 발자국의 기준 문단(`arg`), 표 구조 연산은 + 개체(`control`). */
-  | { kind: 'anchor'; arg: number; control?: number };
+  | { kind: 'anchor'; arg: number; control?: number }
+  /**
+   * 9단계 Q10: 메모 id 로 부르는 메모 함수 — `memo` 는 메모 id 인자 자리. 기록 쪽 엔진이 그 메모가 든 문단을 찾아
+   * `meta.at = [구역, 문단]` 으로 담고, 보정은 그 자리를 문단 인자처럼 옮긴다. 구조 연산은 `anchor`, neutral 은 `para`.
+   */
+  | { kind: 'anchor' | 'para'; memo: number };
 
 /** 분류표 항목 (생성물). */
 export interface CatalogEntry {

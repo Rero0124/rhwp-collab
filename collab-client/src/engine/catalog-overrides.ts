@@ -230,9 +230,12 @@ export const OVERRIDES: Readonly<Record<string, CatalogOverride>> = {
   insertClickHereFieldEx: { params: ["options_json"] },
   insertClickHereFieldInCell: { params: ["section_idx", "parent_para_idx", "control_idx", "cell_idx", "cell_para_idx", "char_offset", "is_textbox", "guide", "memo", "name", "editable"] , roles: [{ kind: "anchor", arg: 1, control: 2 }]},
   insertClickHereFieldInCellEx: { params: ["options_json"] },
-  insertMemo: { params: ["section_idx", "para_idx", "start_char_idx", "end_char_idx", "json"], perm: "memo", ctx: ["memoTime"] },
-  insertMemoByPath: { params: ["section_idx", "para_idx", "path_json", "start_char_idx", "end_char_idx", "json"], perm: "memo", ctx: ["memoTime"] },
-  insertMemoReply: { params: ["parent_id", "json"], perm: "memo", ctx: ["memoTime"] },
+  // 9단계 Q10: 메모는 한 문단 안에 필드 조종 문자를 넣는다(문단 수는 그대로, 그 문단의 개체 번호가 밀림) — 앵커는 그 문단
+  // (ByPath 는 표·글상자를 품은 본문 문단). 발자국이 없으면 같은 구역의 모든 편집과 겹친다고 보아 남의 되돌리기를 다 막는다.
+  insertMemo: { params: ["section_idx", "para_idx", "start_char_idx", "end_char_idx", "json"], perm: "memo", ctx: ["memoTime"], roles: [{ kind: "anchor", arg: 1 }] },
+  insertMemoByPath: { params: ["section_idx", "para_idx", "path_json", "start_char_idx", "end_char_idx", "json"], perm: "memo", ctx: ["memoTime"], roles: [{ kind: "anchor", arg: 1 }] },
+  // 9단계 Q10: 답글은 부모(맨 위) 메모와 같은 문단·범위에 넣는다 — 인자에 자리가 없어 기록 쪽이 메모 id 로 찾은 자리(meta.at)
+  insertMemoReply: { params: ["parent_id", "json"], perm: "memo", ctx: ["memoTime"], roles: [{ kind: "anchor", memo: 0 }] },
   insertParagraph: { params: ["section_idx", "para_idx"] , roles: [{ kind: "anchor", arg: 1 }]},
   insertPictureEx: { params: ["options_json", "image_data"], layout: true, why: "셀 안 그림 위치를 쪽 기준으로 계산한다(compute_cell_page_offset)" },
   insertRuby: { params: ["sec", "para", "char_offset", "json"] },
@@ -266,7 +269,8 @@ export const OVERRIDES: Readonly<Record<string, CatalogOverride>> = {
   registerTextFontGlyphCoverage: { params: ["family", "bytes", "face_index"], sync: "none", why: "글꼴·글자 측정 환경 등록(문서 IR 비변경, 각자의 환경)" },
   removeFieldAtInCell: { params: ["section_idx", "parent_para_idx", "control_idx", "cell_idx", "cell_para_idx", "char_offset", "is_textbox"] },
   removeFieldAtInCellEx: { params: ["options_json"] },
-  removeMemo: { params: ["id"], perm: "memo" },
+  // 9단계 Q10: 메모(와 그 답글)의 필드 조종 문자를 그 문단에서 뺀다 — 자리는 기록 쪽이 메모 id 로 찾은 meta.at
+  removeMemo: { params: ["id"], perm: "memo", roles: [{ kind: "anchor", memo: 0 }] },
   removeTableCellFormulas: { params: ["section_idx", "parent_para_idx", "control_idx", "cell_idx"], conc: "neutral", roles: [{"kind": "anchor", "arg": 1}], ctx: ["activeField"], why: "셀의 계산식만 지운다(본문 문단·개체 번호 불변)" },
   renameField: { params: ["oldname", "newname"], conc: "neutral", roles: [], why: "필드 이름만 바꾼다(문서 전체, 위치 인자 없음)" },
   resizeControlAt: { params: ["para_in_list", "control_index", "d_width", "d_height"] },
@@ -291,7 +295,7 @@ export const OVERRIDES: Readonly<Record<string, CatalogOverride>> = {
   setHangul2024Compat: { params: ["enabled"], sync: "none", why: "렌더·조판 설정 또는 파생 상태 재구성(문서 IR 비변경)" },
   // 메모 모양은 다른 사람 메모의 겉모습까지 바꾸는 문서 설정 — perm 없음(edit 만, D6)
   setMemoShape: { params: ["section_idx", "json"], conc: "neutral", roles: [], why: "구역의 메모 모양만 바꾼다" },
-  setMemoText: { params: ["id", "text"], perm: "memo", conc: "neutral", roles: [], why: "메모 본문만 바꾼다(본문 문단 텍스트가 아님)" },
+  setMemoText: { params: ["id", "text"], perm: "memo", conc: "neutral", roles: [{ kind: "para", memo: 0 }], why: "메모 본문만 바꾼다(본문 문단 텍스트가 아님) — 9단계 Q10: 되돌리기 막힘은 메모가 든 문단만(meta.at)" },
   setNoteEquationPropertiesEx: { params: ["options_json"] },
   setNumberingCharShape: { params: ["numbering_id", "level", "json"], refs: [{ arg: 0, list: "numbering" }, { arg: 2, json: "charMods" }], conc: "neutral", roles: [], why: "번호 정의의 글자 모양만 바꾼다" },
   setObservedFontFallbacks: { params: ["json"], sync: "none", why: "글꼴·글자 측정 환경 등록(문서 IR 비변경, 각자의 환경)" },

@@ -725,11 +725,48 @@ fn range_foot(rec: &Value) -> Option<Foot> {
     Some(Foot { sec, anchor: lo, control: None, pd: after as i64 - before as i64, para_arg: None, span: Some(before) })
 }
 
+/// 9단계 Q10: 역할이 가리키는 문단. `memo` 역할(위치 인자 없이 메모 id 만 받는 메모 함수 — `memo` = id 인자 자리)은
+/// 기록 쪽 엔진이 부르기 직전 문서에서 그 메모의 자리를 찾아 담은 `meta.at = [구역, 문단]` 의 문단이다(표 칸 안 메모는 표를
+/// 품은 본문 문단). 그 밖은 `arg` 인자(`range` 는 `para` 인자).
+fn role_para(json: &Value, role: &Value) -> Option<usize> {
+    if role.get("memo").is_some() {
+        return json.get("meta")?.get("at")?.get(1)?.as_u64().map(|v| v as usize);
+    }
+    let key = if role.get("kind").and_then(Value::as_str) == Some("range") { "para" } else { "arg" };
+    num(json.get("a")?.as_array()?, role.get(key)?.as_u64()? as usize)
+}
+
+/// `role_para` 의 자리를 고쳐 쓴다(보정이 문단을 옮길 때). `memo` 역할은 `meta.at` 의 문단을 고친다 — 인자처럼 옮겨야 받는
+/// 쪽의 발자국이 서버 순서의 문서 좌표다.
+fn set_role_para(json: &mut Value, role: &Value, q: usize) {
+    if role.get("memo").is_some() {
+        json["meta"]["at"][1] = json!(q);
+        return;
+    }
+    let key = if role.get("kind").and_then(Value::as_str) == Some("range") { "para" } else { "arg" };
+    if let Some(i) = role.get(key).and_then(Value::as_u64) {
+        json["a"][i as usize] = json!(q);
+    }
+}
+
+/// 9단계 Q10: `memo` 역할이 있는 기록의 구역(`meta.at` 의 구역). 분류표 `section` 이 없는(메모 id 만 받는) 함수에 쓴다.
+fn memo_section(rec: &Value, info: &Value) -> Option<usize> {
+    let roles = info.get("roles")?.as_array()?;
+    if !roles.iter().any(|r| r.get("memo").is_some()) {
+        return None;
+    }
+    rec.get("meta")?.get("at")?.get(0)?.as_u64().map(|v| v as usize)
+}
+
 /// 구조 연산의 발자국을 분류표의 `anchor` 역할과 `meta.pd` 로 만든다.
 fn foot_of(rec: &Value, info: &Value, a: &[Value], section: Option<usize>) -> Option<Foot> {
     let sec = section?;
     let pd = rec.get("meta")?.get("pd")?.as_i64()?;
     let role = info.get("roles")?.as_array()?.iter().find(|r| r.get("kind").and_then(Value::as_str) == Some("anchor"))?;
+    if role.get("memo").is_some() {
+        // 메모 id 로 부르는 함수: 자리는 meta.at(옮길 때 with_anchor 가 meta.at 을 고친다)
+        return Some(Foot { sec, anchor: role_para(rec, role)?, control: None, pd, para_arg: None, span: None });
+    }
     let pi = role.get("arg")?.as_u64()? as usize;
     let control = role.get("control").and_then(Value::as_u64).and_then(|ci| num(a, ci as usize));
     Some(Foot { sec, anchor: num(a, pi)?, control, pd, para_arg: Some(pi), span: None })
@@ -784,7 +821,7 @@ fn classify(rec: &Value, catalog: &Value) -> Rec {
     }
     let section = match &text {
         Some(t) => Some(t.space().sec()),
-        None => info.get("section").and_then(Value::as_u64).and_then(|i| num(&a, i as usize)),
+        None => info.get("section").and_then(Value::as_u64).and_then(|i| num(&a, i as usize)).or_else(|| memo_section(rec, &info)),
     };
     let roles = info.get("roles").and_then(Value::as_array).cloned().unwrap_or_default();
     let foot = if conc == Conc::Structural && !state { foot_of(rec, &info, &a, section) } else { None };
@@ -824,6 +861,14 @@ fn map_roles(rec: &Rec, b: &TOp) -> Result<Option<Value>, Conflict> {
     for role in &rec.roles {
         let ix = |k: &str| role.get(k).and_then(Value::as_u64);
         match role.get("kind").and_then(Value::as_str) {
+            // 9단계 Q10: 메모 id 로 부르는 함수 — 자리(meta.at)를 문단 인자처럼 옮긴다(메모가 든 문단이 사라졌으면 버림)
+            Some("para") if role.get("memo").is_some() => {
+                let Some(q) = role_para(&out, role) else { continue };
+                match map_para(q, b) {
+                    ParaFate::Kept(x) | ParaFate::Touched(x) => set_role_para(&mut out, role, x),
+                    ParaFate::Gone(_) => return Ok(None),
+                }
+            }
             Some("para") => {
                 let i = ix("arg").unwrap_or(0);
                 let Some(q) = arg(i) else { continue };
@@ -896,18 +941,16 @@ fn touches(x: &Rec) -> Vec<Touch> {
             }],
         },
         (Conc::Neutral, _) if !x.roles.is_empty() && x.section.is_some() => {
-            let args = x.json["a"].as_array().cloned().unwrap_or_default();
             let mut out = Vec::new();
             for role in &x.roles {
-                let ix = |k: &str| role.get(k).and_then(Value::as_u64).map(|v| v as usize);
-                let (i, structural) = match role.get("kind").and_then(Value::as_str) {
-                    Some("para") => (ix("arg"), false),
-                    Some("range") => (ix("para"), false),
+                let structural = match role.get("kind").and_then(Value::as_str) {
+                    Some("para") | Some("range") => false,
                     // 개체 역할(표·개체 속성 등)은 그 문단의 개체를 가리킨다 — 개체 단위 발자국과도 겹친다고 본다.
-                    Some("anchor") => (ix("arg"), true),
-                    _ => (None, false),
+                    Some("anchor") => true,
+                    _ => return vec![Touch::Whole],
                 };
-                match i.and_then(|i| num(&args, i)) {
+                // 9단계 Q10: 메모 id 로 부르는 함수는 meta.at 의 문단(role_para)
+                match role_para(&x.json, role) {
                     Some(q) => out.push(Touch::Paras { lo: q, hi: q, structural }),
                     None => return vec![Touch::Whole],
                 }
@@ -994,16 +1037,12 @@ fn shift_rec(x: &Rec, f: &Foot, catalog: &Value) -> Result<Rec, Conflict> {
         }
         (Conc::Neutral, _) => {
             let mut out = x.json.clone();
-            let args = out["a"].as_array().cloned().unwrap_or_default();
             for role in &x.roles {
-                let i = match role.get("kind").and_then(Value::as_str) {
-                    Some("para") | Some("anchor") => role.get("arg"),
-                    Some("range") => role.get("para"),
-                    _ => None,
-                };
-                let Some(i) = i.and_then(Value::as_u64).map(|v| v as usize) else { continue };
-                let Some(q) = num(&args, i) else { continue };
-                out["a"][i] = json!(f.shift(q).ok_or_else(|| Conflict("구조 변경 연산의 발자국과 겹침".into()))?);
+                if !matches!(role.get("kind").and_then(Value::as_str), Some("para") | Some("anchor") | Some("range")) {
+                    continue;
+                }
+                let Some(q) = role_para(&x.json, role) else { continue };
+                set_role_para(&mut out, role, f.shift(q).ok_or_else(|| Conflict("구조 변경 연산의 발자국과 겹침".into()))?);
             }
             shift_active_field(&mut out, f)?;
             Ok(classify(&out, catalog))
@@ -1034,6 +1073,12 @@ fn with_anchor(x: &Rec, q: usize, catalog: &Value) -> Rec {
         None if x.json.get("kind").and_then(Value::as_str) == Some("state") && x.json.get("range").is_some() => {
             let mut j = x.json.clone();
             j["range"]["lo"] = json!(q);
+            classify(&j, catalog)
+        }
+        // 9단계 Q10: 메모 id 로 부르는 함수는 meta.at 의 문단을 고쳐 쓴다(인자에는 자리가 없다)
+        None if !x.json.is_null() && x.roles.iter().any(|r| r.get("memo").is_some()) && x.json.get("meta").and_then(|m| m.get("at")).is_some() => {
+            let mut j = x.json.clone();
+            j["meta"]["at"][1] = json!(q);
             classify(&j, catalog)
         }
         _ => Rec { foot: Some(Foot { anchor: q, ..fx.clone() }), ..x.clone() },
@@ -1185,15 +1230,12 @@ fn touched_paras_own(rec: &Rec) -> Option<(usize, usize, usize)> {
         return Some((sec, a, b));
     }
     let sec = rec.section?;
-    let args = rec.json["a"].as_array().cloned().unwrap_or_default();
     let mut range: Option<(usize, usize)> = None;
     for role in &rec.roles {
-        let i = match role.get("kind").and_then(Value::as_str) {
-            Some("para") | Some("anchor") => role.get("arg"),
-            Some("range") => role.get("para"),
-            _ => None,
-        };
-        let q = num(&args, i.and_then(Value::as_u64)? as usize)?;
+        if !matches!(role.get("kind").and_then(Value::as_str), Some("para") | Some("anchor") | Some("range")) {
+            return None;
+        }
+        let q = role_para(&rec.json, role)?;
         range = Some(match range {
             None => (q, q),
             Some((a, b)) => (a.min(q), b.max(q)),
@@ -1656,14 +1698,20 @@ fn map_item(it: &mut Item, r: &Rec) {
         return;
     }
     match r.conc {
-        Conc::Structural => {
-            it.mark("structural");
-            if let Some(f) = r.foot.as_ref().filter(|_| it.scope == Scope::Para) {
-                if let Some(q) = f.shift(it.para) {
-                    it.para = q;
+        Conc::Structural => match r.foot.as_ref().filter(|_| it.scope == Scope::Para) {
+            // 9단계 Q10(3.2-2 를 풂): 발자국이 있는 구조 편집은 그 발자국(기준 문단과 만든·지운 문단)에 닿는 위치만 막는다 —
+            // 발자국 밖은 문단 번호를 옮긴다(U3 범위 명령과 같은 규칙). 개체 단위 발자국(표 행 넣기 등)은 그 개체를 품은
+            // 문단의 위치를 모두 막는다(본문 글자든 그 표 칸이든 — 보수적으로).
+            Some(f) => {
+                let same_object_para = !f.paragraph_level() && it.para == f.anchor;
+                match f.shift(it.para) {
+                    Some(q) if !same_object_para => it.para = q,
+                    _ => it.mark("structural"),
                 }
             }
-        }
+            // 발자국 없는 구조 편집·구역 단위 위치: 같은 구역이면 막는다(3.2-2)
+            None => it.mark("structural"),
+        },
         Conc::Neutral => {
             let args = r.json["a"].as_array().cloned().unwrap_or_default();
             let m = r.json["m"].as_str().unwrap_or("");

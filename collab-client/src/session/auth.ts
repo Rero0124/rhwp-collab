@@ -7,6 +7,8 @@
  * - 토큰 공급자(`TokenProvider`)는 호스트(studio, 네이티브 앱, 바깥 시스템)가 자기 방식으로 만든다.
  * - `AuthSession` 이 연결마다 토큰을 받아 hello 에 싣고, `unauthorized` 를 받으면 다음 동작을 정한다.
  *   만료(expired)면 새 토큰을 한 번 더 받아 다시 시도하고, 그래도 안 되면 포기한다.
+ * - 9단계 P3: 서버는 연결 중에도 토큰 만료(expired)·권한 회수(revoked)·권한 바뀜(changed)으로 연결을 끝낼 수 있다.
+ *   changed 는 같은 토큰으로 곧바로 다시 붙는다(새 권한으로 들어온다). revoked 는 포기한다.
  */
 
 /** 토큰을 달라는 까닭: 처음 연결 / 끊겨서 다시 연결 / 서버가 만료라고 함 */
@@ -18,8 +20,8 @@ export interface TokenRequest { room: string; reason: TokenReason }
  */
 export type TokenProvider = (req: TokenRequest) => Promise<string | null> | string | null;
 
-/** 규약 §2.4 `unauthorized.reason` */
-export const UNAUTHORIZED_REASONS = ['missing', 'invalid', 'expired', 'room', 'scope', 'no-room', 'unavailable'] as const;
+/** 규약 §2.4 `unauthorized.reason` (9단계 P3: revoked·changed) */
+export const UNAUTHORIZED_REASONS = ['missing', 'invalid', 'expired', 'room', 'scope', 'no-room', 'unavailable', 'revoked', 'changed'] as const;
 export type UnauthorizedReason = (typeof UNAUTHORIZED_REASONS)[number];
 
 /** 규약 §2.5 `forbidden.reason` */
@@ -36,11 +38,12 @@ export interface SessionUser { sub: string | null; name: string | null; scope: s
 export type UnauthorizedMessage = { type: 'unauthorized'; reason: string };
 export type ForbiddenMessage = { type: 'forbidden'; what: 'ops' | 'base'; reason: string; batchId?: string };
 
-/** 이유 코드의 처리 분류: 새 토큰으로 곧바로 / 연결 끊김처럼 백오프로 / 포기 */
-export type UnauthorizedClass = 'refresh' | 'retry' | 'fatal';
+/** 이유 코드의 처리 분류: 새 토큰으로 곧바로 / 같은 토큰으로 곧바로(9단계 P3 changed) / 연결 끊김처럼 백오프로 / 포기 */
+export type UnauthorizedClass = 'refresh' | 'rejoin' | 'retry' | 'fatal';
 
 export function classifyUnauthorized(reason: string): UnauthorizedClass {
   if (reason === 'expired') return 'refresh';
+  if (reason === 'changed') return 'rejoin';
   if (reason === 'unavailable') return 'retry';
   return 'fatal';
 }
@@ -51,7 +54,7 @@ export function knownUnauthorized(reason: string): UnauthorizedReason {
 }
 
 export type AuthDecision =
-  /** 새 토큰을 받았다 — 곧바로 다시 붙는다(백오프 없이) */
+  /** 새 토큰을 받았다(또는 권한이 바뀌어 같은 토큰으로 다시 들어간다) — 곧바로 다시 붙는다(백오프 없이) */
   | { action: 'reconnect' }
   /** 인증 서버에 닿지 못함 — 연결 끊김과 같이 백오프로 다시 붙는다 */
   | { action: 'backoff' }
@@ -106,6 +109,8 @@ export class AuthSession {
   private async decide(reason: string): Promise<AuthDecision> {
     const kind = classifyUnauthorized(reason);
     if (kind === 'retry') return { action: 'backoff' };
+    // 9단계 P3: 서버가 다시 물은 권한·사용자가 바뀌었다 — 지금 토큰으로 다시 들어가 새 권한을 받는다
+    if (kind === 'rejoin') return { action: 'reconnect' };
     if (kind === 'refresh' && !this.refreshedOnce) {
       this.refreshedOnce = true;
       const token = await this.ask('expired');

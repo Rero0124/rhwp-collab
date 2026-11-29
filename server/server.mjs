@@ -7,7 +7,7 @@
 //   POST /rooms        파일로 방 만들기 (scope create)
 //   GET  /rooms/{room}/document   방의 최신 문서 파일 (room 이 맞는 토큰)
 //   GET  /upload       업로드 페이지(server/public/upload.html)
-//   GET  /healthz      {ok, auth: 확인 방식, encryptedAllowed}
+//   GET  /healthz      {ok, auth: 확인 방식, encryptedAllowed, distributionAllowed}
 //   GET  그 밖          COLLAB_STATIC_DIR 의 정적 파일(빌드한 studio)
 // 접속 인증(5단계 D1)은 hello 에서 `auth.verify(token, room)`(server/auth.mjs)로 하고, 실패하면 unauthorized 후 닫는다.
 // 권한(scope)이 view 인 연결은 편집(ops·base)을 보낼 수 없다 — forbidden 으로 거절하고 연결은 둔다. form·comment 연결은
@@ -135,7 +135,14 @@ function summarizeRoundtrip(r) {
     ...(l?.kind === 'layout' ? layoutFields(l) : {}),
   })) : [];
   const irDiff = Number.isFinite(r?.irDiff) ? r.irDiff : 0;
-  return { ok: r?.ok === true && lost.length === 0, lost, irDiff };
+  // 9단계 P1: 원본 대조를 하지 못했거나(sourceSkipped — format·unreadable·encrypted·unsupported) 약하게 했다(sourceWeak)
+  const word = (v) => (typeof v === 'string' && v ? v.slice(0, 40) : undefined);
+  const source = {
+    ...(word(r?.sourceSkipped) ? { sourceSkipped: word(r.sourceSkipped) } : {}),
+    ...(typeof r?.sourceReason === 'string' && r.sourceReason ? { sourceReason: r.sourceReason.slice(0, 200) } : {}),
+    ...(word(r?.sourceWeak) ? { sourceWeak: word(r.sourceWeak) } : {}),
+  };
+  return { ok: r?.ok === true && lost.length === 0, lost, irDiff, ...source };
 }
 /** 6단계 S2: 점검을 끝내지 못했다(시간 초과·워커 오류) — 결과를 모르므로 통과가 아니다 */
 const roundtripUnknown = (reason) => ({ ok: null, reason, lost: [], irDiff: 0 });
@@ -213,6 +220,9 @@ export function startServer({
   inviteTtlSec = parseDuration(process.env.COLLAB_INVITE_TTL, 86_400),
   // 5단계 D5: 암호 문서를 받을지. 기본은 막는다(POST /rooms 400 encrypted, 플러그인은 base 를 올리지 않음)
   allowEncrypted = process.env.COLLAB_ALLOW_ENCRYPTED === '1',
+  // 9단계 P1: 배포용(복사·인쇄 제한) HWP 를 받을지. 기본은 막는다(POST /rooms 422 distribution) — rhwp 는 저장할 때 이 보호를
+  // 풀어 일반 문서로 쓴다(문서 주인이 건 제한이 사라진다)
+  allowDistribution = process.env.COLLAB_ALLOW_DISTRIBUTION === '1',
   // 6단계 S2: 파일로 방을 만들 때 왕복 점검 — warn(결과를 알림) | block(통과하지 못하면 422) | off
   roundtripMode = process.env.COLLAB_ROUNDTRIP || 'warn',
   /** 7단계 C: 원래 암호 문서였던 방(encryptedSource)의 내려받기 — require(암호를 걸어서만) | optional */
@@ -250,6 +260,7 @@ export function startServer({
   if (!['on', 'off'].includes(roundtripLayout)) throw new Error(`COLLAB_ROUNDTRIP_LAYOUT 은 on | off 중 하나다 (지금 ${roundtripLayout})`);
   if (!['live', 'reload'].includes(rangeCheck)) throw new Error(`COLLAB_RANGE_CHECK 는 live | reload 중 하나다 (지금 ${rangeCheck})`);
   if (!['require', 'optional'].includes(encryptedDownload)) throw new Error(`COLLAB_ENCRYPTED_DOWNLOAD 는 require | optional 중 하나다 (지금 ${encryptedDownload})`);
+  if (allowDistribution) log('경고: COLLAB_ALLOW_DISTRIBUTION=1 — 배포용 문서로 방을 열면 복사·인쇄 제한이 풀린 일반 문서로 저장된다');
   if (allowEncrypted) log('경고: COLLAB_ALLOW_ENCRYPTED=1 — 암호 문서로 방을 열면 암호가 풀린 상태로 서버 디스크·모든 참여자·내려받은 파일에 남는다');
   /** @type {Map<string, ReturnType<typeof createRoom>>} */
   const rooms = new Map();
@@ -846,7 +857,7 @@ export function startServer({
    * 왕복 점검을 따로 둔 워커에서 돌린다 — 방의 정본 워커는 붙잡지 않는다(큰 표 문서는 수십 초 걸린다). 열기 + 점검이 상한
    * (roundtripTimeoutMs)을 넘으면 그 워커를 버리고 {ok: null, reason: 'timeout'}, 워커가 실패하면 {ok: null, reason: 'error'}.
    */
-  const checkRoundtrip = async (name, packed) => {
+  const checkRoundtrip = async (name, packed, { encrypted = false } = {}) => {
     const t0 = Date.now();
     // 워커 자체의 호출 시간 제한은 상한보다 길게 — 상한은 아래 deadline 이 지킨다
     const checker = new Canonical({ pkg, timeoutMs: roundtripTimeoutMs + 60_000, log: (m) => log(`[${name}] 점검 워커: ${m}`) });
@@ -854,7 +865,8 @@ export function startServer({
     let timer;
     const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve({ timeout: true }), roundtripTimeoutMs); });
     const work = (async () => {
-      const loaded = await checker.load(packed);
+      // 9단계 P1: 올린 원본과 첫 저장도 견준다. 원래 암호 문서면 packed 는 rhwp 가 풀어 낸 저장본이라 견주지 않는다
+      const loaded = await checker.load(packed, { keepSource: !encrypted });
       return loaded.ok ? checker.roundtrip() : loaded;
     })();
     try {
@@ -868,7 +880,7 @@ export function startServer({
         return roundtripUnknown('error');
       }
       if (!rt.supported) return null;
-      let result = summarizeRoundtrip(rt.result);
+      let result = summarizeRoundtrip(encrypted ? { ...rt.result, sourceSkipped: 'encrypted' } : rt.result);
       // 7단계 B: 배치 점검 — 같은 워커·같은 시간 상한(남은 시간). 넘거나 실패하면 왕복 점검 결과는 그대로 두고 배치만 모른다
       let layoutNote = '';
       if (roundtripLayout === 'on') {
@@ -877,7 +889,7 @@ export function startServer({
           result = { ...result, layoutUnknown: lay.timeout ? 'timeout' : 'error' };
           layoutNote = lay.timeout ? ', 배치 점검 시간 초과' : `, 배치 점검 실패: ${lay.reason}`;
         } else if (lay.supported) {
-          if (lay.entry) result = summarizeRoundtrip({ ok: false, lost: [...result.lost, lay.entry], irDiff: result.irDiff });
+          if (lay.entry) result = summarizeRoundtrip({ ...result, ok: false, lost: [...result.lost, lay.entry] });
           layoutNote = `, 배치 ${lay.ms}ms`;
         }
       }
@@ -894,7 +906,7 @@ export function startServer({
    * `roundtrip` 알림을 한 번 보낸다 — 그 뒤 들어오는 참여자는 welcome 에서 받는다. 그 사이 방을 메모리에서 내렸다 다시
    * 올렸어도 지금 방에 반영한다.
    */
-  const roundtripInBackground = (room, packed) => checkRoundtrip(room.name, packed).then((result) => enqueue(room, async () => {
+  const roundtripInBackground = (room, packed) => checkRoundtrip(room.name, packed, { encrypted: room.encryptedSource }).then((result) => enqueue(room, async () => {
     room.roundtripCheck = null;
     if (!result || closed) return;
     const targets = new Set([room, rooms.get(room.name)].filter(Boolean));
@@ -950,6 +962,11 @@ export function startServer({
       if (res.timeout) throw new HttpError(422, 'too-slow', `문서를 여는 데 ${canonicalTimeoutMs}ms 를 넘겼다(문서가 커서 공동편집으로 쓰기 어렵다)`, { reason: 'too-slow' });
       throw new HttpError(422, 'invalid-document', `문서를 열지 못했다: ${res.reason}`);
     }
+    // 9단계 P1: 배포용 문서는 기본으로 막는다 — rhwp 는 저장할 때 복사·인쇄 제한을 풀어 일반 문서로 쓴다(왕복 점검도 source 로 잡는다)
+    if (res.distribution && !allowDistribution) {
+      await room.canonical.terminate();
+      throw new HttpError(422, 'distribution', '배포용 문서는 공동편집할 수 없다 — rhwp 로 저장하면 복사·인쇄 제한이 풀린다(서버 설정 COLLAB_ALLOW_DISTRIBUTION)', { reason: 'distribution' });
+    }
     // S2 왕복 점검: rhwp 가 모든 부분을 모델에서 다시 쓴 결과를 원본과 견준다. 손대지 않은 부분은 원본 바이트를 그대로 쓰므로
     // "저장 후 비교"로는 드러나지 않는 것(그 부분을 편집하면 사라질 것)을 방을 만들 때 알린다. 보조가 없으면 건너뛴다.
     // 점검은 따로 둔 워커에서(정본 워커를 붙잡지 않는다), 상한 COLLAB_ROUNDTRIP_TIMEOUT_MS. warn 은 방을 먼저 만들고 뒤에서,
@@ -957,7 +974,7 @@ export function startServer({
     // 못 했으면(layoutUnknown) 막지 않는다 — 내용은 그대로이고 모양만 달라진다. 경고는 응답·welcome 에 그대로 실린다.
     const roundtripLater = roundtripMode === 'warn' && await roundtripAvailable(room);
     if (roundtripMode === 'block' && await roundtripAvailable(room)) {
-      room.roundtrip = await checkRoundtrip(name, packed);
+      room.roundtrip = await checkRoundtrip(name, packed, { encrypted: room.encryptedSource });
       if (room.roundtrip && (room.roundtrip.ok === null || room.roundtrip.lost.some((l) => l.kind !== 'layout'))) {
         await room.canonical.terminate();
         const reason = room.roundtrip.ok === null ? `roundtrip-${room.roundtrip.reason}` : 'roundtrip';
@@ -1032,7 +1049,7 @@ export function startServer({
   const onRequest = createHttpHandler({
     api: { createRoom: createRoomFromFile, download: downloadDocument },
     staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log,
-    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
+    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
     embedOnly: embedOnly ? { origins: embedOrigins } : null,
   });
   const httpServer = tls ? https.createServer({ cert: tls.cert, key: tls.key }, onRequest) : http.createServer(onRequest);

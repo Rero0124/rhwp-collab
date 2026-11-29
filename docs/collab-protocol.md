@@ -436,10 +436,30 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
     번 보낸다.
   - `block`: 상한까지 기다린다. 통과면 응답에 결과를 싣고, 아니면 방을 만들지 않는다 — 경고는 `422 {error: "roundtrip",
     reason: "roundtrip", roundtrip}`, 점검 못 함은 `reason: "roundtrip-timeout"`·`"roundtrip-error"`(모르는 위험은 막는다).
-    **block 은 내용 손실(`ir`·`record`·`bindata`·`ole-clsid`·`cfb`·`package`)과 왕복 점검의 시간 초과·오류만 막는다** — 배치 경고
+    **block 은 내용 손실(`source`·`ir`·`record`·`bindata`·`ole-clsid`·`cfb`·`package`)과 왕복 점검의 시간 초과·오류만 막는다** — 배치 경고
     (`layout`)만 있거나 배치 점검만 끝내지 못했으면(`layoutUnknown`) 방을 만들고 경고를 응답·`welcome` 에 싣는다(내용은 그대로이고
     모양만 달라진다).
   - `off`: 점검하지 않는다. 점검 보조가 없는 서버도 점검하지 않고 `roundtrip` 을 싣지 않는다.
+  - **원본 대조(9단계 P1):** 위 점검의 기준은 rhwp 가 한 번 저장한 것이라, rhwp 가 첫 저장에서 이미 버리는 것은 보이지 않는다.
+    그래서 같은 점검 워커가 **올린 원본**과 그 문서의 첫 저장(같은 형식)도 구조 단위로 견준다(`collabRoundtripCheck(원본)`,
+    collab-core `source_check`). HWPX 는 zip 조각이 있는지와 XML 조각마다 요소별 수(`hp:t` 는 글자 합), HWP 는 CFB 스트림이
+    있는지와 레코드 스트림(DocInfo·BodyText·ViewText 구역)마다 레코드 태그별 수, FileHeader 비트를 본다. 줄어든 것은 `lost` 에
+    `{kind: "source", count: 줄어든 항목 수, detail: "조각 Contents/extra.xml; Contents/header.xml 의 hh:trackChange 2→0 …"}`
+    로 맨 앞에 든다. rhwp 의 정상 정규화(기본값을 쓰지 않음, 줄 배치 캐시, 미리보기, 한컴 이름공간 바꿈, 쓰는 문단이 없는 개요
+    8~10 수준 등)는 허용 목록으로 뺀다 — 목록과 근거는 `source_check.rs` 머리, 잰 수는 `collab-stage9.md` P1. 개요 8~10 수준을
+    쓰는 문단이 있으면 detail 에 "개요 번호 사라짐"이 보인다. 안내 문구는 나눈다: `source` 는 "rhwp 로 저장하면 편집하지 않아도
+    이 문서의 일부가 사라집니다(…)", 나머지 내용 손실은 지금처럼 "편집하면 사라질 수 있습니다".
+    - 견주지 못했으면 결과에 `sourceSkipped`: `"format"`(원본과 첫 저장의 형식이 다름 — HWP3·HWPML 은 HWP5 로 저장한다,
+      안내하지 않음) · `"encrypted"`(원래 암호 문서 — 기준점이 rhwp 가 풀어 낸 저장본이다) · `"unreadable"`(원본 zip·CFB 를
+      읽지 못함, `sourceReason`) · `"unsupported"`(원본 대조가 없는 빌드). 원본 CFB 가 엄격한 읽기로 열리지 않아 rhwp 처럼
+      관대한 읽기로 견줬으면 `sourceWeak: "lenient-cfb"`(스트림 경로를 이름으로 되찾는다).
+    - 원본 대조는 `POST /rooms` 로 올린 파일에만 한다. 편집기에서 시작(`base`·launcher)하면 올라가는 것은 이미 rhwp 가 다시 쓴
+      바이트다.
+  - **배포용 문서(9단계 P1):** rhwp 는 저장할 때 배포용(복사·인쇄 제한) 보호를 풀어 일반 문서로 쓴다. 서버는
+    `COLLAB_ALLOW_DISTRIBUTION=1` 이 아니면(기본) 배포용 문서로 방을 만들지 않는다 — `422 {error: "distribution", reason:
+    "distribution"}`(왕복 점검 전에, 모드와 상관없이). 허용해도 원본 대조가 `source` 로 알린다("머리 비트 배포용(복사·인쇄
+    제한)", ViewText 스트림). `GET /healthz` 는 `distributionAllowed` 를 싣는다. 편집기의 "공동편집 시작"은 지금 문서가
+    배포용이면(`collabIsDistribution`) 서버가 허용하지 않는 한 방을 만들지 않는다.
   - **배치 점검(7단계 B, `COLLAB_ROUNDTRIP_LAYOUT=on|off`, 기본 `on` — 업스트림 샘플 441개에서 더하는 시간 p90 0.65초, 새 시간
     초과 0, 경고 2.3% 모두 실제 차이 — 그 경고는 모두 `/RhwpLineSegTags` 관리 구역의 표 칸 줄을 다시 잰 것이었고, 8단계 E2-b (2′)
     부터는 관리 줄 캐시를 꺼 사라진다. 다시 잰 수는 stage8 §기록):** 왕복 점검 다음에 같은 워커·같은 시간 상한(남은 시간)
@@ -470,8 +490,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 ### 그 밖
 
 - `GET /upload`: 업로드 페이지(`#token=<create 토큰>` 으로 연다). 방을 만들고 권한별 링크를 보여 준다.
-- `GET /healthz`: `{ok: true, auth, encryptedAllowed}`. `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
-  암호 문서를 받는지(`COLLAB_ALLOW_ENCRYPTED`). 인증 없이 누구나 볼 수 있으므로 비밀이 아닌 설정만 싣는다. 편집기는 이것으로
+- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed}`. `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
+  암호 문서를 받는지(`COLLAB_ALLOW_ENCRYPTED`), `distributionAllowed` 는 배포용 문서를 받는지(`COLLAB_ALLOW_DISTRIBUTION`, 9단계). 인증 없이 누구나 볼 수 있으므로 비밀이 아닌 설정만 싣는다. 편집기는 이것으로
   "공동편집 시작" 메뉴를 보일지, 토큰이 필요한지 정한다.
 - 그 밖의 `GET`: `COLLAB_STATIC_DIR` 의 정적 파일(빌드한 편집기). 같은 출처로 띄우면 편집기 주소는
   `https://호스트/?collab#token=…&room=…` 이다(값이 빈 `collab` = 같은 출처 `wss://호스트/`).

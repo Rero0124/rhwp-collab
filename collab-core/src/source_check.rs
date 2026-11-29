@@ -1,0 +1,495 @@
+//! 9단계 P1(docs/collab-stage9.md): 방을 열 때 **올린 원본**과 rhwp 의 첫 저장을 구조 단위로 견준다.
+//!
+//! 6단계 S2 왕복 점검의 기준은 rhwp 가 한 번 저장한 것이라, rhwp 가 첫 저장에서 이미 버리는 것(모르는 조각·이력·서명·변경
+//! 추적·구역 수 어긋남·깊은 중첩, HWP 의 추적 스트림 등)은 기준에도 없어 보이지 않는다. 여기서는 올린 바이트와, 그것을 연
+//! 문서를 같은 형식으로 저장한 바이트를 견준다. 늘어난 것은 보지 않는다(잃음만). 결과는 줄어든 것의 목록([`Shrink`])이다.
+//!
+//! - HWPX: zip 조각이 있는지(디렉터리 항목은 뺀다), XML 조각(`.xml`·`.hpf`·`.rdf`)마다 요소별 수. 요소는 이름공간 + 이름으로
+//!   센다 — 다만 한컴 hwpml 이름공간(`http://www.hancom.co.kr/hwpml/…`)끼리는 하나로 본다(rhwp 는 판마다 다른 이름공간을
+//!   표준 이름공간으로 쓴다). `<hp:t>` 는 rhwp 가 이웃 토막을 합치므로 수가 아니라 글자 합으로 본다.
+//! - HWP: CFB 스트림이 있는지, 레코드 스트림(DocInfo·BodyText/SectionN·ViewText/SectionN)마다 레코드 태그별 수, FileHeader
+//!   속성·라이선스 비트(압축은 저장 방식이라 뺀다). 원본 CFB 가 엄격한 읽기로 열리지 않으면 rhwp 처럼 관대한 읽기로 견주고
+//!   그 사실을 알린다([`Compared::lenient`]).
+//!
+//! ## 허용 목록 — rhwp 의 정상 정규화(잃음이 아님)
+//!
+//! 업스트림 samples 485개(981ce66b, 16MB 넘는 것 없음 — 견준 것 hwp 291·hwpx 167, HWP3 22 는 첫 저장이 HWP5 라 견주지 않음,
+//! 암호 3·FAT 가 망가진 hwp 2) 를 재서 정했다(2026-11-29). 규칙에 맞는 요소는 **그 아래까지** 원본·저장본 양쪽에서 세지 않는다.
+//! 규칙을 늘리거나 rhwp 를 올리면 다시 잰다(docs/collab-stage9.md P1 기록의 재기 방법).
+//!
+//! | 규칙 | 문서 수 | 왜 정상인가 |
+//! |---|---|---|
+//! | `shadow` `type="NONE"` | 23 | 그림자 없음 — 기본값이라 rhwp 가 쓰지 않는다 |
+//! | `diagonal` `type="NONE"` | 2 | 대각선 없음 — 기본값 |
+//! | 자식이 없거나 자식이 모두 허용 목록인 `fillBrush` | 1 | 채우기 없음 — 빈 요소 |
+//! | `winBrush` `faceColor="none"` | 1 | 면 색 없음 — 채우기 없음과 같다 |
+//! | `presentation` `effect="none"`·`autoshow="0"` 과 그 아래 | 24 | 구역의 슬라이드 쇼 설정. 24개 모두 한컴 기본값(효과 없음, 자동 보이기 꺼짐) 하나뿐이다 — 그 값일 때만 |
+//! | `label` 이 한컴 기본값(아래 [`LABEL_DEFAULT`]) | 14 | 표의 라벨 용지 설정. 29건 모두 같은 기본값이다 — 그 값일 때만 |
+//! | `linesegarray`(그 아래 `lineseg`) | 11 | 줄 배치 캐시 — rhwp 가 다시 잰다. 조판 차이는 7단계 B 배치 점검이 본다 |
+//! | 개요 8~10 수준의 `switch`(아래) — **쓰는 문단이 없을 때만** | 15 | 새 한컴 문서의 기본 스타일 "개요 8~10" 에 든다 |
+//! | HWP 스트림 `/PrvImage`·`/PrvText` | 1(+2) | 미리보기 그림·글 — 저장할 때 다시 만든다 |
+//! | rhwp 자신의 곁 자료: HWPX `META-INF/rhwp-*`, HWP `/Rhwp*` 스트림 | 0(시험) | rhwp 가 왕복 보존을 위해 스스로 더하는 것(`/RhwpLineSegTags`·`rhwp-table-row-grids.json` 등) — 원본 문서의 내용이 아니다. rhwp 가 만든 문서를 다시 저장하면 다시 쓰지 않을 때가 있다 |
+//!
+//! 개요 8~10 수준: 한컴은 문단 모양 `hh:paraPr` 에 `<hp:switch><hp:case hp:required-namespace="…/2021/metatag"><hh:heading
+//! type="OUTLINE" level="7|8|9"/></hp:case><hp:default><hh:heading type="NONE"/></hp:default></hp:switch>` 를 쓴다. rhwp 는
+//! 옛 판 꼴(default — 개요 아님)만 쓴다. 그 문단 모양을 쓰는 문단(`paraPrIDRef`)이 원본에 있으면 그 문단의 개요 번호가
+//! 사라지므로 잃음(`outline` "개요 번호 사라짐")이고, 없으면 허용한다. 저장본에 같은 꼴이 남으면 잃음이 아니다.
+//!
+//! **허용하지 않는 것**(잃음으로 둔다, 기록): 배포용 hwp(배포용 비트·ViewText — 복사·인쇄 제한이 풀린다, 서버는 따로
+//! `COLLAB_ALLOW_DISTRIBUTION` 으로 막는다), 그라데이션과 함께 있는 단색 `winBrush`(rhwp 가 그라데이션만 남긴다 — 보이는
+//! 결과가 같은지 확인하지 않았다), 차트 OLE 대체 조각, 변경 추적, 구역 수 어긋남, 그림 하이퍼링크 매개변수, 내장 글꼴, MS Word
+//! 호환 설정, 쪽 번호·단 컨트롤 중복, 비표준 위치·이름공간의 요소.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::{Cursor, Read};
+
+/// 원본보다 줄어든 것 하나.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Shrink {
+    /// `part`(조각·스트림이 없음) · `element`(요소 수) · `text`(`hp:t` 글자 합) · `record`(레코드 태그 수) · `header`(머리 비트) ·
+    /// `outline`(개요 8~10 수준을 쓰는 문단의 개요 번호) · `unreadable`(원본은 읽히는 XML·레코드 조각을 저장본에서 읽지 못함)
+    pub what: &'static str,
+    /// 조각 이름·스트림 경로(`header` 는 `FileHeader`)
+    pub part: String,
+    /// 요소 이름(`hp:t`)·레코드 태그 이름·비트 이름. `part`·`unreadable` 은 빈 문자열
+    pub name: String,
+    pub before: usize,
+    pub after: usize,
+}
+
+impl Shrink {
+    fn new(what: &'static str, part: &str, name: &str, before: usize, after: usize) -> Self {
+        Self { what, part: part.to_string(), name: name.to_string(), before, after }
+    }
+
+    /// 안내에 쓰는 한 토막: "조각 Contents/extra.xml", "Contents/header.xml 의 hh:trackChange 2→0"
+    pub(crate) fn label(&self) -> String {
+        // CFB 이름의 제어 문자(`\u{5}HwpSummaryInformation`)는 보이지 않으므로 뺀다
+        let clean = |s: &str| s.chars().filter(|c| !c.is_control()).collect::<String>();
+        let this = Self { part: clean(&self.part), name: clean(&self.name), ..self.clone() };
+        let s = &this;
+        match s.what {
+            "part" if s.part.starts_with('/') => format!("스트림 {}", s.part),
+            "part" => format!("조각 {}", s.part),
+            "unreadable" => format!("{} 를 읽지 못함", s.part),
+            "header" => format!("머리 비트 {}", s.name),
+            "outline" => format!("개요 번호 사라짐(문단 모양 {}개)", s.before),
+            "text" => format!("{} 의 글자 {}→{}", s.part, s.before, s.after),
+            _ => format!("{} 의 {} {}→{}", s.part, s.name, s.before, s.after),
+        }
+    }
+}
+
+/// 견준 결과.
+#[derive(Debug, Default)]
+pub(crate) struct Compared {
+    pub shrinks: Vec<Shrink>,
+    /// 원본 CFB 를 엄격한 읽기로 열지 못해 관대한 읽기로 견줬다(스트림 경로를 이름으로 되찾는다 — 약한 대조)
+    pub lenient: bool,
+}
+
+/// 두 바이트를 견준다. 원본을 읽지 못하면 Err(까닭).
+/// 줄어든 것은 안내에서 무거운 것부터 — 머리 비트(배포용 등), 없어진 조각·스트림, 개요, 글자, 그다음 요소·레코드 수.
+pub(crate) fn compare(orig: &[u8], out: &[u8], hwpx: bool) -> Result<Compared, String> {
+    let mut c = if hwpx { Compared { shrinks: hwpx_shrinks(orig, out)?, lenient: false } } else { hwp_shrinks(orig, out)? };
+    let rank = |s: &Shrink| ["header", "part", "unreadable", "outline", "text"].iter().position(|w| *w == s.what).unwrap_or(5);
+    c.shrinks.sort_by_key(rank);
+    Ok(c)
+}
+
+// ── HWPX ─────────────────────────────────────────────────────────────────────────────
+
+/// 표의 라벨 용지 설정의 한컴 기본값(업스트림 samples 29건 모두 이 값)
+const LABEL_DEFAULT: [(&str, &str); 11] = [
+    ("topmargin", "3826"),
+    ("leftmargin", "1048"),
+    ("boxwidth", "28346"),
+    ("boxlength", "8475"),
+    ("boxmarginhor", "708"),
+    ("boxmarginver", "0"),
+    ("labelcols", "2"),
+    ("labelrows", "9"),
+    ("landscape", "WIDELY"),
+    ("pagewidth", "59528"),
+    ("pageheight", "84188"),
+];
+
+const HWPML: &str = "http://www.hancom.co.kr/hwpml/";
+
+/// zip 조각 이름 → 내용(디렉터리 항목은 뺀다).
+fn zip_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("zip 을 열지 못함: {e}"))?;
+    let mut parts = BTreeMap::new();
+    for i in 0..zip.len() {
+        let mut f = zip.by_index(i).map_err(|e| format!("zip 항목 {i}: {e}"))?;
+        if f.is_dir() {
+            continue;
+        }
+        let name = f.name().map_err(|e| format!("zip 항목 {i} 이름: {e}"))?.to_string();
+        let mut data = Vec::new();
+        f.read_to_end(&mut data).map_err(|e| format!("zip 항목 {name}: {e}"))?;
+        parts.insert(name, data);
+    }
+    Ok(parts)
+}
+
+fn is_xml_part(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [".xml", ".hpf", ".rdf"].iter().any(|ext| lower.ends_with(ext))
+}
+
+fn parse_xml(data: &[u8]) -> Option<roxmltree::Document<'_>> {
+    let text = std::str::from_utf8(data).ok()?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    roxmltree::Document::parse_with_options(text, opts).ok()
+}
+
+fn is_hwpml(ns: &str) -> bool {
+    ns.starts_with(HWPML)
+}
+
+/// 개요 8~10 수준의 `switch` 인가: 문단 모양 바로 아래, metatag 판의 `case` 에 `heading` 이 든 것.
+fn is_outline_switch(node: roxmltree::Node) -> bool {
+    node.tag_name().name() == "switch"
+        && node.parent_element().is_some_and(|p| p.tag_name().name() == "paraPr")
+        && node.children().any(|c| {
+            c.tag_name().name() == "case"
+                && c.attributes().any(|a| a.name() == "required-namespace" && a.value().ends_with("/metatag"))
+                && c.children().any(|h| h.tag_name().name() == "heading")
+        })
+}
+
+/// 개요 `switch` 를 가진 문단 모양 id 들
+fn outline_switch_ids(doc: &roxmltree::Document) -> BTreeSet<String> {
+    doc.descendants()
+        .filter(|n| n.is_element() && is_outline_switch(*n))
+        .filter_map(|n| n.parent_element()?.attribute("id").map(str::to_string))
+        .collect()
+}
+
+/// 허용 목록(모듈 머리 표)에 맞는 요소인가 — 맞으면 그 아래까지 세지 않는다. 개요 `switch` 는 따로 다룬다([`hwpx_shrinks`]).
+fn allowed(node: roxmltree::Node) -> bool {
+    let tag = node.tag_name();
+    if !is_hwpml(tag.namespace().unwrap_or("")) {
+        return false;
+    }
+    let attr = |k: &str| node.attribute(k);
+    match tag.name() {
+        "shadow" | "diagonal" => attr("type") == Some("NONE"),
+        // 채우기 없음: 자식이 없거나 자식이 모두 허용 목록(면 색 없음)이다
+        "fillBrush" => node.children().filter(|c| c.is_element()).all(allowed),
+        "winBrush" => attr("faceColor") == Some("none"),
+        "presentation" => attr("effect") == Some("none") && attr("autoshow") == Some("0"),
+        "label" => LABEL_DEFAULT.iter().all(|(k, v)| attr(k) == Some(*v)),
+        "linesegarray" => true,
+        _ => false,
+    }
+}
+
+/// 요소 수: (이름공간 — hwpml 은 하나로, 이름) → (보일 이름, 수). 글자 토막 `t` 는 `("", "#보일 이름")` 아래 글자 합.
+fn element_counts(doc: &roxmltree::Document) -> BTreeMap<(String, String), (String, usize)> {
+    let mut m: BTreeMap<(String, String), (String, usize)> = BTreeMap::new();
+    let mut stack = vec![doc.root_element()];
+    while let Some(node) = stack.pop() {
+        if allowed(node) || is_outline_switch(node) {
+            continue;
+        }
+        stack.extend(node.children().filter(|c| c.is_element()));
+        let tag = node.tag_name();
+        let ns = tag.namespace().unwrap_or("");
+        let local = tag.name();
+        let shown = match node.lookup_prefix(ns).filter(|p| !p.is_empty()) {
+            Some(prefix) => format!("{prefix}:{local}"),
+            None if ns.is_empty() => local.to_string(),
+            None => format!("{{{ns}}}{local}"),
+        };
+        let family = if is_hwpml(ns) { HWPML.to_string() } else { ns.to_string() };
+        if local == "t" && is_hwpml(ns) && ns.ends_with("/paragraph") {
+            let chars: usize = node.children().filter(|c| c.is_text()).map(|c| c.text().unwrap_or("").chars().count()).sum();
+            m.entry((String::new(), format!("#{shown}"))).or_insert_with(|| (shown, 0)).1 += chars;
+            continue;
+        }
+        m.entry((family, local.to_string())).or_insert_with(|| (shown, 0)).1 += 1;
+    }
+    m
+}
+
+fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Vec<Shrink>, String> {
+    let a = zip_parts(orig).map_err(|e| format!("원본: {e}"))?;
+    let b = zip_parts(out).map_err(|e| format!("저장본: {e}"))?;
+    let mut found = Vec::new();
+    // 개요 8~10 수준: 저장본에 같은 꼴이 남지 않은 문단 모양 중, 원본 문단이 쓰는 것
+    let switch_ids = |parts: &BTreeMap<String, Vec<u8>>| {
+        parts.iter().filter(|(n, _)| n.ends_with("header.xml")).filter_map(|(_, d)| parse_xml(d)).flat_map(|d| outline_switch_ids(&d)).collect::<BTreeSet<_>>()
+    };
+    let dropped: BTreeSet<String> = switch_ids(&a).difference(&switch_ids(&b)).cloned().collect();
+    if !dropped.is_empty() {
+        let mut used = BTreeSet::new();
+        for (name, data) in a.iter().filter(|(n, _)| is_xml_part(n) && !n.ends_with("header.xml")) {
+            let _ = name;
+            let Some(doc) = parse_xml(data) else { continue };
+            for p in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "p") {
+                if let Some(id) = p.attribute("paraPrIDRef").filter(|id| dropped.contains(*id)) {
+                    used.insert(id.to_string());
+                }
+            }
+        }
+        if !used.is_empty() {
+            found.push(Shrink::new("outline", "Contents/header.xml", "개요 8~10", used.len(), 0));
+        }
+    }
+    for (name, data) in a.iter().filter(|(n, _)| !n.starts_with(RHWP_PART_PREFIX)) {
+        let Some(saved) = b.get(name) else {
+            found.push(Shrink::new("part", name, "", 1, 0));
+            continue;
+        };
+        if !is_xml_part(name) {
+            continue;
+        }
+        let Some(before) = parse_xml(data).map(|d| element_counts(&d)) else { continue };
+        let Some(after) = parse_xml(saved).map(|d| element_counts(&d)) else {
+            found.push(Shrink::new("unreadable", name, "", 1, 0));
+            continue;
+        };
+        for (key, (shown, n)) in &before {
+            let have = after.get(key).map_or(0, |(_, n)| *n);
+            if *n > have {
+                let what = if key.0.is_empty() && key.1.starts_with('#') { "text" } else { "element" };
+                found.push(Shrink::new(what, name, shown, *n, have));
+            }
+        }
+    }
+    Ok(found)
+}
+
+// ── HWP ──────────────────────────────────────────────────────────────────────────────
+
+/// FileHeader 속성(오프셋 36) 비트 이름 — HWP 5.0 형식 문서 표 2. 0(압축)은 저장 방식이라 보지 않는다.
+const HEADER_BITS: [&str; 15] = [
+    "압축",
+    "암호",
+    "배포용(복사·인쇄 제한)",
+    "스크립트",
+    "DRM",
+    "XML 템플릿",
+    "문서 이력",
+    "전자 서명",
+    "공인 인증서 암호",
+    "전자 서명 예비",
+    "공인 인증서 DRM",
+    "CCL",
+    "모바일 최적화",
+    "개인 정보 보안",
+    "변경 추적",
+];
+/// FileHeader 라이선스(오프셋 40) 비트 이름
+const LICENSE_BITS: [&str; 3] = ["CCL·공공누리", "복제 제한", "동일 조건 복제 허가"];
+/// 허용: 미리보기 스트림(저장할 때 다시 만든다)
+const ALLOWED_STREAMS: [&str; 2] = ["/PrvImage", "/PrvText"];
+/// 허용: rhwp 자신의 곁 자료(왕복 보존용 — 원본 문서의 내용이 아니다). HWP 스트림 이름·HWPX 조각 이름의 머리
+const RHWP_STREAM_PREFIX: &str = "Rhwp";
+const RHWP_PART_PREFIX: &str = "META-INF/rhwp-";
+
+fn allowed_stream(path: &str) -> bool {
+    ALLOWED_STREAMS.contains(&path) || path.trim_start_matches('/').starts_with(RHWP_STREAM_PREFIX)
+}
+
+/// 엄격한 읽기(cfb 상자) 또는 rhwp 의 관대한 읽기
+enum Cfb {
+    Strict(crate::parser::cfb_reader::CfbReader),
+    Lenient(crate::parser::cfb_reader::LenientCfbReader),
+}
+
+impl Cfb {
+    fn open(data: &[u8]) -> Result<Self, String> {
+        use crate::parser::cfb_reader::{CfbReader, LenientCfbReader};
+        match CfbReader::open(data) {
+            Ok(r) => Ok(Self::Strict(r)),
+            Err(strict) => LenientCfbReader::open(data).map(Self::Lenient).map_err(|e| format!("CFB 를 열지 못함: {strict}; 관대한 읽기도 실패: {e}")),
+        }
+    }
+
+    /// 스트림 경로("/BodyText/Section0"). 관대한 읽기는 디렉터리 트리가 깨졌을 수 있어 경로가 아니라 이름만 믿는다 — None.
+    fn streams(&self) -> Option<BTreeSet<String>> {
+        match self {
+            Self::Strict(r) => Some(r.list_streams().into_iter().collect()),
+            Self::Lenient(_) => None,
+        }
+    }
+
+    /// 스트림 이름(경로의 끝) → 수. 관대한 읽기는 디렉터리 항목의 이름에서 센다.
+    fn stream_names(&self) -> BTreeMap<String, usize> {
+        let mut m = BTreeMap::new();
+        match self {
+            Self::Strict(r) => {
+                for p in r.list_streams() {
+                    *m.entry(p.rsplit('/').next().unwrap_or(&p).to_string()).or_default() += 1;
+                }
+            }
+            Self::Lenient(r) => {
+                for (name, _, _, kind) in r.list_entries() {
+                    if *kind == 2 {
+                        *m.entry(name.clone()).or_default() += 1;
+                    }
+                }
+            }
+        }
+        m
+    }
+
+    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        match self {
+            Self::Strict(r) => r.read_stream_raw(path).ok(),
+            Self::Lenient(r) => r.read_stream(path).ok(),
+        }
+    }
+
+    fn header_words(&mut self) -> Option<(u32, u32)> {
+        let h = self.read("/FileHeader")?;
+        let word = |at: usize| h.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()));
+        Some((word(36)?, word(40).unwrap_or(0)))
+    }
+
+    /// 스트림 → 레코드 태그별 수. 압축을 풀지 못하거나(배포용 ViewText 는 암호) 레코드로 읽히지 않으면 None.
+    fn record_counts(&mut self, path: &str, compressed: bool) -> Option<BTreeMap<u16, usize>> {
+        let raw = self.read(path)?;
+        let data = if compressed { crate::parser::cfb_reader::decompress_stream(&raw).ok()? } else { raw };
+        let mut m = BTreeMap::new();
+        for r in crate::parser::record::Record::read_all(&data).ok()? {
+            *m.entry(r.tag_id).or_default() += 1;
+        }
+        Some(m)
+    }
+}
+
+/// 레코드로 읽는 스트림인가: DocInfo·BodyText/SectionN·ViewText/SectionN.
+fn is_record_stream(path: &str) -> bool {
+    path == "/DocInfo"
+        || ["/BodyText/Section", "/ViewText/Section"]
+            .iter()
+            .any(|p| path.strip_prefix(p).is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit())))
+}
+
+fn tag_name(tag: u16) -> String {
+    match crate::parser::tags::tag_name(tag) {
+        "UNKNOWN" | "" => format!("0x{tag:03x}"),
+        n => n.to_string(),
+    }
+}
+
+fn hwp_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
+    let mut a = Cfb::open(orig).map_err(|e| format!("원본 {e}"))?;
+    let mut b = Cfb::open(out).map_err(|e| format!("저장본 {e}"))?;
+    let lenient = matches!(a, Cfb::Lenient(_));
+    let (flags_a, lic_a) = a.header_words().ok_or("원본 FileHeader 를 읽지 못함")?;
+    let (flags_b, lic_b) = b.header_words().unwrap_or((0, 0));
+    let mut found = Vec::new();
+    for (i, name) in HEADER_BITS.iter().enumerate().skip(1) {
+        if flags_a & (1 << i) != 0 && flags_b & (1 << i) == 0 {
+            found.push(Shrink::new("header", "FileHeader", name, 1, 0));
+        }
+    }
+    for (i, name) in LICENSE_BITS.iter().enumerate() {
+        if lic_a & (1 << i) != 0 && lic_b & (1 << i) == 0 {
+            found.push(Shrink::new("header", "FileHeader", name, 1, 0));
+        }
+    }
+    let streams_b = b.streams().unwrap_or_default();
+    // 원본을 관대한 읽기로 열었으면 경로를 믿을 수 없어 스트림 이름의 수로 견주고, 레코드는 저장본의 경로로 원본에서 찾아 본다
+    let paths: Vec<String> = match a.streams() {
+        Some(paths) => paths.into_iter().collect(),
+        None => {
+            let (na, nb) = (a.stream_names(), b.stream_names());
+            for (name, n) in &na {
+                let have = nb.get(name).copied().unwrap_or(0);
+                if *n > have && !allowed_stream(&format!("/{name}")) {
+                    found.push(Shrink::new("part", &format!("/…/{name}"), "", *n, have));
+                }
+            }
+            streams_b.iter().filter(|p| is_record_stream(p)).cloned().collect()
+        }
+    };
+    for path in paths {
+        if allowed_stream(&path) {
+            continue;
+        }
+        if !streams_b.contains(&path) {
+            found.push(Shrink::new("part", &path, "", 1, 0));
+            continue;
+        }
+        if !is_record_stream(&path) {
+            continue;
+        }
+        let Some(before) = a.record_counts(&path, flags_a & 1 != 0) else { continue };
+        let Some(after) = b.record_counts(&path, flags_b & 1 != 0) else {
+            found.push(Shrink::new("unreadable", &path, "", 1, 0));
+            continue;
+        };
+        for (tag, n) in &before {
+            let have = after.get(tag).copied().unwrap_or(0);
+            if *n > have {
+                found.push(Shrink::new("record", &path, &tag_name(*tag), *n, have));
+            }
+        }
+    }
+    Ok(Compared { shrinks: found, lenient })
+}
+
+#[cfg(test)]
+#[path = "source_check_tests.rs"]
+mod source_check_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 저장소 밖 전수 측정: `COLLAB_SOURCE_SURVEY=<결과 JSONL>` 이면 업스트림 samples(또는 `COLLAB_SOURCE_SURVEY_DIR`)마다
+    /// 원본 대조 결과(허용 목록을 뺀 것, [`crate::collab::CollabCore::source_check`])를 한 줄씩 쓴다. 문서 내용은 쓰지 않는다
+    /// (파일 이름·조각 이름·요소 이름·수).
+    #[test]
+    #[ignore]
+    fn survey_upstream_samples() {
+        let Ok(out_path) = std::env::var("COLLAB_SOURCE_SURVEY") else { return };
+        let root = std::env::var("COLLAB_SOURCE_SURVEY_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples"));
+        let mut files = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("hwp") || x.eq_ignore_ascii_case("hwpx")) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        // 공동편집 WASM 과 같게(8단계 E2-b (2′))
+        let prev = crate::collab::set_managed_line_cache_off(true);
+        let mut lines = Vec::new();
+        for p in files {
+            let rel = p.strip_prefix(&root).unwrap().to_string_lossy().to_string();
+            let bytes = std::fs::read(&p).unwrap();
+            let t0 = std::time::Instant::now();
+            let r = std::panic::catch_unwind(|| -> Result<Value, String> {
+                let core = crate::document_core::DocumentCore::from_bytes(&bytes).map_err(|e| format!("open: {e}"))?;
+                let c = crate::collab::CollabCore::new(core);
+                c.source_check(&bytes).map_err(|e| format!("check: {e}"))
+            });
+            let ms = t0.elapsed().as_millis();
+            let line = match r {
+                Ok(Ok(v)) => serde_json::json!({ "file": rel, "bytes": bytes.len(), "ms": ms, "result": v }),
+                Ok(Err(e)) => serde_json::json!({ "file": rel, "bytes": bytes.len(), "error": e }),
+                Err(_) => serde_json::json!({ "file": rel, "bytes": bytes.len(), "error": "panic" }),
+            };
+            lines.push(line.to_string());
+        }
+        crate::collab::set_managed_line_cache_off(prev);
+        std::fs::write(out_path, lines.join("\n") + "\n").unwrap();
+    }
+
+    use serde_json::Value;
+}

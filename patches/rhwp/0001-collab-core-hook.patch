@@ -61,14 +61,14 @@ index dd3e6cc5..6ef30634 100644
              .hwp5_stored_pagination_layout()
              && self
 diff --git a/src/document_core/commands/text_editing.rs b/src/document_core/commands/text_editing.rs
-index a11a5300..c12295ca 100644
+index a11a5300..bb2a1737 100644
 --- a/src/document_core/commands/text_editing.rs
 +++ b/src/document_core/commands/text_editing.rs
 @@ -4068,6 +4068,12 @@ impl DocumentCore {
                  // 변경 문단만 재구성
                  self.recompose_paragraph(section_idx, start_para);
              } else {
-+                // cc-rhwp 패치(0001, 업스트림 이슈 #____ — 올린 뒤 채움): 뒤 문단의 저장 첫 줄은 **끝 문단** 의 끝 기준이다. 병합
++                // cc-rhwp 패치(0001, 업스트림 이슈 #9593): 뒤 문단의 저장 첫 줄은 **끝 문단** 의 끝 기준이다. 병합
 +                // (`merge_from`)은 끝 문단의 줄을 들고 오지 않아, 아래의 "reflow 이전 저장 흐름 end" 는 시작 문단의 end 가 된다 —
 +                // 뒤 문단이 위아래 배치 개체를 가지면 #8440 점유에 지운 문단 높이가 더해져 표가 올라오지 않는다. 그래서 지우기 전에
 +                // 끝 문단의 end 를 떠 둔다(줄이 없으면 업스트림 값). 이 줄이 빠지면 깨지는 시험: collab-core

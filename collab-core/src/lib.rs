@@ -39,6 +39,8 @@ mod confine;
 mod rewrite_raw;
 // 8단계 E2-b 뒤: 범위 확인의 범위 밖 문단을 정본 E 에서 받는다(남은 거절 46건)
 mod range_adopt;
+// 9단계 P1: 방 열 때 올린 원본과 첫 저장을 구조 단위로 견준다
+mod source_check;
 
 #[cfg(feature = "wasm-api")]
 #[path = "wasm.rs"]
@@ -1408,9 +1410,59 @@ impl CollabCore {
     /// 모델 안의 날 바이트 자리(개체 `ctrl_data_records` 등 — 편집해도 남는다)는 모델의 일부로 둔다. HWPX 저장기는 원본
     /// 캐시 없이 늘 모델(과 원문 조각)에서 쓰므로 그대로 저장한다.
     pub fn roundtrip_check(&self) -> Result<Value, HwpError> {
+        self.roundtrip_check_with_source(None)
+    }
+
+    /// 9단계 P1(docs/collab-stage9.md): 올린 원본(`source`, 이 문서를 연 바이트)과 이 문서의 첫 저장(같은 형식)을 구조 단위로
+    /// 견준다([`source_check`] — 조각·요소·글자, 스트림·레코드·머리 비트, 허용 목록은 그 모듈 머리). 이 문서는 바꾸지 않는다.
+    /// 결과 `{entry, skipped?, reason?, weak?}` — `entry` 는 줄어든 것이 없으면 null, 있으면 왕복 점검 `lost` 에 더할
+    /// `{kind:"source", count: 줄어든 항목 수, detail: 앞의 몇 개}`. 견주지 못했으면 `skipped`: `"format"`(원본과 첫 저장의 형식이
+    /// 다름 — HWP3·HWPML 은 HWP5 로 저장한다) · `"unreadable"`(원본 zip·CFB 를 읽지 못함, `reason`). `weak: "lenient-cfb"` 는
+    /// 원본 CFB 가 엄격한 읽기로 열리지 않아 rhwp 처럼 관대한 읽기로 견줬다는 것(스트림 경로를 이름으로 되찾는다).
+    pub fn source_check(&self, source: &[u8]) -> Result<Value, HwpError> {
+        let first = self.roundtrip_export(&self.inner)?;
+        Ok(self.source_compare(source, &first))
+    }
+
+    /// 9단계 P1: 배포용(복사·인쇄 제한) HWP 문서인가(FileHeader 배포용 비트). rhwp 는 저장할 때 이 보호를 풀어 일반 문서로 쓴다.
+    pub fn is_distribution(&self) -> bool {
+        self.inner.document.header.distribution
+    }
+
+    fn source_compare(&self, source: &[u8], first: &[u8]) -> Value {
+        use crate::parser::FileFormat;
+        let hwpx = self.roundtrip_hwpx();
+        let same = matches!(
+            (crate::parser::detect_format(source), self.inner.source_format),
+            (FileFormat::Hwpx, FileFormat::Hwpx) | (FileFormat::Hwp, FileFormat::Hwp)
+        );
+        if !same {
+            return json!({ "entry": null, "skipped": "format" });
+        }
+        match source_check::compare(source, first, hwpx) {
+            Err(reason) => json!({ "entry": null, "skipped": "unreadable", "reason": reason }),
+            Ok(c) => {
+                let entry = if c.shrinks.is_empty() {
+                    Value::Null
+                } else {
+                    json!({ "kind": "source", "count": c.shrinks.len(), "detail": summarize(c.shrinks.iter().map(|s| s.label()), 4) })
+                };
+                let mut v = json!({ "entry": entry });
+                if c.lenient {
+                    v["weak"] = json!("lenient-cfb");
+                }
+                v
+            }
+        }
+    }
+
+    /// [`Self::roundtrip_check`] 에 원본 대조([`Self::source_check`])를 더한다(`source` 가 있을 때). 원본 대조의 잃음은 `lost` 에
+    /// `kind: "source"` 로 들고, 견주지 못했으면 결과에 `sourceSkipped`(+`sourceReason`), 약하게 견줬으면 `sourceWeak` 를 단다.
+    pub fn roundtrip_check_with_source(&self, source: Option<&[u8]>) -> Result<Value, HwpError> {
         use crate::diagnostics::hwp5_roundtrip_batch::{bindata_fingerprint, cfb_structure_ok, multiset_lost, nested_ole_clsid_fingerprint};
         let hwpx = self.roundtrip_hwpx();
         let orig = self.roundtrip_export(&self.inner)?;
+        let source_result = source.map(|s| self.source_compare(s, &orig));
         let mut tmp = DocumentCore::from_bytes(&orig)?;
         let before = tmp.document.clone();
         if !hwpx {
@@ -1462,7 +1514,23 @@ impl CollabCore {
                 push("cfb", 1, problems);
             }
         }
-        let result = json!({ "ok": lost.is_empty(), "lost": lost, "irDiff": ir_diff });
+        let mut extra = serde_json::Map::new();
+        if let Some(src) = &source_result {
+            if !src["entry"].is_null() {
+                lost.insert(0, src["entry"].clone());
+            }
+            if let Some(why) = src.get("skipped") {
+                extra.insert("sourceSkipped".into(), why.clone());
+                if let Some(reason) = src.get("reason") {
+                    extra.insert("sourceReason".into(), reason.clone());
+                }
+            }
+            if let Some(weak) = src.get("weak") {
+                extra.insert("sourceWeak".into(), weak.clone());
+            }
+        }
+        let mut result = json!({ "ok": lost.is_empty(), "lost": lost, "irDiff": ir_diff });
+        result.as_object_mut().expect("객체").extend(extra);
         // 7단계 B: 이어 부르는 배치 점검이 쓴다 — 원본 쪽은 캐시를 버린 문서지만 조판은 모델만 본다(렌더러는 원본 바이트
         // 캐시를 읽지 않는다)
         *self.roundtrip_docs.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(RoundtripDocs { orig, a: tmp, b: after_core });

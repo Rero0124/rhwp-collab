@@ -92,7 +92,7 @@
   const STORE_KEY = 'collab-create-token';
   // 6단계 S2 왕복 점검 문구 — collab-client/src/session/roundtrip.ts 와 같은 규칙(바꾸면 함께 바꾼다)
   // kind: collab-core roundtrip_check 가 알려 주는 종류. ir 의 count 는 차이 수(곳)
-  const KIND_LABELS = { ir: '내용 차이', record: 'rhwp 가 모르는 레코드', bindata: '그림·첨부 데이터', 'ole-clsid': 'OLE 개체', cfb: '파일 구조', package: '파일 구조', layout: '조판(쪽·위치)' };
+  const KIND_LABELS = { ir: '내용 차이', record: 'rhwp 가 모르는 레코드', bindata: '그림·첨부 데이터', 'ole-clsid': 'OLE 개체', cfb: '파일 구조', package: '파일 구조', layout: '조판(쪽·위치)', source: '저장하면 사라지는 부분' };
   const UNIT = { ir: '곳', layout: '쪽' };
   const lostText = (rt) => {
     const parts = (rt?.lost ?? []).map((l) => `${KIND_LABELS[l.kind] ?? l.kind} ${l.count}${UNIT[l.kind] ?? '개'}`);
@@ -105,18 +105,24 @@
   // 7단계 B: 내용 손실과 배치(layout)는 문장을 나눈다 — 둘 다 있으면 두 문장. 배치만 못 했으면(layoutUnknown) 덧붙인다
   const layoutText = (l) => `rhwp 가 이 문서를 다시 쓰면 일부 쪽의 배치(줄 높이·위치)가 달라질 수 있습니다(${l.pages && l.pages[0] !== l.pages[1] ? `쪽 수 ${l.pages[0]} → ${l.pages[1]}` : l.worstPage ? `${l.worstPage}쪽${l.count > 1 ? ' 등' : ''}` : `${l.count}쪽`})`;
   const layoutUnknownNote = (rt) => (rt.layoutUnknown ? ` (조판 점검 못 함: ${UNKNOWN_REASON[rt.layoutUnknown] ?? rt.layoutUnknown})` : '');
+  // 9단계 P1: 원본 대조(source)는 편집하지 않아도 저장하면 사라지는 것 — 문장을 따로. 못 했거나 일부만 했으면 덧붙인다(format 은 알리지 않음)
+  const sourceText = (l) => `rhwp 로 저장하면 편집하지 않아도 이 문서의 일부가 사라집니다(${l.detail ? `${l.detail}${l.count > 1 ? ` — ${l.count}곳` : ''}` : `${l.count}곳`})`;
+  const SOURCE_NOTE = { encrypted: '원래 암호 문서라 올린 원본과는 견주지 못함', unreadable: '올린 원본의 파일 구조를 읽지 못해 견주지 못함', unsupported: '이 서버는 올린 원본과 견주지 않음', 'lenient-cfb': '올린 원본의 파일 구조가 망가져 일부만 견줌' };
+  const sourceNote = (rt) => { const why = rt.sourceSkipped && rt.sourceSkipped !== 'format' ? rt.sourceSkipped : rt.sourceWeak; return why ? ` (${SOURCE_NOTE[why] ?? why})` : ''; };
   const warnText = (rt) => {
     const layout = (rt.lost ?? []).find((l) => l.kind === 'layout');
-    const lost = lostText({ ...rt, lost: (rt.lost ?? []).filter((l) => l.kind !== 'layout') });
+    const source = (rt.lost ?? []).find((l) => l.kind === 'source');
+    const lost = lostText({ ...rt, lost: (rt.lost ?? []).filter((l) => l.kind !== 'layout' && l.kind !== 'source') });
     const sentences = [];
-    if (lost || !layout) sentences.push(`이 문서에는 rhwp 가 다 다루지 못하는 부분이 있습니다${lost ? `: ${lost}` : ''}. 이 부분이 있는 쪽을 편집하면 사라질 수 있습니다`);
+    if (source) sentences.push(sourceText(source));
+    if (lost || (!layout && !source)) sentences.push(`이 문서에는 rhwp 가 다 다루지 못하는 부분이 있습니다${lost ? `: ${lost}` : ''}. 이 부분이 있는 쪽을 편집하면 사라질 수 있습니다`);
     if (layout) sentences.push(layoutText(layout));
     return sentences.join('. ');
   };
   const roundtripText = (rt) => (rt.pending ? 'rhwp 가 이 문서를 다룰 수 있는지 점검하고 있습니다. 결과는 방에 들어가면 보입니다'
-    : rt.ok ? `rhwp 가 이 문서를 그대로 다룰 수 있습니다${layoutUnknownNote(rt)}`
+    : rt.ok ? `rhwp 가 이 문서를 그대로 다룰 수 있습니다${layoutUnknownNote(rt)}${sourceNote(rt)}`
       : rt.ok === null ? `왕복 점검 못 함(${unknownReason(rt)}) — rhwp 가 이 문서의 모든 부분을 다룰 수 있는지 확인하지 못했습니다. 이 부분이 있는 쪽을 편집하면 사라질 수 있습니다`
-        : `${warnText(rt)}${layoutUnknownNote(rt)}`);
+        : `${warnText(rt)}${layoutUnknownNote(rt)}${sourceNote(rt)}`);
   const roundtripBlockedText = (rt) => (rt?.ok === null ? `왕복 점검을 끝내지 못해(${unknownReason(rt)}) 방을 만들지 않았습니다`
     : `rhwp 가 이 문서의 일부를 다루지 못해 방을 만들지 않았습니다${lostText(rt) ? `: ${lostText(rt)}` : ''}`);
   const LABELS = { edit: ['편집', '문서를 고칠 수 있습니다'], view: ['보기', '문서와 다른 사람 커서만 봅니다'], form: ['양식 입력', '누름틀과 양식 칸만 채웁니다'], comment: ['메모', '메모만 달 수 있습니다'] };
@@ -222,6 +228,11 @@
       // 서버가 문서를 여는 데 시간 제한을 넘겼다(launcher 의 TOO_SLOW_TEXT 와 같은 문구)
       if (body.error === 'too-slow') {
         status($('status'), '문서가 커서 여는 데 너무 오래 걸립니다. 공동편집으로 쓰기 어렵습니다', 'err');
+        return;
+      }
+      // 9단계 P1: 배포용 문서(서버 설정 COLLAB_ALLOW_DISTRIBUTION 이 꺼져 있음 — 기본)
+      if (body.error === 'distribution') {
+        status($('status'), '배포용 문서는 공동편집할 수 없습니다. rhwp 로 저장하면 복사·인쇄 제한이 풀립니다', 'err');
         return;
       }
       if (body.error === 'roundtrip') {

@@ -3,7 +3,9 @@
 // 같다, S3-1) — 브라우저 참여자의 digest 와 구성상 같다.
 //
 // 메시지(주 스레드 ↔ 워커): {id, op, ...} → {id, ok, ...}
-//   load   {base}     base = gzip 으로 감싼 문서(base64). 정본을 새로 연다 → {digest}
+//   load   {base, keepSource?}  base = gzip 으로 감싼 문서(base64). 정본을 새로 연다 → {digest, distribution?}
+//                     keepSource(9단계 P1, 점검 워커)면 연 바이트를 들고 있다가 roundtrip 의 원본 대조에 쓴다.
+//                     distribution: true 는 배포용(복사·인쇄 제한) HWP — rhwp 는 저장할 때 이 보호를 푼다
 //   apply  {entries, confine?}  기록 열을 적용한다. 실패하면 적용 전으로 되돌린다 → {digest} | {reason}
 //                     rhwp 가 오류 대신 패닉(WASM trap)하면 {panic: true} — 이 인스턴스는 더 믿을 수 없다(주 스레드가 버림)
 //                     confine(5단계 D4, form·comment 연결)이 있으면 적용 뒤 checkConfined 로 결과를 판정하고, 벗어나면
@@ -19,6 +21,8 @@
 //                     replaced 에 S 대신 S′ 가 간다(collabTakeAdoptedState)
 //   roundtrip {}      6단계 S2: 모든 부분을 모델에서 다시 쓴 결과를 원본과 견준다(collabRoundtripCheck) →
 //                     {supported, result: {ok, lost: [{kind, count, detail}], irDiff}, ms}. 보조가 없으면 {supported: false}
+//                     9단계 P1: load 에 keepSource 를 줬으면 올린 원본과 첫 저장도 견준다(lost 의 kind 'source',
+//                     result.sourceSkipped·sourceWeak). 원본 대조가 없는 빌드면 result.sourceSkipped = 'unsupported'
 //   decrypt {data, password}  암호 문서(원본 바이트, base64)를 암호로 열어 결과 전송 형식(암호 없음, gzip)으로 → {data}.
 //                     정본은 건드리지 않는다(5단계 D5, COLLAB_ALLOW_ENCRYPTED 일 때만 부른다). 틀리면 {wrongPassword: true}
 //   replayAll {log}   기록 여러 묶음을 한 번에(복원·재생성 — 이미 받아 둔 기록이라 되돌림 없음, 쪽 배치는 끝에 한 번) → {digest}
@@ -186,7 +190,10 @@ function opArgsViolation(entries) {
   return null;
 }
 
-function open(base) {
+/** 9단계 P1: 점검 워커가 연 원본 바이트(load 의 keepSource) — roundtrip 의 원본 대조에 쓴다 */
+let source = null;
+
+function open(base, keepSource = false) {
   const raw = gunzipSync(Buffer.from(base, 'base64'));
   const next = new wasm.HwpDocument(raw);
   docFormat = raw[0] === 0x50 && raw[1] === 0x4b ? 'hwpx' : 'hwp';
@@ -195,6 +202,7 @@ function open(base) {
   engine?.detach();
   doc?.free();
   doc = next;
+  source = keepSource ? raw : null;
   engine = new CollabEngine({ onLocal() {}, onWarn() {} });
   engine.attach(doc);
 }
@@ -205,13 +213,13 @@ parentPort.on('message', ({ id, op, ...p }) => {
     switch (op) {
       case 'load':
         try {
-          open(p.base);
+          open(p.base, p.keepSource === true);
         } catch (e) {
           if (isTrap(e)) throw e;
           const reason = reasonOf(e);
           return reply({ ok: false, reason, ...(NEEDS_PASSWORD.test(reason) ? { encrypted: true } : {}) });
         }
-        return reply({ ok: true, digest: doc.collabDigest() });
+        return reply({ ok: true, digest: doc.collabDigest(), ...(doc.collabIsDistribution?.() === true ? { distribution: true } : {}) });
       case 'decrypt': {
         let plain;
         try {
@@ -327,8 +335,11 @@ parentPort.on('message', ({ id, op, ...p }) => {
         if (!doc) return reply({ ok: false, reason: '정본 문서가 없다' });
         if (typeof doc.collabRoundtripCheck !== 'function') return reply({ ok: true, supported: false });
         const t0 = performance.now();
-        const raw = doc.collabRoundtripCheck();
+        // 원본 대조가 있는 빌드는 collabIsDistribution 도 있다(같이 들어왔다) — 없는 빌드는 source 를 무시하므로 알린다
+        const withSource = source !== null && typeof doc.collabIsDistribution === 'function';
+        const raw = doc.collabRoundtripCheck(withSource ? source : undefined);
         const result = typeof raw === 'string' ? JSON.parse(raw) : raw;
+        if (source !== null && !withSource) result.sourceSkipped = 'unsupported';
         return reply({ ok: true, supported: true, result, ms: Math.round(performance.now() - t0) });
       }
       case 'roundtripLayout': {

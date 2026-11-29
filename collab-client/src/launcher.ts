@@ -26,6 +26,12 @@ export const LAUNCHER_COMMAND = 'ext:collab.start';
 const CREATE_TOKEN_KEY = 'collab-create-token';
 export const ENCRYPTED_TEXT = '암호 문서는 공동편집할 수 없습니다';
 export const ENCRYPTED_ALLOWED_TEXT = '원래 암호가 걸린 문서입니다. 공동편집 중에는 암호가 풀린 상태로 서버에 저장됩니다';
+/**
+ * 9단계 P1: 배포용(복사·인쇄 제한) 문서 — rhwp 는 저장할 때 이 보호를 푼다. 서버(`COLLAB_ALLOW_DISTRIBUTION`, 기본 꺼짐)가 받지
+ * 않으면 `422 {error: 'distribution'}`. 편집기에서 시작하면 올리는 바이트는 rhwp 가 이미 다시 쓴 것이라 서버가 알 수 없어,
+ * 이 대화상자가 지금 문서로 먼저 본다.
+ */
+export const DISTRIBUTION_TEXT = '배포용 문서는 공동편집할 수 없습니다. rhwp 로 저장하면 복사·인쇄 제한이 풀립니다';
 /** 6단계: 서버가 문서를 여는 데 시간 제한을 넘겼다(`422 {error: 'too-slow'}`) */
 export const TOO_SLOW_TEXT = '문서가 커서 여는 데 너무 오래 걸립니다. 공동편집으로 쓰기 어렵습니다';
 /** 업로드 페이지와 같은 이름·설명 */
@@ -37,16 +43,16 @@ export const SCOPE_LABELS: Record<string, [string, string]> = {
 };
 
 export type ServerAuth = 'none' | 'hs256' | 'url';
-export interface ServerHealth { auth: ServerAuth; encryptedAllowed: boolean }
+export interface ServerHealth { auth: ServerAuth; encryptedAllowed: boolean; distributionAllowed: boolean }
 
 /** `/healthz` 답 → 서버 정보. 공동편집 서버의 답이 아니거나 모르는 인증 방식이면 `null`. */
 export function parseHealth(body: unknown): ServerHealth | null {
   if (!body || typeof body !== 'object') return null;
-  const b = body as { ok?: unknown; auth?: unknown; encryptedAllowed?: unknown; embedOnly?: unknown };
+  const b = body as { ok?: unknown; auth?: unknown; encryptedAllowed?: unknown; distributionAllowed?: unknown; embedOnly?: unknown };
   if (b.ok !== true || (b.auth !== 'none' && b.auth !== 'hs256' && b.auth !== 'url')) return null;
   // 6단계 S3: 부품 전용 서버는 방을 바깥 시스템이 만든다 — 메뉴를 내지 않는다
   if (b.embedOnly === true) return null;
-  return { auth: b.auth, encryptedAllowed: b.encryptedAllowed === true };
+  return { auth: b.auth, encryptedAllowed: b.encryptedAllowed === true, distributionAllowed: b.distributionAllowed === true };
 }
 
 /** 같은 출처의 공동편집 서버를 조용히 확인한다(실패해도 던지지 않고 아무것도 남기지 않는다). */
@@ -133,6 +139,7 @@ export function createErrorText(status: number, body: { error?: string; reason?:
   if (status === 401) return '방을 만들 수 있는 토큰(create)이 필요합니다';
   if (status === 403) return '이 토큰으로는 방을 만들 수 없습니다(create 권한 없음)';
   if (body?.error === 'encrypted' || body?.reason === 'encrypted') return ENCRYPTED_TEXT;
+  if (body?.error === 'distribution') return DISTRIBUTION_TEXT;
   // 6단계 S2: COLLAB_ROUNDTRIP=block 서버는 rhwp 가 다 다루지 못하는 문서로 방을 만들지 않는다
   if (body?.error === 'roundtrip') return roundtripBlockedText(body.roundtrip);
   if (status === 413) return '문서가 너무 커서 방을 만들 수 없습니다';
@@ -221,6 +228,17 @@ export const collabLauncherPlugin = {
       try { protectedDoc = host.documentProtection?.()?.requiresPasswordForSave === true; } catch { protectedDoc = false; }
       if (protectedDoc && !health.encryptedAllowed) {
         body.append(el('p', { 'data-collab': 'launcher-encrypted' }, ENCRYPTED_TEXT));
+        actions.append(cancel);
+        focusInput(cancel);
+        return;
+      }
+      // 9단계 P1: 배포용 문서(보조가 없는 빌드면 모른다 — 서버가 받은 바이트로도 알 수 없다)
+      let distributionDoc = false;
+      try {
+        distributionDoc = (host.borrowDocument()?.handle as { collabIsDistribution?(): boolean } | undefined)?.collabIsDistribution?.() === true;
+      } catch { distributionDoc = false; }
+      if (distributionDoc && !health.distributionAllowed) {
+        body.append(el('p', { 'data-collab': 'launcher-distribution' }, DISTRIBUTION_TEXT));
         actions.append(cancel);
         focusInput(cancel);
         return;

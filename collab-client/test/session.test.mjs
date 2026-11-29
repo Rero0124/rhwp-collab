@@ -101,3 +101,16 @@ test('왕복 점검 문구(6단계 S2): 통과, 경고(종류 이름·개수, �
   assert.equal(isRoundtripPending({ ok: true, lost: [], irDiff: 0 }), false);
   assert.match(ROUNDTRIP_PENDING_TEXT, /방에 들어가면 보입니다/);
 });
+
+test('왕복 점검 문구(9단계 P1 원본 대조): source 는 "저장하면 편집하지 않아도 사라짐" 문장을 따로, 못 했거나 일부만 했으면 덧붙임', async () => {
+  const { roundtripText, roundtripBlockedText, ROUNDTRIP_OK_TEXT, ROUNDTRIP_SOURCE_WARNING } = await import('../src/session/index.ts');
+  const source = { kind: 'source', count: 2, detail: '조각 Contents/extra.xml; Contents/header.xml 의 hh:trackChange 2→0' };
+  assert.equal(roundtripText({ ok: false, lost: [source], irDiff: 0 }), `${ROUNDTRIP_SOURCE_WARNING}(조각 Contents/extra.xml; Contents/header.xml 의 hh:trackChange 2→0 — 2곳)`);
+  assert.equal(roundtripText({ ok: false, lost: [{ ...source, count: 1, detail: '조각 Contents/extra.xml' }, { kind: 'record', count: 1 }], irDiff: 0 }),
+    `${ROUNDTRIP_SOURCE_WARNING}(조각 Contents/extra.xml). 이 문서에는 rhwp 가 다 다루지 못하는 부분이 있습니다: rhwp 가 모르는 레코드 1개. 이 부분이 있는 쪽을 편집하면 사라질 수 있습니다`);
+  assert.equal(roundtripBlockedText({ ok: false, lost: [source], irDiff: 0 }), 'rhwp 가 이 문서의 일부를 다루지 못해 방을 만들지 않았습니다: 저장하면 사라지는 부분 2개');
+  // 견주지 못함·일부만: 형식이 다른 것(HWP3·HWPML)은 알리지 않는다
+  assert.equal(roundtripText({ ok: true, lost: [], irDiff: 0, sourceSkipped: 'format' }), ROUNDTRIP_OK_TEXT);
+  assert.equal(roundtripText({ ok: true, lost: [], irDiff: 0, sourceSkipped: 'encrypted' }), `${ROUNDTRIP_OK_TEXT} (원래 암호 문서라 올린 원본과는 견주지 못함)`);
+  assert.equal(roundtripText({ ok: false, lost: [source], irDiff: 0, sourceWeak: 'lenient-cfb' }), `${ROUNDTRIP_SOURCE_WARNING}(조각 Contents/extra.xml; Contents/header.xml 의 hh:trackChange 2→0 — 2곳) (올린 원본의 파일 구조가 망가져 일부만 견줌)`);
+});

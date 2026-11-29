@@ -2,7 +2,7 @@
 // 그 스트림 마지막 섹터의 남는 자리를 쓰고 디렉터리 항목의 크기만 고친다(파일 구조를 다시 쓰지 않는다).
 // rewrite.test(6단계 S1 다시 쓰기)와 roundtrip.test(S2 왕복 점검)가 같이 쓴다.
 import assert from 'node:assert/strict';
-import { inflateRawSync, deflateRawSync } from 'node:zlib';
+import { inflateRawSync, deflateRawSync, crc32 } from 'node:zlib';
 
 // ── 복합 파일(CFB)·HWP 레코드 ─────────────────────────────────────────
 
@@ -98,3 +98,58 @@ export function patchRecords(hwp, fn, stream = 'Section0') {
 }
 /** 레코드 태그(rhwp src/parser/tags.rs) */
 export const TAG = { PARA_HEADER: 0x10 + 50, PARA_LINE_SEG: 0x10 + 53, CTRL_HEADER: 0x10 + 55 };
+
+// ── zip(HWPX) — 9단계 P1 원본 대조 시험 ─────────────────────────────────
+
+/** zip 항목 [이름, 바이트] 차례대로(중앙 디렉터리 기준). 압축은 deflate·stored 만 */
+export function unzipEntries(buf) {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+  let end = -1;
+  for (let i = buf.length - 22; i >= 0; i--) if (dv.getUint32(i, true) === 0x06054b50) { end = i; break; }
+  assert.ok(end >= 0, 'zip 끝 레코드');
+  const out = [];
+  let at = dv.getUint32(end + 16, true);
+  for (let k = 0, n = dv.getUint16(end + 10, true); k < n; k++) {
+    const method = dv.getUint16(at + 10, true), csize = dv.getUint32(at + 20, true), nl = dv.getUint16(at + 28, true);
+    const xl = dv.getUint16(at + 30, true), cl = dv.getUint16(at + 32, true), lo = dv.getUint32(at + 42, true);
+    const name = new TextDecoder().decode(buf.subarray(at + 46, at + 46 + nl));
+    const data = buf.subarray(lo + 30 + dv.getUint16(lo + 26, true) + dv.getUint16(lo + 28, true));
+    out.push([name, Buffer.from(method === 0 ? data.subarray(0, csize) : inflateRawSync(data.subarray(0, csize)))]);
+    at += 46 + nl + xl + cl;
+  }
+  return out;
+}
+
+/** [이름, 바이트] 들을 zip 으로(mimetype 은 무압축, 나머지 deflate, 시각 1980-01-01) */
+export function zipEntries(entries) {
+  const locals = [], centrals = [];
+  let offset = 0;
+  for (const [name, raw] of entries) {
+    const nameBuf = Buffer.from(name);
+    const data = Buffer.from(raw);
+    const stored = name === 'mimetype';
+    const body = stored ? data : deflateRawSync(data);
+    const crc = crc32(data);
+    const head = (sig, extra) => {
+      const h = Buffer.alloc(extra);
+      h.writeUInt32LE(sig, 0);
+      return h;
+    };
+    const local = head(0x04034b50, 30);
+    local.writeUInt16LE(20, 4); local.writeUInt16LE(0, 6); local.writeUInt16LE(stored ? 0 : 8, 8);
+    local.writeUInt16LE(0, 10); local.writeUInt16LE(0x21, 12); local.writeUInt32LE(crc, 14);
+    local.writeUInt32LE(body.length, 18); local.writeUInt32LE(data.length, 22); local.writeUInt16LE(nameBuf.length, 26); local.writeUInt16LE(0, 28);
+    const central = head(0x02014b50, 46);
+    central.writeUInt16LE(20, 4); central.writeUInt16LE(20, 6); central.writeUInt16LE(0, 8); central.writeUInt16LE(stored ? 0 : 8, 10);
+    central.writeUInt16LE(0, 12); central.writeUInt16LE(0x21, 14); central.writeUInt32LE(crc, 16); central.writeUInt32LE(body.length, 20);
+    central.writeUInt32LE(data.length, 24); central.writeUInt16LE(nameBuf.length, 28); central.writeUInt32LE(offset, 42);
+    locals.push(local, nameBuf, body);
+    centrals.push(central, nameBuf);
+    offset += local.length + nameBuf.length + body.length;
+  }
+  const dir = Buffer.concat(centrals);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(entries.length, 8); end.writeUInt16LE(entries.length, 10);
+  end.writeUInt32LE(dir.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, dir, end]);
+}

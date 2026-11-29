@@ -10,11 +10,12 @@ const json = (status, body, type = 'application/json') => new Response(typeof bo
 const memoryStore = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: (k) => m.delete(k), m }; };
 
 test('서버 확인: 공동편집 서버의 답(ok + 아는 인증 방식)만 받는다, 그 밖은 조용히 null', async () => {
-  assert.deepEqual(parseHealth({ ok: true, auth: 'hs256', encryptedAllowed: true }), { auth: 'hs256', encryptedAllowed: true });
-  assert.deepEqual(parseHealth({ ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false });
+  assert.deepEqual(parseHealth({ ok: true, auth: 'hs256', encryptedAllowed: true }), { auth: 'hs256', encryptedAllowed: true, distributionAllowed: false });
+  assert.deepEqual(parseHealth({ ok: true, auth: 'none', distributionAllowed: true }), { auth: 'none', encryptedAllowed: false, distributionAllowed: true });
+  assert.deepEqual(parseHealth({ ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false, distributionAllowed: false });
   for (const bad of [null, 'ok', { ok: true }, { ok: false, auth: 'none' }, { ok: true, auth: 'oauth' }]) assert.equal(parseHealth(bad), null, JSON.stringify(bad));
   const cases = [
-    [() => json(200, { ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false }],
+    [() => json(200, { ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false, distributionAllowed: false }],
     [() => json(404, 'Not Found', 'text/plain'), null],
     // 개발 서버의 SPA 대체 응답(index.html, 200)
     [() => json(200, '<!doctype html>', 'text/html'), null],

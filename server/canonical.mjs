@@ -62,7 +62,8 @@ export class Canonical {
     });
   }
 
-  load(base) { return this.call('load', { base }); }
+  /** keepSource(9단계 P1, 점검 워커): 연 바이트를 들고 있다가 roundtrip 의 원본 대조에 쓴다 */
+  load(base, { keepSource = false } = {}) { return this.call('load', { base, ...(keepSource ? { keepSource: true } : {}) }); }
   /**
    * 기록 열을 적용해 본다. confine(['form'] | ['comment'] | 둘 다)이 있으면 바뀐 곳이 그 부분뿐인지 결과로 확인하고,
    * 벗어나면 되돌린 뒤 {ok: false, forbidden: true, reason} 을 준다(5단계 D4).

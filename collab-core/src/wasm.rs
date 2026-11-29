@@ -181,10 +181,19 @@ impl HwpDocument {
     }
 
     /// 6단계 S2(서버 정본, 방을 열 때 한 번): 원본 바이트 캐시를 모두 버리고 모델에서만 쓴 결과를 지금 저장본과 견준다.
-    /// 반환 JSON 문자열 `{ok, lost: [{kind, count, detail?}], irDiff}`. 이 문서는 바꾸지 않는다.
+    /// 반환 JSON 문자열 `{ok, lost: [{kind, count, detail?}], irDiff, sourceSkipped?, sourceReason?, sourceWeak?}`. 이 문서는 바꾸지
+    /// 않는다. 9단계 P1: `source`(이 문서를 연 바이트 — 올린 원본)를 주면 원본과 첫 저장을 구조 단위로 견준 잃음을 `lost` 에
+    /// `kind: "source"` 로 더한다(`CollabCore::source_check`). 주지 않으면 지금까지와 같다.
     #[wasm_bindgen(js_name = collabRoundtripCheck)]
-    pub fn collab_roundtrip_check(&self) -> Result<String, JsValue> {
-        self.roundtrip_check().map(|v| v.to_string()).map_err(js_err)
+    pub fn collab_roundtrip_check(&self, source: Option<Vec<u8>>) -> Result<String, JsValue> {
+        self.roundtrip_check_with_source(source.as_deref()).map(|v| v.to_string()).map_err(js_err)
+    }
+
+    /// 9단계 P1: 배포용(복사·인쇄 제한) HWP 문서인가 — rhwp 는 저장할 때 이 보호를 풀어 일반 문서로 쓴다. 서버는
+    /// `COLLAB_ALLOW_DISTRIBUTION` 이 꺼져 있으면(기본) 이런 문서로 방을 만들지 않는다.
+    #[wasm_bindgen(js_name = collabIsDistribution)]
+    pub fn collab_is_distribution(&self) -> bool {
+        self.is_distribution()
     }
 
     /// 7단계 B(서버 점검 워커, 방을 열 때 한 번 — 왕복 점검 다음): 모델에서만 다시 쓴 결과의 조판(쪽 수·문단·개체 위치)이

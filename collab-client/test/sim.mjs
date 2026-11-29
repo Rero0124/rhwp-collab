@@ -24,7 +24,7 @@
 // --fields      9단계 Q12: 편집의 8% 를 누름틀·하이퍼링크 넣기·지우기로. 끝 문서마다 문서 전역 번호의 겹침을 센다(아래 --id-audit).
 // --objects     9단계 Q12: 편집의 6% 를 그림·도형 넣기·지우기로(BinData 번호·개체 instance id). 끝에서 겹침을 센다.
 // --id-audit    끝 문서(참여자마다 + 서버 기록 재생)에서 같은 필드 id·instance id·BinData 번호가 둘 이상인지, 그림이 없는 BinData 를
-//                가리키는지 센다(`collabIdAudit`). 시작 문서에 이미 있던 겹침은 빼고 센다. digest 가 같아도 겹칠 수 있어 실패와 따로 낸다.
+//                가리키는지, 짝 없는 필드 끝(앞 문단에서 시작하지 않은 고아 종료 마커)이 있는지 센다(`collabIdAudit`). 시작 문서에 이미 있던 겹침은 빼고 센다. digest 가 같아도 겹칠 수 있어 실패와 따로 낸다.
 // --memo-wide    9단계 Q10 대조군: 메모 함수의 분류표 역할(앵커·meta.at)을 떼고 돈다(고치기 전처럼 발자국 없는 구조 — 같은 구역의
 //                모든 편집과 충돌).
 // --realistic    R9 현실 조건: 시간 축 위에서 사람 속도(클라이언트마다 초당 약 5타, 서식·구조 드물게),
@@ -852,7 +852,7 @@ function finish(seed, server, clients, made, edits) {
   // 9단계 Q12: 끝 문서의 전역 번호 겹침(시작 문서에 있던 것과 같으면 새 겹침이 아니다)
   let idAudit;
   if (AUDIT) {
-    const sig = (j) => { const a = JSON.parse(j); return JSON.stringify([a.fields.dup, a.instances.dup, a.bins.dup, a.bins.dangling]); };
+    const sig = (j) => { const a = JSON.parse(j); return JSON.stringify([a.fields.dup, a.instances.dup, a.bins.dup, a.bins.dangling, a.danglingFieldEnds]); };
     const baseSig = sig(server.baseAudit());
     const docs = [...clients.map((c) => [c.id, c.doc.collabIdAudit()]), ['replay', server.replayAudit()]];
     const bad = docs.filter(([, j]) => sig(j) !== baseSig).map(([id, j]) => ({ id, audit: JSON.parse(j) }));

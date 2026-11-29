@@ -263,6 +263,12 @@ impl HwpDocument {
         super::memo_time_now().to_string()
     }
 
+    /// 9단계 Q12: 문서 전역 번호의 겹침(JSON — `CollabCore::id_audit`). 시험용.
+    #[wasm_bindgen(js_name = collabIdAudit)]
+    pub fn collab_id_audit(&self) -> String {
+        self.id_audit().to_string()
+    }
+
     /// 문서 모델의 지문(hex, 캐럿 제외).
     #[wasm_bindgen(js_name = collabDigest)]
     pub fn collab_digest(&self) -> String {

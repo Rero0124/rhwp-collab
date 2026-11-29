@@ -1023,7 +1023,7 @@ fn doc_with_stale_reply_link() -> CollabCore {
 
 #[test]
 fn new_memo_does_not_inherit_the_reply_link_of_a_memo_deleted_with_its_text() {
-    // 9단계 Q11(R5 메모 섞기에서 찾음, 업스트림 이슈 #____): 새 메모는 "가장 큰 번호 + 1" 을 받는다. 글 지우기로 사라진 메모 2·3 의
+    // 9단계 Q11(R5 메모 섞기에서 찾음, 업스트림 이슈 #9623): 새 메모는 "가장 큰 번호 + 1" 을 받는다. 글 지우기로 사라진 메모 2·3 의
     // 번호를 새 메모 둘이 다시 받으면 남은 (3, 2) 가 살아나 따로 단 메모가 답글이 되고, 저장되어 다시 읽은 문서에도 남는다. 패치
     // 0001 이 새 번호를 정한 뒤 그 번호가 든 관계를 지운다(그 번호의 메모는 아직 없으므로 죽은 관계뿐이다).
     let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);
@@ -1072,7 +1072,7 @@ fn new_memo_keeps_live_reply_links_when_memo_numbers_and_field_ids_differ() {
 
 #[test]
 fn failed_memo_removal_leaves_the_document_unchanged() {
-    // 9단계 Q11(R5 메모 섞기의 diverged 에서 찾음, 업스트림 이슈 #____): 메모 지우기는 답글부터 지우며, 하나를 지울 때 답글
+    // 9단계 Q11(R5 메모 섞기의 diverged 에서 찾음, 업스트림 이슈 #9624): 메모 지우기는 답글부터 지우며, 하나를 지울 때 답글
     // 관계를 먼저 정리한 뒤 실패할 수 있는 단계를 지난다. 덧말·하이퍼링크 따위가 있는 문단은 원시 위치를 셀 수 없어 지우기가
     // 실패하는데, 그때도 답글 관계가 이미 지워져 있었다 — 공동편집은 거절된 호출을 기록하지 않으므로 그 사람 문서만 갈라진다.
     let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);

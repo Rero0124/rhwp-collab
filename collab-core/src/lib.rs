@@ -41,6 +41,9 @@ mod rewrite_raw;
 mod range_adopt;
 // 9단계 P1: 방 열 때 올린 원본과 첫 저장을 구조 단위로 견준다
 mod source_check;
+// 9단계 Q12: 문서 전역 번호(필드 id·개체 instance id·BinData 번호)의 겹침 — 무작위 동시 편집 시험이 끝 문서를 본다
+#[path = "id_audit.rs"]
+mod id_audit;
 
 #[cfg(feature = "wasm-api")]
 #[path = "wasm.rs"]

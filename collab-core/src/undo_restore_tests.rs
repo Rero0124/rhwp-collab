@@ -321,6 +321,97 @@ fn reapply_range_refuses_when_the_memos_in_the_range_changed() {
     recipe_discard(recipe);
 }
 
+/// 본문 표들의 instance id(문단 순서)
+fn table_ids(c: &CollabCore) -> Vec<u32> {
+    use crate::model::control::Control;
+    c.document.sections[0].paragraphs.iter().flat_map(|p| &p.controls).filter_map(|x| match x {
+        Control::Table(t) => Some(t.common.instance_id),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn reapply_range_gives_new_ids_when_a_remote_object_took_the_recipe_ids() {
+    // 9단계 Q12(R5 시드 75·316): 내 미확정 표가 든 범위 state 를 되감고 원격 표 만들기 뒤에 다시 만들면, 원격 표가 그사이 내 표의
+    // 번호를 받는다(가장 작은 빈 번호). 재료를 그대로 끼우면 표 둘이 같은 instance id 로 모두에게 조용히 남았다.
+    let mut c = doc_with(4);
+    let confirmed = c.snapshot_save();
+    let rec = create_table(&mut c, 1); // 내 미확정 표
+    let r = range_of(&[rec], &cat());
+    let (lo, before, after) = (r["lo"].as_u64().unwrap() as usize, r["before"].as_u64().unwrap() as usize, r["after"].as_u64().unwrap() as usize);
+    let recipe = c.state_recipe(0, lo, after, None).unwrap();
+    let mine = table_ids(&c);
+    c.snapshot_restore(confirmed).unwrap(); // 되감기
+    create_table(&mut c, 3); // 원격: 범위 밖 문단의 표
+    assert_eq!(table_ids(&c), mine, "시험의 전제: 원격 표가 내 표의 번호를 받았다");
+    let pre = c.document.clone();
+    c.undo_reapply_range(recipe, &json!({ "section": 0, "lo": lo, "n": before })).unwrap();
+    recipe_discard(recipe);
+    let ids = table_ids(&c);
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "다시 만든 표는 새 번호를 받는다");
+    assert_eq!(c.id_audit()["instances"]["dup"], json!([]));
+    assert_eq!(compare_hint(&pre, &c.document, 0, lo, before, after), Ok(()));
+    // 안전망: 새 번호를 매기지 않았다면(겹친 채) 범위 확인이 거절한다
+    let mut dup = c.document.clone();
+    for p in &mut dup.sections[0].paragraphs[lo..lo + after] {
+        for x in &mut p.controls {
+            if let crate::model::control::Control::Table(t) = x {
+                t.common.instance_id = mine[0];
+            }
+        }
+    }
+    let err = compare_hint(&pre, &dup, 0, lo, before, after).unwrap_err();
+    assert!(err.contains("번호가 새로 겹침"), "{err}");
+    // 원래 문서에 있던 겹침은 세지 않는다
+    assert_eq!(compare_hint(&dup, &dup.clone(), 0, lo, after, after), Ok(()));
+}
+
+#[test]
+fn first_range_restore_gives_new_ids_when_the_ids_were_reused_meanwhile() {
+    // 9단계 Q12: 공동편집이 아니어도 — 되돌리기로 지운 표의 번호를 새 표가 받은 뒤 다시 하기로 그 표를 되살리면 둘이 겹쳤다
+    let mut c = doc_with(4);
+    let snap0 = c.save_snapshot_native();
+    let rec = create_table(&mut c, 1);
+    let r = range_of(&[rec], &cat());
+    let (lo, before, after) = (r["lo"].as_u64().unwrap() as usize, r["before"].as_u64().unwrap() as usize, r["after"].as_u64().unwrap() as usize);
+    let first = table_ids(&c);
+    let snap1 = c.save_snapshot_native();
+    let undo = c.undo_restore_range(snap0, &spec(0, (lo, before), (lo, after))).unwrap(); // 되돌리기: 표가 사라짐
+    recipe_discard(undo);
+    assert_eq!(table_ids(&c), Vec::<u32>::new());
+    create_table(&mut c, 3); // 다른 문단의 새 표가 그 번호를 받는다
+    assert_eq!(table_ids(&c), first, "시험의 전제: 새 표가 지운 표의 번호를 받았다");
+    let redo = c.undo_restore_range(snap1, &spec(0, (lo, after), (lo, before))).unwrap(); // 다시 하기
+    recipe_discard(redo);
+    let ids = table_ids(&c);
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "되살린 표는 새 번호를 받는다");
+    assert_eq!(c.id_audit()["instances"]["dup"], json!([]));
+}
+
+#[test]
+fn fragment_restore_gives_new_ids_when_the_ids_were_reused_meanwhile() {
+    // 9단계 Q12(R5 `--base` 시드 234·308): 표가 든 범위를 지운 뒤 그 번호를 새 표가 받았으면, 지우기 조각을 되살릴 때 겹쳤다
+    let mut c = doc_with(5);
+    create_table(&mut c, 1);
+    let first = table_ids(&c);
+    let tp = c.document.sections[0].paragraphs.iter().position(|p| p.controls.iter().any(|x| matches!(x, crate::model::control::Control::Table(_)))).unwrap();
+    let e = texts(&c).iter().position(|t| t == "p2").unwrap();
+    assert!(tp < e);
+    let (_, frag, mark) = select_delete(&mut c, 1, 1, e, 1); // p1 가운데 ~ p2 가운데: 표 문단이 함께 지워진다
+    assert_eq!(table_ids(&c), Vec::<u32>::new());
+    let last = c.document.sections[0].paragraphs.len() - 1;
+    create_table(&mut c, last); // 다른 문단의 새 표가 그 번호를 받는다
+    assert_eq!(table_ids(&c), first, "시험의 전제: 새 표가 지운 표의 번호를 받았다");
+    let recipe = c.undo_restore_fragment(frag, &spec(0, (1, e), (1, 1)), &mark).unwrap();
+    recipe_discard(recipe);
+    let ids = table_ids(&c);
+    assert_eq!(ids.len(), 2);
+    assert_ne!(ids[0], ids[1], "되살린 표는 새 번호를 받는다");
+    assert_eq!(c.id_audit()["instances"]["dup"], json!([]));
+}
+
 #[test]
 fn docinfo_precondition_allows_appends_and_blocks_changes() {
     let mut c = doc_with(3);

@@ -21,6 +21,10 @@
 //                --base upstream/rhwp/samples/multi-table-001.hwp --base-split 16 --rewrite-state --range-undo --verify-fast).
 // --memo        9단계 Q10: 편집의 8% 를 메모 일로(메모 넣기 50%·답글 20%·메모 글 고치기 15%·메모 지우기 15%). 검토자가
 //                메모를 다는 공동편집 — 요약의 취소 수(dropped)로 메모 발자국의 효과를 본다.
+// --fields      9단계 Q12: 편집의 8% 를 누름틀·하이퍼링크 넣기·지우기로. 끝 문서마다 문서 전역 번호의 겹침을 센다(아래 --id-audit).
+// --objects     9단계 Q12: 편집의 6% 를 그림·도형 넣기·지우기로(BinData 번호·개체 instance id). 끝에서 겹침을 센다.
+// --id-audit    끝 문서(참여자마다 + 서버 기록 재생)에서 같은 필드 id·instance id·BinData 번호가 둘 이상인지, 그림이 없는 BinData 를
+//                가리키는지 센다(`collabIdAudit`). 시작 문서에 이미 있던 겹침은 빼고 센다. digest 가 같아도 겹칠 수 있어 실패와 따로 낸다.
 // --memo-wide    9단계 Q10 대조군: 메모 함수의 분류표 역할(앵커·meta.at)을 떼고 돈다(고치기 전처럼 발자국 없는 구조 — 같은 구역의
 //                모든 편집과 충돌).
 // --realistic    R9 현실 조건: 시간 축 위에서 사람 속도(클라이언트마다 초당 약 5타, 서식·구조 드물게),
@@ -62,6 +66,13 @@ const REALISTIC = flag('realistic');
 /** --realistic 에서 표 만들기·붙여넣기를 빼려면 --no-struct (그 자리는 글자 입력) */
 const NO_STRUCT = flag('no-struct');
 const MEMO = flag('memo') || flag('memo-wide');
+/** 9단계 Q12: 누름틀·하이퍼링크 / 그림·도형 섞기와 끝 문서의 전역 번호 겹침 세기 */
+const FIELDS = flag('fields');
+const OBJECTS = flag('objects');
+const AUDIT = FIELDS || OBJECTS || flag('id-audit');
+/** 1×1 PNG 둘(빨강·파랑) — 내용이 다른 그림이 BinData 를 따로 갖게 */
+const PNGS = ['iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=='].map((b) => new Uint8Array(Buffer.from(b, 'base64')));
 if (flag('memo-wide')) {
   // 고치기 전 분류표(메모 함수에 역할 없음)를 흉내 낸다 — 엔진·보정이 같은 표를 본다
   for (const m of ['insertMemo', 'insertMemoByPath', 'insertMemoReply', 'removeMemo']) delete CATALOG[m].roles;
@@ -201,6 +212,64 @@ function memoEdit(r, doc, p, len) {
   return 'removeMemo';
 }
 
+/** 9단계 Q12 `--fields`: 누름틀·하이퍼링크 하나(지우기는 있는 것에서 고른다 — 본문 문단만) */
+function fieldEdit(r, doc, p, len) {
+  const k = r.next();
+  if (k < 0.4) {
+    doc.insertClickHereField(0, p, offsetIn(r, len), word(r, 2), '', `f${r.int(1000)}`, true);
+    return 'insertClickHereField';
+  }
+  const target = { section: 0, para: p, cellPath: [] };
+  if (k < 0.65) {
+    if (len < 1) return null;
+    const a = r.int(len), b = a + 1 + r.int(len - a);
+    doc.insertHyperlinkEx(JSON.stringify({ target, start: a, end: b, uri: `https://example.com/${r.int(100)}` }));
+    return 'insertHyperlinkEx';
+  }
+  // 지우기: 본문(구역 0, 칸·글상자 밖)의 것에서 고른다
+  const body = (type) => JSON.parse(doc.getFieldList()).filter((f) => f.fieldType === type && !f.cellField && f.location?.sectionIndex === 0 && !(f.location?.path?.length));
+  if (k < 0.85) {
+    const fields = body('clickhere');
+    if (fields.length === 0) return null;
+    const f = r.pick(fields);
+    doc.removeFieldAt(0, f.location.paraIndex, f.startCharIdx);
+    return 'removeFieldAt';
+  }
+  const links = body('hyperlink');
+  if (links.length === 0) return null;
+  const l = r.pick(links);
+  doc.removeHyperlinkEx(JSON.stringify({ target: { section: 0, para: l.location.paraIndex, cellPath: [] }, fieldId: l.fieldId, restoreFormatting: false }));
+  return 'removeHyperlinkEx';
+}
+
+/** 그림·도형 컨트롤 번호(본문 문단) — 속성 조회가 되는 것 */
+function controlsOf(doc, p, kind) {
+  const out = [];
+  for (let ci = 0; ci < 8; ci += 1) {
+    try { kind === 'picture' ? doc.getPictureProperties(0, p, ci) : doc.getShapeProperties(0, p, ci); out.push(ci); } catch { /* 그 종류 아님 */ }
+  }
+  return out;
+}
+
+/** 9단계 Q12 `--objects`: 그림·도형 하나(지우기는 그 문단에 있는 것에서 고른다) */
+function objectEdit(r, doc, p, len) {
+  const k = r.next();
+  if (k < 0.4) {
+    doc.insertPicture(0, p, offsetIn(r, len), '[]', r.pick(PNGS), 1500, 1500, 1, 1, 'png', '', undefined, undefined);
+    return 'insertPicture';
+  }
+  if (k < 0.65) {
+    doc.createShapeControl(JSON.stringify({ sectionIdx: 0, paraIdx: p, charOffset: offsetIn(r, len), width: 3000, height: 2000, horzOffset: 0, vertOffset: 0, treatAsChar: true, textWrap: 'Square' }));
+    return 'createShapeControl';
+  }
+  const kind = k < 0.85 ? 'picture' : 'shape';
+  const cis = controlsOf(doc, p, kind);
+  if (cis.length === 0) return null;
+  if (kind === 'picture') { doc.deletePictureControl(0, p, r.pick(cis)); return 'deletePictureControl'; }
+  doc.deleteShapeControl(0, p, r.pick(cis));
+  return 'deleteShapeControl';
+}
+
 function randomEdit(r, doc) {
   const s = survey(doc);
   const p = r.int(s.paras);
@@ -208,6 +277,8 @@ function randomEdit(r, doc) {
   const kind = r.next();
   try {
     if (MEMO && r.chance(0.08)) return memoEdit(r, doc, p, len);
+    if (FIELDS && r.chance(0.08)) return fieldEdit(r, doc, p, len);
+    if (OBJECTS && r.chance(0.06)) return objectEdit(r, doc, p, len);
     if (kind < 0.27 || (kind < 0.30 && s.tables.length === 0)) {
       doc.insertText(0, p, offsetIn(r, len), word(r));
       return 'insertText';
@@ -778,7 +849,17 @@ function finish(seed, server, clients, made, edits) {
   }
   const dropPairs = {};
   for (const c of clients) for (const [k, v] of Object.entries(c.dropPairs ?? {})) dropPairs[k] = (dropPairs[k] ?? 0) + v;
+  // 9단계 Q12: 끝 문서의 전역 번호 겹침(시작 문서에 있던 것과 같으면 새 겹침이 아니다)
+  let idAudit;
+  if (AUDIT) {
+    const sig = (j) => { const a = JSON.parse(j); return JSON.stringify([a.fields.dup, a.instances.dup, a.bins.dup, a.bins.dangling]); };
+    const baseSig = sig(server.baseAudit());
+    const docs = [...clients.map((c) => [c.id, c.doc.collabIdAudit()]), ['replay', server.replayAudit()]];
+    const bad = docs.filter(([, j]) => sig(j) !== baseSig).map(([id, j]) => ({ id, audit: JSON.parse(j) }));
+    idAudit = { dupDocs: bad.length, ...(bad.length ? { first: bad[0] } : {}) };
+  }
   const result = {
+    ...(AUDIT ? { idAudit } : {}),
     seed, ok, edits, made, seq: server.seq, dropPairs,
     dropped: clients.reduce((n, c) => n + c.dropped, 0), droppedByClass,
     reasons: clients.flatMap((c) => c.drops), fast,
@@ -889,7 +970,7 @@ async function runSeed(seed, base) {
 const t0 = Date.now();
 const m = await loadWasm();
 const base = (() => { const b = BASE_FILE ? fileBaseBytes(m) : MIX === 'tn' ? tableBaseBytes(m) : blankBytes(); return S3 ? normalized(m, b) : b; })();
-const total = { seeds: 0, failed: [], edits: 0, made: {}, dropped: 0, droppedByClass: {}, reasons: {}, dropPairs: {},
+const total = { seeds: 0, failed: [], idDupSeeds: [], idDupFirst: [], edits: 0, made: {}, dropped: 0, droppedByClass: {}, reasons: {}, dropPairs: {},
   fast: { fast: 0, slow: 0, fallback: 0, blocks: {}, fastMs: 0, slowMs: 0 }, mismatches: [], mismatchSeeds: [],
   s3: { generations: 0, newcomers: 0, restarts: 0, invalids: 0, catchups: 0, welcomes: 0 }, rewrite: { rewrites: 0, replacedAcks: 0 }, range: {},
   stateHints: { hinted: 0, plain: 0, reasons: {}, rangeChecks: 0, rangeRejects: 0, rangeAdopts: 0, ...(COMPARE ? { rangeMismatches: 0, rangeMismatchSeeds: [] } : {}) } };
@@ -926,6 +1007,10 @@ for (let seed = FROM; seed < FROM + SEEDS; seed += 1) {
   for (const [k, v] of Object.entries(res.made)) total.made[k] = (total.made[k] ?? 0) + v;
   for (const [k, v] of Object.entries(res.droppedByClass)) total.droppedByClass[k] = (total.droppedByClass[k] ?? 0) + v;
   for (const r of res.reasons) { const k = r.replace(/: .*$/s, (m) => m.slice(0, 60)); total.reasons[k] = (total.reasons[k] ?? 0) + 1; }
+  if (res.idAudit?.dupDocs) {
+    total.idDupSeeds.push(seed);
+    if (total.idDupFirst.length < 5) total.idDupFirst.push({ seed, ...res.idAudit.first });
+  }
   if (!res.ok) {
     total.failed.push(seed);
     console.log(`FAIL seed ${seed}: ${JSON.stringify(res)}`);
@@ -956,6 +1041,7 @@ console.log(JSON.stringify({
   },
   fastMismatches: VERIFY_FAST ? total.mismatchSeeds.length : undefined,
   fastMismatchSeeds: VERIFY_FAST ? total.mismatchSeeds.slice(0, 20) : undefined,
+  ...(AUDIT ? { idAudit: { fields: FIELDS, objects: OBJECTS, dupSeeds: total.idDupSeeds.length, dupSeedList: total.idDupSeeds.slice(0, 20), first: total.idDupFirst } } : {}),
   seconds: Math.round((Date.now() - t0) / 1000),
 }, null, 1));
 if (VERIFY_FAST && total.mismatches.length) {

@@ -58,13 +58,37 @@ const sendJson = (res, status, body, headers = {}) => {
   res.end(data);
 };
 
-const sendError = (res, error) => {
+const sendError = (res, error, headers = {}) => {
   if (error instanceof AuthError) {
-    return sendJson(res, AUTH_STATUS[error.reason] ?? 401, { error: 'unauthorized', reason: error.reason }, error.reason === 'missing' ? { 'www-authenticate': 'Bearer' } : {});
+    return sendJson(res, AUTH_STATUS[error.reason] ?? 401, { error: 'unauthorized', reason: error.reason }, { ...(error.reason === 'missing' ? { 'www-authenticate': 'Bearer' } : {}), ...headers });
   }
-  if (error instanceof HttpError) return sendJson(res, error.status, { error: error.code, message: error.message, ...error.extra });
-  return sendJson(res, 500, { error: 'internal', message: '서버 오류' });
+  if (error instanceof HttpError) return sendJson(res, error.status, { error: error.code, message: error.message, ...error.extra }, headers);
+  return sendJson(res, 500, { error: 'internal', message: '서버 오류' }, headers);
 };
+
+/** 본문을 읽지 않고 답한 뒤 이미 오고 있는 본문을 버리며 기다리는 상한(시간·바이트) */
+const LINGER_MS = 2000;
+const LINGER_BYTES = 1024 * 1024;
+/**
+ * 9단계 P5: 본문을 읽지 않고 답할 때 — `Connection: close` 로 답하고, 답을 다 보낸 뒤에는 오고 있는 본문을 잠깐(LINGER_MS·
+ * LINGER_BYTES 까지) 읽어 버리다가 끊는다. 곧바로 끊으면 받지 않은 바이트 때문에 연결이 재설정(RST)되어 클라이언트가 답을
+ * 못 읽을 수 있다. 상한이 있으므로 큰 본문을 끝까지 받지는 않는다. 이미 다 받은 요청이면 아무것도 하지 않는다.
+ */
+function closeUnread(req, res) {
+  if (req.complete) return {};
+  res.once('finish', () => {
+    const socket = req.socket;
+    const stop = () => { clearTimeout(timer); socket.destroy(); };
+    const timer = setTimeout(stop, LINGER_MS);
+    timer.unref?.();
+    let seen = 0;
+    req.on('data', (chunk) => { seen += chunk.length; if (seen > LINGER_BYTES) stop(); });
+    req.on('error', () => {});
+    socket.once('close', () => clearTimeout(timer));
+    req.resume();
+  });
+  return { connection: 'close' };
+}
 
 /** 본문을 상한까지 읽는다. 넘으면 413 — 다 읽지 않고 끊는다. */
 function readBody(req, limit) {
@@ -161,9 +185,16 @@ export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originA
     try {
       if (pathname === '/rooms') {
         if (req.method !== 'POST') return sendJson(res, 405, { error: 'method' }, { allow: 'POST' });
-        if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' });
+        if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' }, closeUnread(req, res));
+        // 9단계 P5: 본문을 읽기 전에 머리의 토큰부터 본다 — 거절하면 본문을 읽지 않고 연결을 닫는다
+        let user;
+        try {
+          user = await api.beforeCreate(req);
+        } catch (error) {
+          return sendError(res, error, closeUnread(req, res));
+        }
         const body = await readBody(req, maxBodyBytes);
-        const out = await api.createRoom(req, body);
+        const out = await api.createRoom(req, body, user);
         return sendJson(res, 201, out);
       }
       const doc = /^\/rooms\/([^/]+)\/document$/.exec(pathname);

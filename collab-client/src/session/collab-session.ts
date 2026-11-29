@@ -13,7 +13,7 @@ import { ENGINE_FINGERPRINT } from '../engine/catalog.ts';
 import { base64ToBytes, bytesToBase64 } from '../engine/codec.ts';
 import { AuthSession, buildHello, editLevel, type SessionUser, type TokenProvider, type UnauthorizedReason } from './auth.ts';
 import type { RoundtripResult } from './roundtrip.ts';
-import type { LogItem, ServerMessage, WelcomeMessage } from './protocol.ts';
+import type { LimitedMessage, LogItem, ServerMessage, WelcomeMessage } from './protocol.ts';
 import { leaveText, resyncCauseText } from './texts.ts';
 
 // ── 바깥에서 받는 것 ─────────────────────────────────────────────────────
@@ -23,8 +23,8 @@ export interface TransportEvents {
   open(): void;
   /** 서버 메시지 하나(JSON 문자열) — 해석은 세션이 한다 */
   message(text: string): void;
-  /** 닫힘·오류 모두, 한 번 */
-  close(): void;
+  /** 닫힘·오류 모두, 한 번. `code` 는 알면 WebSocket 닫는 코드(9단계 P5: 1009 = 메시지 상한을 넘어 서버가 끊음) */
+  close(code?: number): void;
 }
 /** 서버와의 연결 하나. 끊기면 세션이 새로 만든다(재접속마다 하나). */
 export interface Transport {
@@ -122,7 +122,9 @@ export type Notice =
   | { code: 'denied'; message: string }
   | { code: 'view-only' }
   | { code: 'encrypted-source' }
-  | { code: 'roundtrip'; result: RoundtripResult };
+  | { code: 'roundtrip'; result: RoundtripResult }
+  /** 9단계 P5: 서버의 연결 수 한도에 걸렸다(scope: user = 같은 사람, address = 같은 주소) — retryAfterMs 뒤 다시 붙는다 */
+  | { code: 'limited'; scope: 'address' | 'user'; retryAfterMs: number };
 
 export type ResyncCause =
   | { code: 'seq-gap'; expected: number; got: number; during: 'ops' | 'catchup' }
@@ -236,6 +238,22 @@ export function randomClientId(): string {
   return `${hex(8)}-${hex(4)}-4${hex(3)}-${hex(4)}-${hex(12)}`;
 }
 
+/**
+ * 9단계 P5: 문자열의 UTF-8 바이트 수(서버 메시지 상한의 잣대). 짝을 이룬 서로게이트는 4바이트, 짝 없는 서로게이트는 3바이트
+ * (TextEncoder 가 U+FFFD 로 바꾼 것과 같다 — JSON.stringify 결과에는 없다).
+ */
+export function utf8Length(s: string): number {
+  let n = 0;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    if (c < 0x80) n += 1;
+    else if (c < 0x800) n += 2;
+    else if (c >= 0xd800 && c <= 0xdbff && i + 1 < s.length && (s.charCodeAt(i + 1) & 0xfc00) === 0xdc00) { n += 4; i += 1; }
+    else n += 3;
+  }
+  return n;
+}
+
 const defer = (fn: () => void) => (typeof queueMicrotask === 'function' ? queueMicrotask(fn) : void Promise.resolve().then(fn));
 
 export class CollabSession {
@@ -262,6 +280,10 @@ export class CollabSession {
   private inflightBatch: string | null = null;
   private reconnectAttempts = 0;
   private reconnectTimer: unknown = null;
+  /** 9단계 P5: 서버가 연결 수 한도로 알린 다시 붙기까지의 시간(다음 끊김에 한 번 쓴다) */
+  private limitedRetryMs = 0;
+  /** 9단계 P5: 서버가 미룬 resync 를 다시 청하는 타이머 */
+  private resyncRetryTimer: unknown = null;
   /** 시험용: 이 시각까지 다시 붙지 않는다(끊긴 동안의 편집을 만들려고) */
   private reconnectHoldUntil = 0;
   private disconnectedAt = 0;
@@ -488,7 +510,9 @@ export class CollabSession {
     if (entries.length === 0) return;
     const batchId = `${this.clientId}:${++this.batchCounter}`;
     const payload = JSON.stringify({ type: 'ops', base: this._lastSeq, entries, batchId });
-    if (payload.length > this.maxMessageBytes) {
+    // 9단계 P5: 서버는 UTF-8 바이트로 재고 넘으면 연결을 끊는다(1009) — 보내기 전에 같은 잣대로 잰다
+    // (한 UTF-16 단위는 많아야 3바이트 — 그 안이면 세지 않는다)
+    if (payload.length * 3 > this.maxMessageBytes && utf8Length(payload) > this.maxMessageBytes) {
       // 보내지 않는다. 미확정을 버리고 서버 문서로 되돌린다(R12).
       this.notice({ code: 'too-large' });
       this.requestResync({ code: 'too-large', limit: this.maxMessageBytes, side: 'local' });
@@ -818,6 +842,7 @@ export class CollabSession {
   private async handle(msg: ServerMessage): Promise<void> {
     if (this.left || this.desynced) return;
     if (msg.type === 'unauthorized') return this.onUnauthorized(msg.reason); // 5단계 D1 — 재동기화 중이어도
+    if (msg.type === 'limited') return this.onLimited(msg); // 9단계 P5 — 재동기화 중이어도(resync 를 미룬 답)
     if (this.resyncing && msg.type !== 'welcome') return; // 재동기화 welcome 이 이 사이 항목을 포함한다
     switch (msg.type) {
       case 'welcome': return this.onWelcome(msg);
@@ -871,6 +896,28 @@ export class CollabSession {
     }
   }
 
+  /**
+   * 9단계 P5 서버 한도. connections: 안내하고, 서버가 닫으면 retryAfterMs 뒤에 다시 붙는다(미확정은 그대로 — 다시 붙으면
+   * 보낸다). resync: 서버가 재동기화를 미뤘다 — 그때 다시 청한다(재동기화 상태 그대로, 내 1분 3회 셈에는 넣지 않는다).
+   */
+  private onLimited(msg: LimitedMessage): void {
+    const wait = Number.isFinite(msg.retryAfterMs) && msg.retryAfterMs > 0 ? Math.min(msg.retryAfterMs, 10 * 60_000) : RECONNECT_MAX_MS;
+    if (msg.what === 'connections') {
+      this.limitedRetryMs = wait;
+      this.notice({ code: 'limited', scope: msg.scope === 'user' ? 'user' : 'address', retryAfterMs: wait });
+      this.log('warn', `서버 연결 수 한도(${msg.scope ?? '?'}) — ${Math.round(wait / 1000)}초 뒤 다시 연결`);
+      return;
+    }
+    if (msg.what === 'resync' && this.resyncing) {
+      this.log('info', `서버가 재동기화를 미룸 — ${Math.round(wait / 1000)}초 뒤 다시 청함`);
+      if (this.resyncRetryTimer !== null) this.clock.clearTimeout(this.resyncRetryTimer);
+      this.resyncRetryTimer = this.clock.setTimeout(() => {
+        this.resyncRetryTimer = null;
+        if (this.resyncing && !this.left && !this.desynced && this.connection === 'open') this.send({ type: 'resync' });
+      }, wait);
+    }
+  }
+
   private enqueue(msg: ServerMessage): void {
     this.queue = this.queue.then(() => this.handle(msg)).catch((error) => {
       this.requestResync({ code: 'error', error: error instanceof Error ? error.message : String(error) });
@@ -919,17 +966,25 @@ export class CollabSession {
           this.log('info', `연결 ${this.url} room=${this.room} 엔진 ${ENGINE_FINGERPRINT}${token ? ' (토큰)' : ''}${this.resuming ? ` (다시 붙음, lastSeq ${this._lastSeq})` : ''}`);
         });
       },
-      close: () => {
+      close: (code) => {
         if (conn !== this.transport) return;
         this.connection = 'closed';
         this.emit({ type: 'status' });
+        if (this.resyncRetryTimer !== null) { this.clock.clearTimeout(this.resyncRetryTimer); this.resyncRetryTimer = null; }
         if (this.closing || this.left) return;
         if (!this.disconnectedAt) this.disconnectedAt = this.clock.now();
+        // 9단계 P5: 메시지 상한을 넘어 서버가 끊었다(1009) — 같은 묶음을 다시 보내지 않게 미확정을 버리고 서버 문서로(재동기화
+        // 상태로 다시 붙으면 lastSeq 없이 hello → welcome 을 제자리 재동기화로 받는다)
+        if (code === 1009 && this.ready && !this.resyncing && !this.desynced) {
+          this.notice({ code: 'too-large' });
+          this.requestResync({ code: 'too-large', limit: this.maxMessageBytes, side: 'server' });
+        }
         // 재동기화 중에 끊겼으면 그 요청은 사라졌다 — resyncing 을 그대로 두면 다시 붙을 때 lastSeq 없이 hello 를 보내고,
         // 받은 welcome 을 제자리 재동기화로 처리한다(onWelcome).
         if (this._cursors.size > 0) { this._cursors.clear(); this.emit({ type: 'cursors' }); }
         if (this.ready) this.emit({ type: 'disconnected' });
-        const delay = Math.max(Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** this.reconnectAttempts), this.reconnectHoldUntil - this.clock.now());
+        const delay = Math.max(Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** this.reconnectAttempts), this.reconnectHoldUntil - this.clock.now(), this.limitedRetryMs);
+        this.limitedRetryMs = 0;
         this.reconnectAttempts += 1;
         this.log('info', `연결 끊김 — ${Math.round(delay)}ms 뒤 다시 연결`);
         this.reconnectTimer = this.clock.setTimeout(() => this.connect(), delay);

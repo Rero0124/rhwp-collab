@@ -200,7 +200,15 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_STATIC_DIR` | 없음 | 함께 내줄 편집기 빌드(`scripts/build-studio.sh` 의 `target/studio`) |
 | `COLLAB_DATA_DIR` | 없음 | 문서를 저장할 디렉터리. 없으면 메모리에만 두고 서버를 끄면 사라집니다 |
 | `COLLAB_CANONICAL` | 켜짐 | 서버에서 편집을 먼저 검사합니다. `0`이면 끕니다. 저장, 파일로 방 만들기, 문서 내려받기, 양식·메모 권한에 필요합니다 |
-| `COLLAB_MAX_MESSAGE_BYTES` | 64MB | 주고받을 수 있는 최대 크기. 이보다 큰 문서로는 방을 열 수 없습니다 |
+| `COLLAB_MAX_MESSAGE_BYTES` | 64MB | 주고받을 수 있는 최대 크기. 이보다 큰 문서로는 방을 열 수 없습니다. 서버는 넘는 메시지를 받는 도중에 끊습니다 |
+| `COLLAB_WS_PATH` | 없음 | 웹소켓을 받을 경로(예: `/collab`). 정하면 그 경로의 업그레이드만 받고 다른 경로는 404 입니다. 업로드 페이지와 "공동편집 시작" 메뉴가 만드는 링크에 이 경로가 실립니다 |
+| `COLLAB_TRUST_PROXY` | `0` | 앞단 프록시 수. 프록시 뒤에서는 `1` 로 둡니다. 그래야 주소마다의 한도를 프록시 주소가 아니라 사용자 주소로 셉니다(프록시가 `X-Forwarded-For` 를 덧붙여야 합니다) |
+| `COLLAB_MAX_CONNECTIONS_PER_ADDRESS` | `64` | 한 주소에서 동시에 열 수 있는 연결 수. 넘으면 그 창은 안내를 보이고 30초 뒤 다시 연결합니다. 많은 사람이 한 주소(사내 NAT 등)로 나오면 늘리세요. `0` 은 끔 |
+| `COLLAB_MAX_CONNECTIONS_PER_USER` | `16` | 한 사람(토큰의 `sub`, 이름 없는 초대 토큰은 빼고)이 동시에 들어와 있을 수 있는 연결 수. 넘으면 주소 한도와 같이 안내 뒤 30초 뒤 다시 연결합니다. `0` 은 끔 |
+| `COLLAB_CONNECT_PER_MINUTE` | `120` | 한 주소에서 1분에 새로 열 수 있는 연결 수. 넘으면 HTTP 429 로 거절합니다(편집기는 보통처럼 조금 뒤 다시 연결합니다). `0` 은 끔 |
+| `COLLAB_RESYNC_PER_MINUTE` | `6` | 연결 하나가 1분에 청할 수 있는 다시 받기(재동기화) 수. 넘으면 서버가 미루고 편집기는 그때 다시 청합니다. 정상 편집기는 1분 3회에서 스스로 멈춥니다. `0` 은 끔 |
+| `COLLAB_PING_INTERVAL_MS` | `30000` | 서버 핑 주기. 한 주기 동안 답이 없는 연결은 끊습니다. `0` 은 끔 |
+| `COLLAB_HELLO_TIMEOUT_MS` | `60000` | 연결한 뒤 첫 메시지(입장)를 기다리는 시간. 넘으면 닫습니다. `0` 은 끔 |
 | `COLLAB_DOC_SAVE_IDLE_MS` | `5000` | 편집이 이 시간만큼 멈추면 문서 파일을 갱신합니다 |
 | `COLLAB_GENERATION_IDLE_MS` | `600000` | 방이 이 시간만큼 비면 쌓인 기록을 문서 파일로 정리합니다 |
 
@@ -220,12 +228,15 @@ location / {
     proxy_set_header Upgrade $http_upgrade;
     proxy_set_header Connection "upgrade";
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_read_timeout 1h;
     client_max_body_size 64m;
 }
 ```
 
 프록시를 쓸 때도 서버가 루프백 주소에서만 받으면 인증 없이 뜹니다. 프록시 뒤에 둘 때는 `COLLAB_AUTH` 를 꼭 정하세요.
+주소마다의 연결 한도를 사용자 주소로 세려면 `COLLAB_TRUST_PROXY=1` 도 줍니다(위처럼 `X-Forwarded-For` 를 넘기는 프록시 하나).
+웹소켓만 다른 경로로 넘기는 프록시라면 `COLLAB_WS_PATH` 를 그 경로로 정합니다(프록시는 경로를 바꾸지 않고 넘깁니다).
 
 ### 다른 시스템에 붙이기
 

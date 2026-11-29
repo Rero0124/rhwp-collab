@@ -37,16 +37,21 @@ export const SCOPE_LABELS: Record<string, [string, string]> = {
 };
 
 export type ServerAuth = 'none' | 'hs256' | 'url';
-export interface ServerHealth { auth: ServerAuth; encryptedAllowed: boolean }
+export interface ServerHealth { auth: ServerAuth; encryptedAllowed: boolean; /** 9단계 P5: 서버가 정한 웹소켓 경로(없으면 아무 경로나) */ wsPath?: string }
 
 /** `/healthz` 답 → 서버 정보. 공동편집 서버의 답이 아니거나 모르는 인증 방식이면 `null`. */
 export function parseHealth(body: unknown): ServerHealth | null {
   if (!body || typeof body !== 'object') return null;
-  const b = body as { ok?: unknown; auth?: unknown; encryptedAllowed?: unknown; embedOnly?: unknown };
+  const b = body as { ok?: unknown; auth?: unknown; encryptedAllowed?: unknown; embedOnly?: unknown; wsPath?: unknown };
   if (b.ok !== true || (b.auth !== 'none' && b.auth !== 'hs256' && b.auth !== 'url')) return null;
   // 6단계 S3: 부품 전용 서버는 방을 바깥 시스템이 만든다 — 메뉴를 내지 않는다
   if (b.embedOnly === true) return null;
-  return { auth: b.auth, encryptedAllowed: b.encryptedAllowed === true };
+  return { auth: b.auth, encryptedAllowed: b.encryptedAllowed === true, ...(typeof b.wsPath === 'string' && b.wsPath.startsWith('/') ? { wsPath: b.wsPath } : {}) };
+}
+
+/** 9단계 P5: 같은 출처 서버가 웹소켓 경로를 정했으면 그 ws 주소(링크에 싣는다), 아니면 ''(`?collab` 빈 값 = 같은 출처 `/`) */
+export function sameOriginWs(location: { protocol: string; host: string }, wsPath: string | undefined): string {
+  return wsPath ? `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${wsPath}` : '';
 }
 
 /** 같은 출처의 공동편집 서버를 조용히 확인한다(실패해도 던지지 않고 아무것도 남기지 않는다). */
@@ -261,7 +266,7 @@ export const collabLauncherPlugin = {
       const showLinks = (created: CreatedRoom, creatorName: string | null) => {
         body.replaceChildren();
         actions.replaceChildren();
-        const links = inviteLinks(editor, created, devWs());
+        const links = inviteLinks(editor, created, devWs() || sameOriginWs(window.location, health.wsPath));
         body.append(el('p', {}, '방을 만들었습니다. 링크를 나눠 주세요.'));
         for (const l of links) {
           const row = el('div', { 'data-collab': 'launcher-link', 'data-scope': l.scope, style: 'margin:8px 0' });

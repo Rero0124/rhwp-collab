@@ -131,11 +131,14 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 ## 3. 메시지
 
 전송은 WebSocket 이다. 텍스트 프레임 하나에 JSON 객체 하나다. 서버는 아무 경로에서나 업그레이드를 받는다
-(`wss://호스트/`). 서버는 Origin 허용 목록(`COLLAB_ALLOWED_ORIGINS`)이 있으면 업그레이드의 Origin 을 확인한다. 같은
+(`wss://호스트/`). 웹소켓 경로를 정한 서버(`COLLAB_WS_PATH`, `/healthz` 의 `wsPath`)는 그 경로만 받고 다른 경로는 HTTP 404 다
+(질의 문자열은 보지 않는다). 서버는 Origin 허용 목록(`COLLAB_ALLOWED_ORIGINS`)이 있으면 업그레이드의 Origin 을 확인한다. 같은
 출처(Origin 의 호스트 = Host 헤더)와 Origin 이 없는 연결(브라우저 밖)은 통과한다. 목록 밖이면 HTTP 403 으로 업그레이드를
 거절한다(메시지 없음).
 
-메시지 상한은 `maxMessageBytes`(기본 64MB, `welcome` 이 알려 준다)다. 바이너리는 base64 로 싣는다.
+메시지 상한은 `maxMessageBytes`(기본 64MB, `welcome` 이 알려 준다)이고 **UTF-8 바이트**로 잰다. 바이너리는 base64 로 싣는다.
+서버는 상한을 넘는 메시지를 받는 도중에 끊는다(닫는 코드 1009). 그러므로 클라이언트는 보내기 전에 바이트로 재서 넘으면 보내지
+않는다(§4.2 — 한글 한 자는 3바이트라 글자 수로 재면 모자란다). 그 밖의 한도는 §3.4.
 
 ### 3.1 클라이언트 → 서버
 
@@ -144,11 +147,12 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 | `hello` | `room`, `clientId`, `name`, `engine`, `token?`, `lastSeq?`, `generation?` | 처음 보내는 메시지. 연결마다 한 번. `clientId` 는 페이지(앱 세션)마다 새 UUID, 다시 붙어도 같은 값. `lastSeq`·`generation` 은 다시 붙을 때만(§4.6) |
 | `base` | `data`, `encryptedSource?` | `welcome.base` 가 `null` 이었던 참여자(첫 참여자)만. `data` = 지금 문서를 gzip 으로 감싼 바이트(`collabExportState`)의 base64. 원래 암호 문서였으면 `encryptedSource: true`(§4.1 — `welcome.allowEncrypted` 일 때만 보낼 수 있다) |
 | `ops` | `base`, `entries`, `batchId` | 편집 묶음. `base` = 마지막으로 받은 seq. `entries` = 기록 열(§3.3). `batchId` = `clientId:순번` |
-| `resync` | — | 문서를 다시 받는다 → `welcome`(`resync: true`) |
+| `resync` | — | 문서를 다시 받는다 → `welcome`(`resync: true`). 연결마다 1분 한도가 있다(§3.4) |
 | `digest` | `seq`, `digest` | 그 seq 에서의 문서 지문(`collabDigest`) |
-| `cursor` | `seq`, `caret` | 내 캐럿(텍스트 좌표, seq 시점). 저장하지 않고 다른 참여자에게만 중계한다. 초당 20회까지 |
+| `cursor` | `seq`, `caret` | 내 캐럿(텍스트 좌표, seq 시점). 저장하지 않고 다른 참여자에게만 중계한다. 초당 20회까지. 메시지는 1KiB 까지이고, 서버는 아래 꼴의 필드만 옮겨 중계한다(넘거나 꼴이 틀리면 알리지 않고 버린다) |
 
-`caret` 은 `null`(보이지 않음 — 머리말·각주 안 등) 또는 `{section, para, offset, cell?: {control, cell, cellPara}}` 다.
+`caret` 은 `null`(보이지 않음 — 머리말·각주 안 등) 또는 `{section, para, offset, cell?: {control, cell, cellPara} | null}` 다(모두
+0 이상의 정수, `seq` 도).
 `offset` 은 `para.text` 의 유니코드 스칼라 인덱스다(개체는 자리를 차지하지 않는다, `collab-stage2.md` §3).
 
 ### 3.2 서버 → 클라이언트
@@ -163,7 +167,8 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 | `forbidden` | `what`, `reason`, `batchId?` | 권한 밖(§2.5). 연결은 둔다 |
 | `unauthorized` | `reason` | 인증 실패(§2.4). 서버가 곧 닫는다(4401) |
 | `incompatible` | `engine` | 엔진 지문이 방과 다르다. 서버가 곧 닫는다 |
-| `too-large` | `what`, `bytes`, `limit` | 메시지가 상한을 넘었다. 그 메시지는 버린다. `base` 였으면 닫는다 |
+| `too-large` | `what`, `bytes`, `limit` | 메시지가 상한을 넘었다. 그 메시지는 버린다. `base` 였으면 닫는다. **9단계 P5 앞의 서버만** 보낸다 — 지금 서버는 넘는 메시지를 받는 도중에 1009 로 끊는다(§3) |
+| `limited` | `what`, `retryAfterMs`, `scope?` | 서버 한도에 걸렸다(§3.4). `what: "connections"`(`scope`: `address` = 같은 주소, `user` = 같은 사람)면 서버가 곧 닫는다(4429) — `retryAfterMs` 뒤에 다시 붙는다. `what: "resync"` 면 그 `resync` 를 미룬 것이다(연결은 둔다) — `retryAfterMs` 뒤에 다시 청한다 |
 | `diverged` | `seq` | 그 seq 의 digest 가 정본과 다르다(정본이 없는 서버는 처음 보고와 다르면 방 전체에) |
 | `cursor` | `clientId`, `name`, `seq`, `caret` | 다른 참여자의 캐럿. `name` 은 서버가 정한 표시 이름 |
 | `cursor-leave` | `clientId` | 참여자가 나감 |
@@ -216,6 +221,29 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
   확인하고, 아니면 `invalid {reason: "range"}` 로 거절한다(§4.2). 정본을 끈 서버는 확인할 수 없으므로 `range` 를 떼고
   기록·방송한다(받는 쪽은 보통 `state` 로 다룬다). 보낸 쪽이 자기만 쓰는 필드(복원 재료 번호 등)는 보내지 않고, 서버는
   `state` 항목의 `kind`·`data`·`range` 밖의 필드를 버린다.
+
+### 3.4 한도 (9단계 P5)
+
+한 사람(한 연결·한 주소·한 계정)이 방이나 서버를 붙잡지 못하게 서버가 거는 한도다. 값은 서버 설정이고(README 설정 표),
+`0` 이면 그 한도를 끈다. 정상 클라이언트는 아래 "걸렸을 때"대로 하면 사람이 손대지 않아도 이어진다.
+
+| 한도 | 기본 | 넘으면 | 정상 클라이언트가 걸렸을 때 |
+|---|---|---|---|
+| 메시지 크기 `maxMessageBytes` | 64MB | 받는 도중에 끊음(1009) | 보내기 전에 바이트로 재므로 보내지 않는다(§4.2). 그래도 1009 로 끊기면 같은 묶음을 다시 보내지 않게 미확정을 버리고, 다시 붙을 때 `lastSeq` 없이 `hello` → `welcome` 을 제자리 재동기화로 받는다(안내 `too-large`) |
+| hello 전 메시지 크기 | 64KiB | 끊음(1009) | 해당 없음(`hello` 는 작다) |
+| hello 기다리기 `COLLAB_HELLO_TIMEOUT_MS` | 60초 | 끊음(4408) | 다시 붙는다(보통 백오프) |
+| 커서 메시지 | 1KiB, 위 꼴 | 버림(알리지 않음) | 해당 없음 |
+| `resync` `COLLAB_RESYNC_PER_MINUTE` | 연결마다 1분 6회 | `limited {what: "resync"}`(welcome 을 보내지 않음) | 클라이언트는 스스로 1분 3회에서 멈춘다(§4.5). 받으면 재동기화 상태 그대로 기다렸다가 `retryAfterMs` 뒤 다시 청한다(자기 1분 셈에는 넣지 않는다) |
+| 확정 전 묶음 | 연결마다 4개 | `error` 뒤 끊음(1008) | 해당 없음(확정을 받은 뒤 다음 묶음을 보낸다, §4.2) |
+| 주소마다 열린 연결 `COLLAB_MAX_CONNECTIONS_PER_ADDRESS` | 64 | `limited {what: "connections", scope: "address", retryAfterMs: 30000}` 뒤 끊음(4429) | 안내(`limited`)하고 `retryAfterMs` 뒤 다시 붙는다. 미확정은 그대로 두었다가 다시 붙으면 보낸다 |
+| 사람마다 들어온 연결 `COLLAB_MAX_CONNECTIONS_PER_USER` | 16 | `limited {what: "connections", scope: "user", …}` 뒤 끊음(4429) | 위와 같다. 사람 = 토큰의 `sub`(이름 없는 초대 토큰처럼 여럿이 나눠 쓰는 토큰은 사람 한도를 걸지 않는다), 인증을 끈 서버는 주소 한도만 |
+| 주소마다 새 연결 `COLLAB_CONNECT_PER_MINUTE` | 1분 120회 | 업그레이드를 HTTP 429(`Retry-After`)로 거절 | 연결 실패와 같이 백오프로 다시 붙는다(§4.6) |
+| 서버 핑 `COLLAB_PING_INTERVAL_MS` | 30초 | 한 주기 동안 퐁이 없으면 끊음 | 해당 없음(브라우저·`ws` 는 퐁을 스스로 보낸다) |
+
+- 주소는 소켓 주소다. 앞단 프록시를 믿게 하면(`COLLAB_TRUST_PROXY` = 프록시 수) `X-Forwarded-For` 의 오른쪽 끝부터 그 수만큼
+  안쪽 값을 쓴다(클라이언트가 지어 넣은 앞쪽 값은 쓰지 않는다).
+- 닫는 코드: 4429 = 한도(연결 수), 4408 = hello 시간 초과, 1009 = 메시지 크기, 1008 = 확정 전 묶음. 다른 플랫폼 클라이언트는
+  1009 를 받으면 위 "걸렸을 때"처럼 미확정을 버리고 다시 받는다(웹 클라이언트는 닫는 코드를 넘겨받을 때).
 
 ## 4. 클라이언트 동작
 
@@ -294,7 +322,7 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
     때 지금 문서 목록에서 같은 내용을 찾고(뒤에서부터 — 앞서 다시 얹은 내 기록이 만든 자리) 없으면 끝에 덧붙인 뒤, 문단의
     참조를 새 번호로 고친다. 다시 매기는 목록은 글꼴·테두리/배경·탭·글자 모양·문단 번호·글머리표·문단 모양·스타일이다.
     BinData(그림) 번호는 다시 매기지 않는다 — 밀리면 그 `state` 를 버린다. 확정 상태의 항목이 제자리에서 바뀌었어도 버린다.
-- 보내려는 메시지가 상한을 넘으면 보내지 않고 재동기화한다.
+- 보내려는 메시지가 상한을 넘으면 보내지 않고 재동기화한다. 상한은 UTF-8 바이트로 잰다(§3).
 - IME 조합 중에는 보내지도, 원격을 적용하지도 않는다(조합이 끝나면 처리).
 
 ### 4.3 원격 받기
@@ -329,7 +357,8 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 
 `{type: "resync"}` → `welcome`(`resync: true`). 기준점을 지금 문서 객체 안에서 다시 읽고(`collabLoadState`) `log` 를
 재생한다. 미확정은 버리고 안내한다("동기화를 다시 맞췄습니다. 일부 입력이 취소됐을 수 있습니다"). 재동기화가 1분에
-3번을 넘으면 멈추고 새로고침을 안내한다.
+3번을 넘으면 멈추고 새로고침을 안내한다. 서버가 `limited {what: "resync"}` 로 미루면 재동기화 상태 그대로 `retryAfterMs` 뒤에
+다시 청한다(§3.4).
 
 ### 4.6 재접속
 
@@ -343,6 +372,8 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 5. `welcome` 이면 제자리 재동기화(§4.5)와 같다. 끊긴 동안의 편집 일부가 취소됐을 수 있다고 알린다.
 6. 오래 끊기면(10분, 또는 미확정 2,000건) 다시 붙을 때 충돌로 취소되는 편집이 많을 수 있다고 미리 알린다.
 7. `reject`·`invalid`·`forbidden` 의 `batchId` 가 지금 보낸 묶음이 아니면(늦게 온 옛 묶음의 답) 무시한다.
+8. 연결 수 한도(`limited {what: "connections"}`, §3.4)로 닫히면 그 `retryAfterMs` 뒤에 다시 붙는다(한 번 — 그 뒤 끊김은 다시
+   보통 백오프). 미확정은 그대로 둔다. 메시지 크기(1009)로 닫혔으면 미확정을 버리고 재동기화 상태로 다시 붙는다.
 
 ### 4.7 인증 오류
 
@@ -401,7 +432,9 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 
 ### `POST /rooms` — 파일로 방 만들기
 
-- 권한: `create`(토큰의 `room` 은 보지 않는다). 인증을 끈 서버는 누구나.
+- 권한: `create`(토큰의 `room` 은 보지 않는다). 인증을 끈 서버는 누구나. 서버는 **본문을 읽기 전에** 머리의 토큰과 권한을
+  본다. 거절(401·403, 그 밖에 본문 없이 정할 수 있는 501·503)하면 `Connection: close` 로 답하고, 오고 있는 본문은 잠깐만
+  읽어 버리다가(2초·1MiB 까지) 연결을 끊는다.
 - 본문: HWP 또는 HWPX 파일 바이트 그대로.
 - 서버는 정본으로 열어 검사한 뒤 새 방을 만든다. 올린 바이트가 그 방의 처음 기준점(0세대 base)이다. 방 이름은 서버가
   정한다(128비트 무작위, base64url 22자).
@@ -649,7 +682,8 @@ JS 런타임이 없는 네이티브 클라이언트는 엔진을 옮기거나 �
 ### 9.1 넘기는 것
 
 - **`Transport`(연결 하나):** `TransportFactory(events) → { isOpen, send(text), close() }`. 사건은 `open()`, `message(text)`
-  (서버 메시지 하나, JSON 문자열), `close()`(닫힘·오류 모두, 한 번)이고, 만든 함수가 돌아온 뒤에 부른다. 세션은 재접속마다
+  (서버 메시지 하나, JSON 문자열), `close(code?)`(닫힘·오류 모두, 한 번. `code` 는 알면 닫는 코드 — 1009 면 세션이 미확정을
+  버리고 다시 받는다, §3.4)이고, 만든 함수가 돌아온 뒤에 부른다. 세션은 재접속마다
   새로 만들고 옛 연결의 사건은 버린다. `send` 는 열려 있지 않으면 버린다. 브라우저는 WebSocket 을 그대로 감싼다.
 - **`CollabHost`(편집기):**
 
@@ -692,7 +726,7 @@ JS 런타임이 없는 네이티브 클라이언트는 엔진을 옮기거나 �
 
 - **안내(`notice.code`):** `joined`, `resynced`, `resume-fallback`, `reconnected{received}`, `long-disconnect`,
   `dropped{count}`, `too-large`, `invalid`, `forbidden{reason}`, `denied{message}`(엔진 권한 문), `view-only`,
-  `encrypted-source`, `roundtrip{result}`.
+  `encrypted-source`, `roundtrip{result}`, `limited{scope, retryAfterMs}`(서버 연결 수 한도 — 곧 다시 붙는다).
 - **재동기화 까닭(`ResyncCause`):** `seq-gap{expected, got, during}`, `apply-failed{error, during}`, `diverged{seq}`,
   `invalid{reason}`, `forbidden{reason}`, `too-large{limit, side}`, `error{error}`, `limit{limit, last}`(1분 3회를 넘음 —
   `desynced` 에서만).

@@ -8,12 +8,18 @@
 //
 // 실패는 `AuthError(reason)` 로 던진다. reason 은 규약의 이유 코드(UNAUTHORIZED_REASONS)다.
 // room 이 null 이면 방을 확인하지 않는다(방 만들기 API — 방 이름은 서버가 정한다).
-import { createHmac, timingSafeEqual } from 'node:crypto';
+//
+// 9단계 P3: 확인 결과의 exp(초)까지만 연결을 둔다. url 방식은 연결 중에도 주기적으로 다시 묻는다(recheck). 바깥 시스템이
+// 연결을 끊는 관리 API 는 관리 키(COLLAB_ADMIN_KEY)로 부른다(adminKeyFromEnv·adminKeyMatches).
+import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { isIP } from 'node:net';
 
-/** 규약의 `unauthorized.reason` (docs/collab-protocol.md §2.4) */
-export const UNAUTHORIZED_REASONS = ['missing', 'invalid', 'expired', 'room', 'scope', 'no-room', 'unavailable'];
+/**
+ * 규약의 `unauthorized.reason` (docs/collab-protocol.md §2.4). 9단계 P3: revoked(바깥 시스템이 관리 API 로 끊음),
+ * changed(다시 물은 확인 결과의 권한·사용자가 바뀜 — 클라이언트는 곧바로 다시 붙어 새 권한으로 들어온다)
+ */
+export const UNAUTHORIZED_REASONS = ['missing', 'invalid', 'expired', 'room', 'scope', 'no-room', 'unavailable', 'revoked', 'changed'];
 /**
  * 권한(scope, 공백으로 구분한 목록 — 함께 줄 수 있다). 클레임이 없으면 edit. docs/collab-protocol.md §2.2
  *   view     문서·다른 사람 커서를 받고 자기 커서를 보낸다. 편집은 못 한다
@@ -39,7 +45,7 @@ export function editPermission(scope) {
 }
 /** exp·nbf 의 시계 오차 허용(초) */
 export const CLOCK_TOLERANCE_SEC = 30;
-/** HS256 비밀키 최소 길이(바이트) — 짧은 키는 시작을 거부한다 */
+/** HS256 비밀키 최소 길이(바이트) — 짧은 키는 시작을 거부한다. 9단계 P3 관리 키도 같다 */
 export const MIN_SECRET_BYTES = 32;
 
 export class AuthError extends Error {
@@ -77,9 +83,10 @@ export function loadRoleMap(file) {
  * roles(바깥 시스템의 역할 이름 — 배열, 또는 문자열 하나)는 권한 매핑표로 바꿔 scope 와 합친다. 표에 없는 역할은 아무 권한도
  * 주지 않는다(기본 거부). scope 도 roles 도 없으면 edit. 모르는 권한 이름은 버린다(앞으로 생길 권한을 옛 서버가 넓게
  * 해석하지 않게). 역할 이름은 결과에 남기지 않는다(기록·로그에 가지 않게 — 최종 권한만 welcome.user.scope 로 알린다).
+ * 9단계 P3: exp(초 단위 NumericDate)가 있으면 그대로 싣는다 — 서버가 그 시각에 연결을 끊는다(없으면 싣지 않는다).
  * @param {Map<string, string[]> | null} [roleMap]
  */
-export function normalizeUser({ sub, name, scope, roles } = {}, roleMap = null) {
+export function normalizeUser({ sub, name, scope, roles, exp } = {}, roleMap = null) {
   const hasScope = scope !== undefined && scope !== null;
   const hasRoles = roles !== undefined && roles !== null;
   let list = [];
@@ -92,6 +99,7 @@ export function normalizeUser({ sub, name, scope, roles } = {}, roleMap = null) 
     sub: typeof sub === 'string' && sub ? sub : null,
     name: typeof name === 'string' && name ? name : null,
     scope: [...new Set(list.filter((s) => SCOPES.includes(s)))],
+    ...(typeof exp === 'number' && Number.isFinite(exp) ? { exp } : {}),
   };
 }
 
@@ -172,6 +180,8 @@ export function hs256Auth(secret, { tolerance = CLOCK_TOLERANCE_SEC, roleMap = n
   return {
     mode: 'hs256',
     roleMap,
+    /** 9단계 P3: 연결을 끊는 시각 = exp + 이 값(확인이 통과하는 마지막 시각과 같게) */
+    tolerance,
     verify: async (token, room) => {
       const claims = verifyHs256(token, key, { tolerance });
       if (!roomAllowed(claims.room, room)) throw new AuthError('room', '토큰의 방이 다르다');
@@ -183,14 +193,18 @@ export function hs256Auth(secret, { tolerance = CLOCK_TOLERANCE_SEC, roleMap = n
 }
 
 /**
- * 바깥 시스템에 묻는다: POST url {token, room} → {ok: true, sub, name?, scope?} | {ok: false, reason}.
+ * 바깥 시스템에 묻는다: POST url {token, room} → {ok: true, sub, name?, scope?, roles?, exp?} | {ok: false, reason}.
  * 닿지 못하거나(네트워크·시간 초과·5xx) 답이 형식에 맞지 않으면 unavailable — 클라이언트는 다시 붙는다.
+ * 9단계 P3: 연결 중에도 서버가 주기적으로 다시 묻는다(recheck). 답의 exp(초)가 있으면 그 시각에 연결을 끊는다.
  */
 export function urlAuth(url, { timeoutMs = 5000, fetchImpl = globalThis.fetch, roleMap = null } = {}) {
   if (!/^https?:\/\//.test(String(url ?? ''))) throw new Error(`COLLAB_AUTH_URL 이 http(s) 주소가 아니다: ${url}`);
   return {
     mode: 'url',
     roleMap,
+    /** 9단계 P3: 연결 중에도 주기적으로 다시 묻는다(주기는 서버 설정 COLLAB_AUTH_RECHECK) */
+    recheck: true,
+    tolerance: 0,
     verify: async (token, room) => {
       if (typeof token !== 'string' || !token) throw new AuthError('missing', '토큰이 없다');
       let res;
@@ -252,6 +266,40 @@ export function authFromEnv(env = process.env, { host = '127.0.0.1', warn = cons
     return urlAuth(env.COLLAB_AUTH_URL, { roleMap });
   }
   throw new Error(`모르는 COLLAB_AUTH: ${mode} (none | hs256 | url)`);
+}
+
+// ── 9단계 P3 관리 키(서버끼리 인증) ───────────────────────────────────────
+// 바깥 시스템이 서버끼리 부르는 관리 API(/admin/…, 방 지우기 등)는 `Authorization: Bearer <관리 키>` 로 부른다. 관리 키는
+// COLLAB_ADMIN_KEY 또는 COLLAB_ADMIN_KEY_FILE(끝 줄바꿈 하나를 뗀다). 32바이트 이상이고, JWT 서명 키(COLLAB_AUTH_SECRET)와
+// 같으면 시작하지 않는다. 없으면 관리 키 길은 꺼진다.
+
+const digest256 = (value) => createHash('sha256').update(value).digest();
+
+/** 환경 변수의 관리 키 → Buffer | null. 짧거나 서명 키와 같으면 던진다(시작 거부). */
+export function adminKeyFromEnv(env = process.env) {
+  let key = env.COLLAB_ADMIN_KEY;
+  if (!key && env.COLLAB_ADMIN_KEY_FILE) key = readFileSync(env.COLLAB_ADMIN_KEY_FILE, 'utf8').replace(/\r?\n$/, '');
+  if (!key) return null;
+  const buf = Buffer.from(key, 'utf8');
+  if (buf.length < MIN_SECRET_BYTES) throw new Error(`COLLAB_ADMIN_KEY 는 ${MIN_SECRET_BYTES}바이트 이상이어야 한다 (지금 ${buf.length})`);
+  let secret = env.COLLAB_AUTH_SECRET;
+  if (!secret && env.COLLAB_AUTH_SECRET_FILE) {
+    try { secret = readFileSync(env.COLLAB_AUTH_SECRET_FILE, 'utf8').replace(/\r?\n$/, ''); } catch { secret = ''; }
+  }
+  if (secret && Buffer.from(secret, 'utf8').equals(buf)) throw new Error('COLLAB_ADMIN_KEY 가 COLLAB_AUTH_SECRET 과 같다 — 따로 정한다');
+  return buf;
+}
+
+/**
+ * `Authorization` 머리가 `Bearer <관리 키>` 인지. 다이제스트끼리 견준다(길이·내용이 시간으로 드러나지 않게).
+ * @param {string | undefined} header
+ * @param {Buffer | null} key
+ */
+export function adminKeyMatches(header, key) {
+  if (!key) return false;
+  const m = /^Bearer\s+(\S+)\s*$/i.exec(header ?? '');
+  if (!m) return false;
+  return timingSafeEqual(digest256(Buffer.from(m[1], 'utf8')), digest256(key));
 }
 
 /** "24h"·"30m"·"86400" 같은 기간 → 초. */

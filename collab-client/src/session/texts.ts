@@ -28,6 +28,9 @@ export const UNAUTHORIZED_TEXT: Record<UnauthorizedReason, string> = {
   scope: '이 링크에는 방에 들어갈 권한이 없습니다',
   'no-room': '방이 없습니다. 링크를 확인해 주세요',
   unavailable: '인증 서버에 닿지 못했습니다',
+  // 9단계 P3: 연결 중에 서버가 끊음
+  revoked: '접속 권한이 거두어져 공동편집을 마쳤습니다',
+  changed: '접속 권한이 바뀌었습니다. 다시 연결합니다',
 };
 export const FORBIDDEN_NOTICE: Record<string, string> = {
   scope: '보기 전용 링크라 편집이 반영되지 않습니다. 서버 문서로 되돌립니다',

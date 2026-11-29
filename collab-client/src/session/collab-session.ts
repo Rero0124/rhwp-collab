@@ -11,7 +11,7 @@
 import { CollabEngine, type EngineDoc, type FastStats, type ReceiveResult, type TextCaret, type Entry } from '../engine/engine.ts';
 import { ENGINE_FINGERPRINT } from '../engine/catalog.ts';
 import { base64ToBytes, bytesToBase64 } from '../engine/codec.ts';
-import { AuthSession, buildHello, editLevel, type SessionUser, type TokenProvider, type UnauthorizedReason } from './auth.ts';
+import { AuthSession, buildHello, classifyUnauthorized, editLevel, type SessionUser, type TokenProvider, type UnauthorizedReason } from './auth.ts';
 import type { RoundtripResult } from './roundtrip.ts';
 import type { LimitedMessage, LogItem, ServerMessage, WelcomeMessage } from './protocol.ts';
 import { leaveText, resyncCauseText } from './texts.ts';
@@ -282,6 +282,12 @@ export class CollabSession {
   private reconnectTimer: unknown = null;
   /** 9단계 P5: 서버가 연결 수 한도로 알린 다시 붙기까지의 시간(다음 끊김에 한 번 쓴다) */
   private limitedRetryMs = 0;
+  /**
+   * 9단계 P3: 서버가 연결 중 토큰 만료(expired)·권한 바뀜(changed)으로 닫는다 — 곧바로 다시 붙을 닫힘이라 "끊김"으로 알리지
+   * 않는다(다음 닫힘에 한 번). quietRejoin 은 그렇게 다시 붙은 따라잡기에서 받은 것이 없으면 "다시 연결" 안내를 내지 않는다.
+   */
+  private authReconnect = false;
+  private quietRejoin = false;
   /** 9단계 P5: 서버가 미룬 resync 를 다시 청하는 타이머 */
   private resyncRetryTimer: unknown = null;
   /** 시험용: 이 시각까지 다시 붙지 않는다(끊긴 동안의 편집을 만들려고) */
@@ -613,6 +619,7 @@ export class CollabSession {
 
   // ── 메시지 처리 ──
   private async onWelcome(msg: WelcomeMessage): Promise<void> {
+    this.quietRejoin = false; // 9단계 P3: 따라잡기가 아니라 welcome 이면 그 안내(재동기화 등)는 그대로 낸다
     this.onAdmitted(msg.user);
     this._encryptedSource = msg.encryptedSource === true;
     if (msg.encryptedSource) this.noticeEncrypted();
@@ -797,7 +804,9 @@ export class CollabSession {
     }
     this.reconnected();
     this.log('info', `따라잡기 seq ${msg.seq}: ${msg.log.length}건${acked ? ' (끊길 때 보낸 내 묶음 확정)' : ''}`);
-    this.notice({ code: 'reconnected', received: msg.log.length });
+    // 9단계 P3: 토큰을 바꿔 곧바로 다시 붙었고 그사이 남의 편집이 없으면(내 묶음 확정뿐) 알릴 것이 없다
+    if (!(this.quietRejoin && msg.log.length - (acked ? 1 : 0) === 0)) this.notice({ code: 'reconnected', received: msg.log.length });
+    this.quietRejoin = false;
     this.emit({ type: 'status' });
     this.flush();
     this.scheduleDigest();
@@ -830,7 +839,11 @@ export class CollabSession {
   }
   /** unauthorized: 만료면 한 번 새 토큰으로 다시 붙고(닫힘 처리의 재접속이 새 토큰을 쓴다), 아니면 멈춘다. */
   private async onUnauthorized(reason: string): Promise<void> {
+    // 9단계 P3: 닫힘보다 먼저(토큰을 기다리기 전에) 표시한다 — 서버는 이 메시지 뒤에 곧 닫는다
+    const kind = classifyUnauthorized(reason);
+    this.authReconnect = kind === 'refresh' || kind === 'rejoin';
     const decision = await this.auth.onUnauthorized(reason);
+    if (decision.action === 'give-up') this.authReconnect = false;
     if (this.left) return; // 토큰을 기다리다 이미 나갔다(부품 전용 모드의 시간 제한) — 그 안내를 덮지 않는다
     if (decision.action !== 'give-up') {
       this.log('info', `인증 ${reason} → ${decision.action === 'reconnect' ? '새 토큰으로 다시 붙음' : '다시 붙음(백오프)'}`);
@@ -982,8 +995,13 @@ export class CollabSession {
         // 재동기화 중에 끊겼으면 그 요청은 사라졌다 — resyncing 을 그대로 두면 다시 붙을 때 lastSeq 없이 hello 를 보내고,
         // 받은 welcome 을 제자리 재동기화로 처리한다(onWelcome).
         if (this._cursors.size > 0) { this._cursors.clear(); this.emit({ type: 'cursors' }); }
-        if (this.ready) this.emit({ type: 'disconnected' });
-        const delay = Math.max(Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** this.reconnectAttempts), this.reconnectHoldUntil - this.clock.now(), this.limitedRetryMs);
+        // 9단계 P3: 연결 중 만료·권한 바뀜으로 서버가 닫았다 — 끊김 안내 없이 곧바로(hello 는 새 토큰을 기다린다)
+        const planned = this.authReconnect;
+        this.authReconnect = false;
+        this.quietRejoin = planned;
+        if (this.ready && !planned) this.emit({ type: 'disconnected' });
+        const backoff = planned ? 0 : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * 2 ** this.reconnectAttempts);
+        const delay = Math.max(backoff, this.reconnectHoldUntil - this.clock.now(), this.limitedRetryMs);
         this.limitedRetryMs = 0;
         this.reconnectAttempts += 1;
         this.log('info', `연결 끊김 — ${Math.round(delay)}ms 뒤 다시 연결`);

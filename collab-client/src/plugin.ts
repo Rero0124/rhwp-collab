@@ -108,11 +108,13 @@ const safeStorage = (kind: 'sessionStorage' | 'localStorage') => {
  * 주소에서 접속 정보를 읽는다. 쿼리 `collab`(값이 비면 같은 출처 wss), 조각 또는 쿼리의 `room`·`name`, 조각의 `token`.
  * 토큰은 읽은 뒤 주소에서 지운다(조각은 서버로 가지 않지만 주소창·기록·화면 공유에 남지 않게).
  */
-function readStudioEntry(): { url: string; room: string; name: string; token: string | null } {
+function readStudioEntry(): { url: string; defaultUrl: boolean; room: string; name: string; token: string | null } {
   // name: 주소의 이름(없으면 '' — 물을지는 activate 가 정한다)
   const query = new URLSearchParams(window.location.search);
   const frag = new URLSearchParams(window.location.hash.replace(/^#/, ''));
-  const url = query.get('collab') || `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/`;
+  // 빈 ?collab 이면 같은 출처의 `/`(defaultUrl). 서버가 웹소켓 경로를 정했으면(9단계 P5 COLLAB_WS_PATH) activate 가 바꾼다
+  const defaultUrl = !query.get('collab');
+  const url = query.get('collab') || sameOriginWsUrl('/');
   const room = frag.get('room') || query.get('room') || 'demo';
   let token = frag.get('token');
   const store = safeStorage('sessionStorage');
@@ -125,7 +127,12 @@ function readStudioEntry(): { url: string; room: string; name: string; token: st
     try { token = store?.getItem(TOKEN_KEY(room)) ?? null; } catch { token = null; }
   }
   const name = frag.get('name') || query.get('name') || '';
-  return { url, room, name, token };
+  return { url, defaultUrl, room, name, token };
+}
+
+/** 같은 출처의 ws 주소 */
+function sameOriginWsUrl(path: string): string {
+  return `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}${path}`;
 }
 
 /** 이름이 없는 초대 링크로 들어올 때 물어 기억해 둔 표시 이름(확인된 값이 아닌 표시용) */
@@ -199,7 +206,7 @@ const studioTokenProvider = (token: string | null): TokenProvider => ({ reason }
 const EMBED_TOKEN_TIMEOUT_TEXT = '바깥 시스템에서 접속 정보를 받지 못했습니다';
 const EMBED_TOP_LEVEL_TEXT = '이 편집기는 연결된 시스템 안에서만 열 수 있습니다';
 const EMBED_TOKEN_WAIT_MS = 30_000;
-interface EmbedInfo { embedOnly: boolean; origins: string[] }
+interface EmbedInfo { embedOnly: boolean; origins: string[]; /** 9단계 P5: 서버가 정한 웹소켓 경로(없으면 아무 경로나) */ wsPath?: string }
 
 /** 공동편집 서버의 /healthz(ws 주소의 http 짝)로 부품 전용 모드와 허용 출처를 본다. 답을 못 받으면 부품 전용이 아닌 것으로 본다. */
 async function fetchEmbedInfo(wsUrl: string): Promise<EmbedInfo> {
@@ -209,10 +216,11 @@ async function fetchEmbedInfo(wsUrl: string): Promise<EmbedInfo> {
     u.pathname = '/healthz';
     u.search = '';
     u.hash = '';
-    const body = await (await fetch(u.href, { cache: 'no-store' })).json() as { embedOnly?: unknown; embedOrigins?: unknown };
+    const body = await (await fetch(u.href, { cache: 'no-store' })).json() as { embedOnly?: unknown; embedOrigins?: unknown; wsPath?: unknown };
     return {
       embedOnly: body?.embedOnly === true,
       origins: Array.isArray(body?.embedOrigins) ? body.embedOrigins.filter((o): o is string => typeof o === 'string') : [],
+      ...(typeof body?.wsPath === 'string' && body.wsPath.startsWith('/') ? { wsPath: body.wsPath } : {}),
     };
   } catch {
     return { embedOnly: false, origins: [] };
@@ -267,12 +275,13 @@ function insecureSurface(): PluginSurface {
 /** 활성화한 연결의 정리 함수. `deactivate` 는 `activate` 의 클로저를 볼 수 없어 여기에 둔다. */
 let teardown: (() => void) | null = null;
 
-/** 브라우저 WebSocket 연결(세션의 Transport) */
-const webSocketTransport = (url: string): TransportFactory => (events) => {
-  const socket = new WebSocket(url);
+/** 브라우저 WebSocket 연결(세션의 Transport). 주소는 연결마다 다시 읽는다(서버가 정한 웹소켓 경로를 나중에 알 수 있다) */
+const webSocketTransport = (url: () => string): TransportFactory => (events) => {
+  const socket = new WebSocket(url());
   socket.addEventListener('open', () => events.open());
   socket.addEventListener('message', (event) => events.message(String(event.data)));
-  socket.addEventListener('close', () => events.close());
+  // 9단계 P5·P3: 닫는 코드를 세션에 넘긴다(1009 메시지 상한, 4429 연결 수 한도, 4401 인증)
+  socket.addEventListener('close', (e) => events.close(e.code));
   const transport: Transport = {
     get isOpen() { return socket.readyState === WebSocket.OPEN; },
     send: (text) => { if (socket.readyState === WebSocket.OPEN) socket.send(text); },
@@ -295,13 +304,20 @@ export const collabPlugin = {
     // 5단계 D1: 서버·방·이름·토큰 (studio 쪽 접속 정보). 이름은 인증한 서버가 welcome 에서 알려 주면 세션이 바꾼다.
     const entry = readStudioEntry();
     const { url, room } = entry;
+    /** 연결할 ws 주소 — 빈 ?collab 이면 서버의 /healthz 가 알려 준 웹소켓 경로로 바꾼다(9단계 P5 COLLAB_WS_PATH) */
+    let wsUrl = url;
     // eslint-disable-next-line prefer-const -- 토큰 공급자가 세션을 늦게 본다
     let session: CollabSession;
     // 6단계 S3: 부품 전용 서버면 주소의 #token 은 쓰지 않고 부모 페이지가 setToken 으로 넣는 토큰만 쓴다.
     let embedOnly: boolean | null = null; // 서버 답을 받기 전에는 모름
     const embedChannel = embedTokenChannel(room, Number(params.get('collabTokenWaitMs') ?? EMBED_TOKEN_WAIT_MS),
       () => session.leave({ code: 'host', detail: EMBED_TOKEN_TIMEOUT_TEXT }));
-    const embedInfo = fetchEmbedInfo(url).then((info) => { embedOnly = info.embedOnly; embedChannel.setOrigins(info.origins); return info; });
+    const embedInfo = fetchEmbedInfo(url).then((info) => {
+      embedOnly = info.embedOnly;
+      embedChannel.setOrigins(info.origins);
+      if (entry.defaultUrl && info.wsPath) wsUrl = sameOriginWsUrl(info.wsPath);
+      return info;
+    });
     const linkProvider = studioTokenProvider(entry.token);
     const getToken: TokenProvider = async (req) => {
       const info = await embedInfo;
@@ -392,7 +408,7 @@ export const collabPlugin = {
     const knownName = entry.name || (entry.token ? savedDisplayName() : '');
     const askName = !knownName && entry.token !== null;
     session = new CollabSession({
-      room, name: knownName || 'anon', url, transport: webSocketTransport(url), host: studioHost, getToken, fast, longDisconnectMs,
+      room, name: knownName || 'anon', url, transport: webSocketTransport(() => wsUrl), host: studioHost, getToken, fast, longDisconnectMs,
     });
     const engine = session.engine;
     /** 5단계 D4: form 권한이면 studio 를 양식 모드로(누름틀·양식 개체만 고치는 화면). 우리가 켰으면 나갈 때 끈다. */
@@ -549,7 +565,9 @@ export const collabPlugin = {
     let stopped = false;
     let closeNamePrompt: (() => void) | null = null;
     if (!askName) {
-      session.start();
+      // 빈 ?collab 이면 서버가 정한 웹소켓 경로를 본 뒤에 붙는다(같은 출처 /healthz — 답이 없으면 `/` 그대로)
+      if (entry.defaultUrl) void embedInfo.then(() => { if (!stopped) session.start(); });
+      else session.start();
     } else {
       // 이름이 없는 초대 링크: 부품 전용 서버면 묻지 않는다(바깥 시스템의 토큰이 사용자를 안다). 아니면 화면 안 칸으로 묻고 기억한다.
       void embedInfo.then((info) => {

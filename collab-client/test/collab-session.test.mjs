@@ -303,6 +303,63 @@ test('세대가 바뀌어 welcome 이 오면 resume-fallback: 미확정을 버�
   s.dispose();
 });
 
+test('9단계 P3: 연결 중 만료로 서버가 닫으면 끊김 안내 없이 곧바로 새 토큰으로 다시 붙어 따라잡고, 받은 것이 없으면 다시 연결 안내도 없다', async () => {
+  const asked = [];
+  const { s, clock, net, h } = await joined({ getToken: ({ reason }) => { asked.push(reason); return `t-${reason}`; } });
+  edit(s, h, 'a');
+  await settle();
+  const [ops] = net.sentOf('ops');
+  await net.deliver({ type: 'unauthorized', reason: 'expired' });
+  await net.drop(net.last, 4401);
+  assert.deepEqual(h.of('disconnected'), [], '끊김 배너를 띄우지 않는다');
+  await clock.advance(0);
+  assert.equal(net.conns.length, 2, '백오프 없이 곧바로 다시 연결');
+  await net.open();
+  const [hello] = net.sentOf('hello');
+  assert.equal(hello.token, 't-expired', '받아 둔 새 토큰');
+  assert.equal(hello.lastSeq, 0, '따라잡기로 다시 붙는다');
+  await net.deliver({ type: 'catchup', seq: 1, log: [{ seq: 1, clientId: 'A', batchId: ops.batchId, entries: ops.entries }], user: USER, maxMessageBytes: 1_000_000 });
+  assert.equal(s.hasUnconfirmedEdits(), false, '끊길 때 보낸 묶음은 확정');
+  assert.equal(h.notices().includes('reconnected'), false, '내 묶음 확정뿐이면 다시 연결 안내도 없다');
+  // 다음 만료도 같다(방에 들어가면 갱신 횟수를 되돌린다)
+  await net.deliver({ type: 'unauthorized', reason: 'expired' });
+  await net.drop(net.last, 4401);
+  await clock.advance(0);
+  await net.open();
+  await net.deliver({ type: 'catchup', seq: 1, log: [], user: USER, maxMessageBytes: 1_000_000 });
+  assert.equal(h.events.filter((e) => e.type === 'notice' && e.notice.code === 'reconnected' && e.notice.received === 0).length, 0, '받은 것 없는 따라잡기는 알리지 않음');
+  assert.deepEqual(h.of('disconnected'), []);
+  assert.deepEqual(asked, ['connect', 'expired', 'expired']);
+  // 보통 끊김은 그대로 알리고 백오프한다
+  await net.drop();
+  assert.equal(h.of('disconnected').length, 1);
+  const n = net.conns.length;
+  await clock.advance(0);
+  assert.equal(net.conns.length, n, '보통 끊김은 백오프');
+  s.dispose();
+});
+
+test('9단계 P3: changed 는 지금 토큰으로 곧바로 다시 붙어 새 권한(admitted)을 받고, revoked 는 나간다', async () => {
+  const { s, clock, net, h, tokens } = await joined();
+  await net.deliver({ type: 'unauthorized', reason: 'changed' });
+  await net.drop(net.last, 4401);
+  await clock.advance(0);
+  await net.open();
+  assert.equal(net.sentOf('hello')[0].token, 't-reconnect');
+  await net.deliver({ type: 'catchup', seq: 0, log: [], user: { ...USER, scope: ['view'] }, maxMessageBytes: 1_000_000 });
+  assert.deepEqual(h.of('admitted').map((e) => e.user?.scope), [USER.scope, ['view']], '새 권한');
+  assert.deepEqual(h.of('disconnected'), []);
+  assert.deepEqual(tokens, ['connect', 'reconnect']);
+  await net.deliver({ type: 'unauthorized', reason: 'revoked' });
+  const [left] = h.of('left');
+  assert.deepEqual(left.reason, { code: 'unauthorized', reason: 'revoked', unsent: 0 });
+  assert.match(leftBanner(left.reason).text, /거두어져/);
+  const n = net.conns.length;
+  await clock.advance(30_000);
+  assert.equal(net.conns.length, n, '나간 뒤에는 다시 붙지 않음');
+  s.dispose();
+});
+
 test('unauthorized: expired 는 한 번 새 토큰으로 다시 붙고, 또 오면 left{unauthorized, unsent} — 다시 붙지 않는다', async () => {
   const asked = [];
   const { s, clock, net, h } = await joined({ getToken: ({ reason }) => { asked.push(reason); return `t-${reason}-${asked.length}`; } });

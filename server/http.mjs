@@ -4,6 +4,7 @@
 //   GET  /rooms/{room}/document  → 200 최신 문서 파일(원본 형식)
 //   GET  /upload                 업로드 페이지(server/public/upload.html)
 //   GET  /healthz                → 200 {ok, auth, encryptedAllowed}
+//   POST /admin/disconnect       본문 {room?, sub?} → 200 {disconnected} — 관리 키만(9단계 P3, 서버끼리)
 //   GET  그 밖                    staticDir 의 정적 파일(빌드한 studio). 없으면 404
 //
 // 인증·방 처리는 server.mjs 가 넘기는 api 가 한다. 여기서는 경로, 본문 상한, 오류 응답, 정적 파일만 다룬다.
@@ -65,6 +66,9 @@ const sendError = (res, error, headers = {}) => {
   if (error instanceof HttpError) return sendJson(res, error.status, { error: error.code, message: error.message, ...error.extra }, headers);
   return sendJson(res, 500, { error: 'internal', message: '서버 오류' }, headers);
 };
+
+/** 9단계 P3: 관리 API 본문 상한(작은 JSON) */
+const ADMIN_BODY_BYTES = 64 * 1024;
 
 /** 본문을 읽지 않고 답한 뒤 이미 오고 있는 본문을 버리며 기다리는 상한(시간·바이트) */
 const LINGER_MS = 2000;
@@ -183,6 +187,18 @@ export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originA
     try { url = new URL(req.url ?? '/', 'http://x'); } catch { return sendJson(res, 400, { error: 'bad-url' }); }
     const { pathname } = url;
     try {
+      // 9단계 P3: 관리 API(서버끼리 — 관리 키). 본문을 읽기 전에 관리 키를 보고, 거절하면 본문을 읽지 않고 닫는다
+      if (pathname === '/admin/disconnect' && api.disconnect) {
+        if (req.method !== 'POST') return sendJson(res, 405, { error: 'method' }, { allow: 'POST' });
+        if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' }, closeUnread(req, res));
+        try {
+          await api.beforeAdmin(req);
+        } catch (error) {
+          return sendError(res, error, closeUnread(req, res));
+        }
+        const body = await readBody(req, ADMIN_BODY_BYTES);
+        return sendJson(res, 200, await api.disconnect(req, body));
+      }
       if (pathname === '/rooms') {
         if (req.method !== 'POST') return sendJson(res, 405, { error: 'method' }, { allow: 'POST' });
         if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' }, closeUnread(req, res));

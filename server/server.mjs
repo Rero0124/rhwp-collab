@@ -35,7 +35,7 @@ import { pathToFileURL } from 'node:url';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { LocalDocStore, formatOf } from './doc-store.mjs';
 import { Canonical, DEFAULT_PKG } from './canonical.mjs';
-import { AuthError, JOIN_SCOPES, authFromEnv, editPermission, noneAuth, normalizeUser, parseDuration } from './auth.mjs';
+import { AuthError, JOIN_SCOPES, adminKeyFromEnv, adminKeyMatches, authFromEnv, editPermission, noneAuth, normalizeUser, parseDuration } from './auth.mjs';
 import { createHttpHandler, HttpError } from './http.mjs';
 import {
   CLOSE_HELLO_TIMEOUT, CLOSE_LIMITED, CONNECTION_RETRY_MS, ConcurrentCount, KeyedRate, MAX_CURSOR_BYTES, MAX_PRE_HELLO_BYTES,
@@ -268,12 +268,18 @@ export function startServer({
   limits = limitsFromEnv(process.env),
   /** 9단계 Q3: 메모 시각에 쓰는 서버 시계(ms). 시험이 바꿔 끼운다 */
   memoClock = () => Date.now(),
+  /** 9단계 P3: 관리 키(서버끼리 인증 — /admin/… API, 방 지우기). Buffer·문자열. 없으면 관리 키 길은 꺼진다 */
+  adminKey = adminKeyFromEnv(process.env),
+  /** 9단계 P3: 다시 묻는 확인 방식(url, 또는 recheck: true 인 끼운 함수)이면 연결 중에도 이 주기(초)마다 다시 묻는다. 0 이면 끔 */
+  authRecheckSec = parseDuration(process.env.COLLAB_AUTH_RECHECK, 300),
 } = {}) {
   const lim = checkLimits(limits);
   if (store && !canonical) throw new Error('영속 저장(store)에는 정본(canonical)이 필요하다');
   if (auth === 'none') auth = noneAuth();
   if (!auth || typeof auth.verify !== 'function') throw new Error('auth 에는 verify(token, room) 가 있어야 한다');
   const authOn = auth.mode !== 'none';
+  if (typeof adminKey === 'string') adminKey = Buffer.from(adminKey, 'utf8');
+  if (!(Number.isFinite(authRecheckSec) && authRecheckSec >= 0)) throw new Error(`COLLAB_AUTH_RECHECK 는 0 이상의 기간이다 (지금 ${authRecheckSec})`);
   if (embedOnly) {
     if (embedOrigins.length === 0) throw new Error('COLLAB_EMBED_ONLY=1 에는 COLLAB_EMBED_ORIGINS(허용할 부모 페이지 출처, 쉼표로 구분)가 필요하다');
     for (const o of embedOrigins) {
@@ -384,6 +390,123 @@ export function startServer({
     setTimeout(() => { if (ws.readyState === ws.OPEN) ws.close(4401, reason); }, delayMs + 50);
   };
 
+  // ── 9단계 P3: 열린 연결에도 토큰·권한이 닿게(규약 §2.4) ─────────────────
+  // 연결마다 확인 결과의 exp(+ 확인 방식의 허용 오차 = 확인이 통과하는 마지막 시각)에 끊는다. 다시 묻는 확인 방식(url)은
+  // authRecheckSec 마다 다시 묻고, 거절이면 그 이유로, 권한·사용자가 바뀌었으면 changed 로 끊는다(클라이언트는 곧바로 다시
+  // 붙어 새 권한으로 들어온다). 닿지 못하면(unavailable) 연결을 두고 다음 주기에 다시 묻는다. 바깥 시스템은 관리 API 로
+  // 방·sub 단위로 끊는다(revoked).
+
+  /** setTimeout 이 받는 가장 긴 지연(약 24.8일) — 그보다 먼 시각은 나눠 기다린다 */
+  const MAX_TIMER_MS = 2 ** 31 - 1;
+  const scopeKey = (scope) => [...scope].sort().join(' ');
+
+  /**
+   * 방에 들어온 연결을 인증 이유로 끝낸다: 그 뒤로는 받지도 방송하지도 않고, unauthorized 를 보내고 4401 로 닫는다
+   * (나머지 정리는 닫힘 처리 handleClose 가 한다). 이미 끝낸 연결이면 false.
+   */
+  const endConnection = (ws, reason, detail = '') => {
+    if (ws.ended || ws.readyState !== ws.OPEN) return false;
+    ws.ended = true;
+    clearConnectionAuth(ws);
+    rooms.get(ws.meta?.room)?.clients.delete(ws);
+    unauthorized(ws, reason, detail);
+    return true;
+  };
+
+  const clearConnectionAuth = (ws) => {
+    if (!ws.auth) return;
+    clearTimeout(ws.auth.expTimer);
+    clearTimeout(ws.auth.recheckTimer);
+    ws.auth.expTimer = null;
+    ws.auth.recheckTimer = null;
+  };
+
+  /** hello 를 통과한 연결의 인증 타이머를 건다. user = authorizeHello 의 답 */
+  const armConnectionAuth = (ws, token, user) => {
+    ws.auth = { token, sub: user.authSub ?? null, name: user.authName ?? null, scope: scopeKey(user.scope), expTimer: null, recheckTimer: null };
+    scheduleExpiry(ws, user.exp);
+    if (auth.recheck && authRecheckSec > 0) scheduleRecheck(ws);
+  };
+
+  const scheduleExpiry = (ws, exp) => {
+    clearTimeout(ws.auth.expTimer);
+    ws.auth.expTimer = null;
+    if (typeof exp !== 'number') return;
+    const wait = (exp + (auth.tolerance ?? 0)) * 1000 - Date.now();
+    ws.auth.expTimer = wait > MAX_TIMER_MS
+      ? setTimeout(() => scheduleExpiry(ws, exp), MAX_TIMER_MS)
+      : setTimeout(() => endConnection(ws, 'expired', '연결 중 토큰 만료'), Math.max(0, wait));
+    ws.auth.expTimer.unref?.();
+  };
+
+  const scheduleRecheck = (ws) => {
+    clearTimeout(ws.auth.recheckTimer);
+    ws.auth.recheckTimer = setTimeout(() => { void recheckAuth(ws); }, authRecheckSec * 1000);
+    ws.auth.recheckTimer.unref?.();
+  };
+
+  /** 연결 중 다시 묻기: 같은 토큰·방으로 확인 방식을 다시 부른다. */
+  const recheckAuth = async (ws) => {
+    if (ws.ended || ws.readyState !== ws.OPEN || closed) return;
+    let user;
+    try {
+      user = normalizeUser(await auth.verify(ws.auth.token, ws.meta.room), auth.roleMap ?? null);
+    } catch (error) {
+      if (ws.ended || ws.readyState !== ws.OPEN) return;
+      if (!(error instanceof AuthError) || error.reason === 'unavailable') {
+        log(`[${ws.meta.room}] 다시 묻기 실패 ${who(ws)} — 연결을 두고 다음 주기에 다시 묻는다 (${error?.message ?? error})`);
+        scheduleRecheck(ws);
+        return;
+      }
+      endConnection(ws, error.reason, `다시 묻기: ${error.message}`);
+      return;
+    }
+    if (ws.ended || ws.readyState !== ws.OPEN) return;
+    if (!JOIN_SCOPES.some((s) => user.scope.includes(s))) { endConnection(ws, 'scope', `다시 묻기: 방에 들어갈 권한이 없다 (${user.scope.join(' ') || '없음'})`); return; }
+    if (user.sub !== ws.auth.sub || user.name !== ws.auth.name || scopeKey(user.scope) !== ws.auth.scope) {
+      endConnection(ws, 'changed', `다시 묻기: 권한·사용자가 바뀜 (scope ${ws.auth.scope || '-'} → ${scopeKey(user.scope) || '-'})`);
+      return;
+    }
+    scheduleExpiry(ws, user.exp);
+    scheduleRecheck(ws);
+  };
+
+  /** 방·sub 가 맞는 연결을 모두 끝낸다(관리 API, 방 지우기) → 끊은 수. 둘 다 null 이면 모든 연결. */
+  const disconnectWhere = ({ room = null, sub = null } = {}, reason = 'revoked') => {
+    let n = 0;
+    for (const ws of wss.clients) {
+      if (!ws.meta || ws.ended) continue;
+      if (room !== null && ws.meta.room !== room) continue;
+      if (sub !== null && ws.meta.sub !== sub && ws.auth?.sub !== sub) continue;
+      if (endConnection(ws, reason, '관리 요청으로 끊음')) n += 1;
+    }
+    return n;
+  };
+
+  /**
+   * 관리 요청(서버끼리)의 인증: `Authorization: Bearer <관리 키>` 면 {admin: true}. 아니면 userScopes 가 있을 때만 사용자
+   * 토큰으로 확인한다(그 권한 중 하나가 있어야). 관리 키만 받는 끝점(/admin/…)은 userScopes 없이 부른다.
+   */
+  const authorizeManage = async (req, room, userScopes = []) => {
+    if (adminKeyMatches(req.headers.authorization, adminKey)) return { admin: true };
+    if (userScopes.length > 0) return authorizeHttp(req, room, userScopes);
+    if (!/^Bearer\s+\S/i.test(req.headers.authorization ?? '')) throw new AuthError('missing', '관리 키가 없다');
+    throw new AuthError('invalid', '관리 키가 맞지 않다');
+  };
+
+  /** POST /admin/disconnect 본문 {room?, sub?} — 하나 이상. 관리 키는 본문을 읽기 전에 확인했다(beforeAdmin). */
+  const adminDisconnect = async (req, raw) => {
+    let body;
+    try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'bad-json', '본문이 JSON 이 아니다'); }
+    const room = body?.room ?? null;
+    const sub = body?.sub ?? null;
+    const bad = (v) => v !== null && (typeof v !== 'string' || v === '');
+    if (bad(room) || bad(sub) || (room === null && sub === null)) throw new HttpError(400, 'bad-request', 'room 또는 sub(비지 않은 문자열)가 필요하다');
+    const disconnected = disconnectWhere({ room, sub }, 'revoked');
+    log(`관리 요청(관리 키): 연결 끊기${room !== null ? ` room=${room}` : ''}${sub !== null ? ` sub=${sub}` : ''} → ${disconnected}`);
+    return { disconnected };
+  };
+
   /**
    * D1: hello 의 토큰을 확인한다 → {sub, name, scope}. 토큰에 name 이 없으면(초대 토큰처럼 여럿이 나눠 쓰는 토큰)
    * 표시 이름은 hello.name(확인하지 않은 값)이고, sub 에는 연결마다 다른 꼬리를 붙여 구분한다.
@@ -395,6 +518,9 @@ export function startServer({
     if (!JOIN_SCOPES.some((s) => user.scope.includes(s))) throw new AuthError('scope', `방에 들어갈 권한이 없다 (${user.scope.join(' ') || '없음'})`);
     // 방은 서버가 만든다(D3) — 인증을 켜면 없는 방에 hello 로 들어갈 수 없다. 토큰을 확인한 뒤에 본다(방이 있는지 떠보지 못하게).
     if (!rooms.has(msg.room) && !(await storeHas(msg.room))) throw new AuthError('no-room', '없는 방');
+    // P3: 연결 중 다시 묻기는 확인 결과 그대로(꼬리·hello 이름을 붙이기 전)와 견준다
+    user.authSub = user.sub;
+    user.authName = user.name;
     if (!user.name) {
       // 여럿이 나눠 쓰는 토큰(초대 토큰): 표시 이름은 hello 의 이름(확인되지 않은 값), sub 에는 연결마다 다른 꼬리
       user.name = typeof msg.name === 'string' ? msg.name : '';
@@ -419,7 +545,11 @@ export function startServer({
       return joinRoom(ws, msg, { sub: null, name, scope: ['edit'], announce: name !== raw });
     }
     authorizeHello(msg).then(
-      (user) => { if (ws.readyState === ws.OPEN && !closed) joinRoom(ws, msg, user); },
+      (user) => {
+        if (ws.readyState !== ws.OPEN || closed) return;
+        joinRoom(ws, msg, user);
+        if (ws.meta) armConnectionAuth(ws, msg.token, user); // P3: exp 에 끊기, 다시 묻기
+      },
       (error) => {
         if (error instanceof AuthError) return unauthorized(ws, error.reason, error.message);
         unauthorized(ws, 'unavailable', `검증 함수 오류: ${error?.message ?? error}`);
@@ -906,6 +1036,7 @@ export function startServer({
   pingTimer?.unref?.();
 
   const handleClose = (ws) => {
+    clearConnectionAuth(ws); // P3
     const room = ws.meta && rooms.get(ws.meta.room);
     if (!room) return;
     room.clients.delete(ws);
@@ -1163,7 +1294,11 @@ export function startServer({
   };
 
   const onRequest = createHttpHandler({
-    api: { beforeCreate: beforeCreateRoom, createRoom: createRoomFromFile, download: downloadDocument },
+    api: {
+      beforeCreate: beforeCreateRoom, createRoom: createRoomFromFile, download: downloadDocument,
+      // 9단계 P3: 관리 API — 본문을 읽기 전에 관리 키를 본다
+      beforeAdmin: (req) => authorizeManage(req, null), disconnect: adminDisconnect,
+    },
     staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log,
     health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
     embedOnly: embedOnly ? { origins: embedOrigins } : null,
@@ -1209,6 +1344,7 @@ export function startServer({
       ws.helloTimer.unref?.();
     }
     ws.on('message', (data) => {
+      if (ws.ended) return; // P3: 인증으로 끝낸 연결(닫히기 전)의 메시지는 버린다
       // P5: 방에 들기 전(인증 전)에는 작은 메시지만 받는다. 메시지 상한(maxMessageBytes)은 ws 가 받으면서 지킨다(1009).
       if (!ws.meta && data.length > MAX_PRE_HELLO_BYTES) {
         log(`닫음: hello 전 메시지 ${data.length}B > ${MAX_PRE_HELLO_BYTES}B`);
@@ -1246,6 +1382,8 @@ export function startServer({
     secure: Boolean(tls),
     /** 실제로 열린 포트 (port: 0 으로 띄웠을 때) */
     get port() { return httpServer.address().port; },
+    /** 9단계 P3: 방·sub 가 맞는 열린 연결을 끊는다(서버를 직접 띄우는 바깥 시스템용, 관리 API 와 같음) → 끊은 수 */
+    disconnect: ({ room = null, sub = null } = {}, reason = 'revoked') => disconnectWhere({ room, sub }, reason),
     ready,
     /** 서버를 닫는다. 저장소가 있으면 모든 방의 저장본을 쓴 뒤 닫는다(기록은 비우지 않는다 — 다시 붙는 참여자의 계보). */
     close: async () => {

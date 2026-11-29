@@ -45,6 +45,19 @@ test('이유 코드: unavailable 은 백오프, 나머지는 포기, 모르는 �
   assert.equal(knownUnauthorized('room'), 'room');
 });
 
+test('9단계 P3: changed 는 같은 토큰으로 곧바로 다시 붙고(만료 갱신 횟수와 무관), revoked 는 포기', async () => {
+  const asked = [];
+  const s = new AuthSession({ room: 'r', getToken: ({ reason }) => { asked.push(reason); return `t-${reason}`; } });
+  await s.helloToken();
+  assert.equal(classifyUnauthorized('changed'), 'rejoin');
+  assert.deepEqual(await s.onUnauthorized('changed'), { action: 'reconnect' });
+  assert.deepEqual(await s.onUnauthorized('changed'), { action: 'reconnect' }, '여러 번이어도(서버가 다시 묻는 주기마다)');
+  assert.equal(await s.helloToken(), 't-reconnect', '새 토큰을 받지 않고 지금 토큰으로');
+  assert.deepEqual(asked, ['connect', 'reconnect']);
+  assert.deepEqual(await s.onUnauthorized('revoked'), { action: 'give-up', reason: 'revoked' });
+  assert.equal(knownUnauthorized('revoked'), 'revoked');
+});
+
 test('hello 모양: 토큰·재접속 정보는 있을 때만', () => {
   assert.deepEqual(buildHello({ room: 'r', clientId: 'c', name: 'n', engine: 'e' }), { type: 'hello', room: 'r', clientId: 'c', name: 'n', engine: 'e' });
   assert.deepEqual(buildHello({ room: 'r', clientId: 'c', name: 'n', engine: 'e', token: 'T', resume: { lastSeq: 4, generation: 1 } }),

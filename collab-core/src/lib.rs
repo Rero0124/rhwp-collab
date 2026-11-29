@@ -1659,6 +1659,16 @@ impl CollabCore {
             parts.extend_from_slice(&id.to_le_bytes());
             parts.extend_from_slice(&hash);
         }
+        // 9단계 Q11: 메모 답글 관계는 구역 모델 밖(`Document::memo_parents`)에 있어 위에서 보지 않는다. 저장되는 관계(업스트림
+        // `live_links` — 답글·부모 메모가 모두 문서에 있는 것, 저장기가 이 순서로 쓴다)를 순서 그대로 더한다. 모델 목록을 그대로
+        // 쓰지 않는 것은 글 지우기로 사라진 메모의 관계가 남을 수 있어서다(저장 때 걸러지고 판정 길도 live_links 로 견준다).
+        let links = crate::model::memo_extended::live_links(doc);
+        parts.extend_from_slice(b"memolinks");
+        parts.extend_from_slice(&(links.len() as u32).to_le_bytes());
+        for (id, parent) in links {
+            parts.extend_from_slice(&id.to_le_bytes());
+            parts.extend_from_slice(&parent.to_le_bytes());
+        }
         bytes_digest(&parts).iter().map(|b| format!("{b:02x}")).collect()
     }
 

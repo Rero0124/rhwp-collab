@@ -999,6 +999,122 @@ fn confined_check_ignores_reply_links_of_memos_deleted_with_their_text() {
     assert_eq!(crate::collab::confine::check(&before, &after, crate::collab::confine::Kinds { form: true, comment: false }), Err("메모 답글 관계가 다름".into()));
 }
 
+/// 메모 셋(부모 1, 다른 메모 2, 2 의 답글 3)을 단 뒤 2·3 이 든 문단의 글을 지운 문서. 모델에는 (3, 2) 가 남는다(업스트림 동작).
+fn doc_with_stale_reply_link() -> CollabCore {
+    let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);
+    let mut c = CollabCore::new(blank());
+    for (p, text) in ["첫째 문단 글", "부모 메모 문단", "답글 달 문단", "넷째 문단 글"].iter().enumerate() {
+        if p > 0 {
+            let end = c.document.sections[0].paragraphs[p - 1].text.chars().count();
+            c.split_paragraph_native(0, p - 1, end, None).unwrap();
+        }
+        c.insert_text_native(0, p, 0, text).unwrap();
+    }
+    c.insert_memo_json_native(0, 1, 0, 2, &m("부모")).unwrap();
+    let other: Value = serde_json::from_str(&c.insert_memo_json_native(0, 2, 0, 2, &m("다른")).unwrap()).unwrap();
+    c.insert_memo_reply_json_native(other["id"].as_u64().unwrap() as u32, &m("답글")).unwrap();
+    assert_eq!(c.document.memo_parents, vec![(3, 2)], "시험의 전제: 메모 1·2 와 2 의 답글 3");
+    let len = c.document.sections[0].paragraphs[2].text.chars().count();
+    c.delete_text_native(0, 2, 0, len).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&c.get_memo_list_json()).unwrap().as_array().unwrap().len(), 1, "메모 1 만 남는다");
+    assert_eq!(c.document.memo_parents, vec![(3, 2)], "시험의 전제: 지운 메모의 답글 관계가 모델에 남는다(업스트림 동작)");
+    c
+}
+
+#[test]
+fn new_memo_does_not_inherit_the_reply_link_of_a_memo_deleted_with_its_text() {
+    // 9단계 Q11(R5 메모 섞기에서 찾음, 업스트림 이슈 #____): 새 메모는 "가장 큰 번호 + 1" 을 받는다. 글 지우기로 사라진 메모 2·3 의
+    // 번호를 새 메모 둘이 다시 받으면 남은 (3, 2) 가 살아나 따로 단 메모가 답글이 되고, 저장되어 다시 읽은 문서에도 남는다. 패치
+    // 0001 이 새 번호를 정한 뒤 그 번호가 든 관계를 지운다(그 번호의 메모는 아직 없으므로 죽은 관계뿐이다).
+    let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);
+    let mut c = doc_with_stale_reply_link();
+    c.insert_memo_json_native(0, 3, 0, 2, &m("새 메모")).unwrap();
+    c.insert_memo_json_native(0, 0, 0, 2, &m("또 새 메모")).unwrap();
+    let parents = |list: &str| -> Vec<(u64, Option<u64>)> {
+        let mut v: Vec<_> = serde_json::from_str::<Value>(list).unwrap().as_array().unwrap().iter()
+            .map(|x| (x["id"].as_u64().unwrap(), x["parentId"].as_u64())).collect();
+        v.sort();
+        v
+    };
+    assert_eq!(parents(&c.get_memo_list_json()), vec![(1, None), (2, None), (3, None)], "새 메모 둘은 답글이 아니다");
+    assert!(crate::model::memo_extended::live_links(&c.document).is_empty(), "저장되는 관계도 없다");
+    let reopened = DocumentCore::from_bytes(&c.export_hwp_native().unwrap()).unwrap();
+    assert_eq!(parents(&reopened.get_memo_list_json()), vec![(1, None), (2, None), (3, None)], "다시 읽어도 같다");
+    // 진짜 답글은 그대로 단다
+    c.insert_memo_reply_json_native(2, &m("진짜 답글")).unwrap();
+    assert_eq!(crate::model::memo_extended::live_links(&c.document), vec![(4, 2)]);
+}
+
+#[test]
+fn new_memo_keeps_live_reply_links_when_memo_numbers_and_field_ids_differ() {
+    // 9단계 Q11: 답글 관계는 메모 필드의 field_id(답의 "id") 로 적힌다. 메모 번호(답의 "index")와는 다른 수다 — 누름틀 같은 다른
+    // 필드가 있으면 벌어진다. 새 메모를 달 때 지우는 죽은 관계를 번호로 고르면, 번호가 살아 있는 메모의 id 와 같을 때 살아 있는
+    // 관계를 지운다(R5 --memo-wide 시드 160 에서 찾음).
+    let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);
+    let mut c = CollabCore::new(blank());
+    c.insert_text_native(0, 0, 0, "이름:  끝").unwrap();
+    c.insert_click_here_field_at(0, 0, 4, "이름", "", "name", true).unwrap();
+    let end = c.document.sections[0].paragraphs[0].text.chars().count();
+    c.split_paragraph_native(0, 0, end, None).unwrap();
+    c.insert_text_native(0, 1, 0, "메모를 달 글과 또 다른 글").unwrap();
+    let ids = |r: String| -> (u32, u32) {
+        let v: Value = serde_json::from_str(&r).unwrap();
+        (v["id"].as_u64().unwrap() as u32, v["index"].as_u64().unwrap() as u32)
+    };
+    let (a, a_no) = ids(c.insert_memo_json_native(0, 1, 0, 2, &m("부모")).unwrap());
+    let (reply, reply_no) = ids(c.insert_memo_reply_json_native(a, &m("답글")).unwrap());
+    assert_ne!(a, a_no, "시험의 전제: 메모 id(필드 id)와 메모 번호가 다르다");
+    assert_eq!(c.document.memo_parents, vec![(reply, a)]);
+    let (_, next_no) = ids(c.insert_memo_json_native(0, 1, 6, 8, &m("새 메모")).unwrap());
+    assert_eq!((next_no, reply_no + 1), (reply, next_no), "시험의 전제: 새 메모의 번호가 살아 있는 답글의 id 와 같다");
+    assert_eq!(crate::model::memo_extended::live_links(&c.document), vec![(reply, a)], "살아 있는 답글 관계는 그대로");
+}
+
+#[test]
+fn failed_memo_removal_leaves_the_document_unchanged() {
+    // 9단계 Q11(R5 메모 섞기의 diverged 에서 찾음, 업스트림 이슈 #____): 메모 지우기는 답글부터 지우며, 하나를 지울 때 답글
+    // 관계를 먼저 정리한 뒤 실패할 수 있는 단계를 지난다. 덧말·하이퍼링크 따위가 있는 문단은 원시 위치를 셀 수 없어 지우기가
+    // 실패하는데, 그때도 답글 관계가 이미 지워져 있었다 — 공동편집은 거절된 호출을 기록하지 않으므로 그 사람 문서만 갈라진다.
+    let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);
+    let mut c = CollabCore::new(blank());
+    c.insert_text_native(0, 0, 0, "메모와 덧말이 함께 있는 문단").unwrap();
+    let parent: Value = serde_json::from_str(&c.insert_memo_json_native(0, 0, 0, 2, &m("부모")).unwrap()).unwrap();
+    let parent = parent["id"].as_u64().unwrap() as u32;
+    let reply: Value = serde_json::from_str(&c.insert_memo_reply_json_native(parent, &m("답글")).unwrap()).unwrap();
+    let reply = reply["id"].as_u64().unwrap() as u32;
+    c.insert_ruby_native(0, 0, 8, r#"{"mainText":"덧말","rubyText":"ㄱ","below":false,"styleId":null}"#).unwrap();
+    let before_list = c.get_memo_list_json();
+    let before = c.digest();
+    assert_eq!(c.document.memo_parents, vec![(reply, parent)]);
+    let err = c.remove_memo(parent).expect_err("시험의 전제: 덧말이 있는 문단의 메모는 지우지 못한다");
+    assert!(format!("{err:?}").contains("원시 위치"), "{err:?}");
+    assert_eq!(c.document.memo_parents, vec![(reply, parent)], "실패한 지우기는 답글 관계를 바꾸지 않는다");
+    assert_eq!(c.get_memo_list_json(), before_list, "메모도 그대로");
+    assert_eq!(c.digest(), before, "문서 전체가 그대로");
+}
+
+#[test]
+fn digest_sees_saved_memo_reply_links_but_not_dead_ones() {
+    // 9단계 Q11: 메모 답글 관계는 구역 모델 밖이라 digest 가 보지 못했다(R5 의 세 시드에서 클라이언트·정본의 관계가 달라도 수렴으로
+    // 셌다). 저장되는 관계(live_links)를 더하고, 저장되지 않는 죽은 관계(글 지우기로 사라진 메모의 것)는 보지 않는다.
+    let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);
+    let mut c = CollabCore::new(blank());
+    c.insert_text_native(0, 0, 0, "메모 둘을 달 글").unwrap();
+    c.insert_memo_json_native(0, 0, 0, 2, &m("첫째")).unwrap();
+    c.insert_memo_json_native(0, 0, 3, 5, &m("둘째")).unwrap();
+    let plain = c.digest();
+    c.document.memo_parents.push((2, 1)); // 두 메모가 모두 있다 — 저장되는 관계
+    let linked = c.digest();
+    assert_ne!(plain, linked, "저장되는 답글 관계가 다르면 digest 가 다르다");
+    c.document.memo_parents = vec![(9, 8)]; // 없는 메모끼리 — 저장되지 않는다
+    assert_eq!(c.digest(), plain, "죽은 관계만 다르면 digest 는 같다");
+    // 글 지우기로 남은 관계(저장·다시 읽기에서 버려지는 것)도 digest 를 바꾸지 않는다
+    let mut stale = doc_with_stale_reply_link();
+    let with_dead = stale.digest();
+    stale.document.memo_parents.clear();
+    assert_eq!(stale.digest(), with_dead, "남은 죽은 관계만 다른 두 문서는 digest 가 같다");
+}
+
 #[test]
 fn confined_state_rejects_forged_streams_in_a_memo_document() {
     // 부속 스트림 비교는 파생 스트림 하나만 뺀다 — 스크립트 스트림을 state 바이트로 끼워 넣는 우회는 막는다

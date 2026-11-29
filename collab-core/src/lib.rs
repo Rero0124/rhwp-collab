@@ -1482,6 +1482,9 @@ impl CollabCore {
     /// 버리는 캐시(HWP): 구역·DocInfo 원본 바이트와 그 봉인, DocInfo 항목별 원본 레코드(`raw_data`), 문서 속성 원본.
     /// 모델 안의 날 바이트 자리(개체 `ctrl_data_records` 등 — 편집해도 남는다)는 모델의 일부로 둔다. HWPX 저장기는 원본
     /// 캐시 없이 늘 모델(과 원문 조각)에서 쓰므로 그대로 저장한다.
+    ///
+    /// 원본을 받지 않으므로 9단계 P1 원본 대조는 하지 않는다 — 결과에 `sourceSkipped: "no-source"` 가 붙는다
+    /// ([`Self::roundtrip_check_with_source`]).
     pub fn roundtrip_check(&self) -> Result<Value, HwpError> {
         self.roundtrip_check_with_source(None)
     }
@@ -1531,6 +1534,8 @@ impl CollabCore {
 
     /// [`Self::roundtrip_check`] 에 원본 대조([`Self::source_check`])를 더한다(`source` 가 있을 때). 원본 대조의 잃음은 `lost` 에
     /// `kind: "source"` 로 들고, 견주지 못했으면 결과에 `sourceSkipped`(+`sourceReason`), 약하게 견줬으면 `sourceWeak` 를 단다.
+    /// `source` 가 없으면 `sourceSkipped: "no-source"` — 원본 대조를 하지 않았다는 표시다(`ok` 는 그대로 — 잃음이 아니라 못 본
+    /// 것). 엔진을 직접 부르는 쪽이 원본 없이 부른 "통과"를 원본까지 견준 통과로 읽지 않게 한다.
     pub fn roundtrip_check_with_source(&self, source: Option<&[u8]>) -> Result<Value, HwpError> {
         use crate::diagnostics::hwp5_roundtrip_batch::{bindata_fingerprint, cfb_structure_ok, multiset_lost, nested_ole_clsid_fingerprint};
         let hwpx = self.roundtrip_hwpx();
@@ -1606,6 +1611,8 @@ impl CollabCore {
             if let Some(weak) = src.get("weak") {
                 extra.insert("sourceWeak".into(), weak.clone());
             }
+        } else {
+            extra.insert("sourceSkipped".into(), json!("no-source"));
         }
         let mut result = json!({ "ok": lost.is_empty(), "lost": lost, "irDiff": ir_diff });
         result.as_object_mut().expect("객체").extend(extra);

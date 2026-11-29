@@ -65,14 +65,20 @@ fn source_entry(v: &Value) -> Option<Value> {
 const UNKNOWN: &str = r#"<?xml version="1.0" encoding="UTF-8"?><x:extra xmlns:x="urn:x-test:unknown"><x:keep>보존할 내용</x:keep></x:extra>"#;
 
 #[test]
-fn source_check_passes_a_document_rhwp_wrote_and_changes_nothing_without_source() {
+fn source_check_passes_a_document_rhwp_wrote_and_marks_calls_without_source() {
     let b = base();
     let v = check(&b);
     assert_eq!(source_entry(&v), None, "{v}");
     assert!(v.get("sourceSkipped").is_none() && v.get("sourceWeak").is_none(), "{v}");
-    // 원본을 주지 않으면 6단계 S2 그대로
+    // 원본을 주지 않으면 6단계 S2 의 점검만 — 원본 대조를 하지 않았다는 표시(no-source)가 붙고 ok 는 그대로
     let plain = CollabCore::new(DocumentCore::from_bytes(&b).unwrap()).roundtrip_check().unwrap();
-    assert!(plain.get("sourceSkipped").is_none() && source_entry(&plain).is_none(), "{plain}");
+    assert_eq!(plain["sourceSkipped"], "no-source", "{plain}");
+    assert!(plain["ok"] == true && source_entry(&plain).is_none(), "{plain}");
+    // 원본에만 있는 조각이 있어도 원본을 주지 않으면 잡지 못한다 — 그래서 표시가 필요하다
+    let dropped = variant(&[("Contents/extra.xml", UNKNOWN)], |_, d| d);
+    let blind = CollabCore::new(DocumentCore::from_bytes(&dropped).unwrap()).roundtrip_check().unwrap();
+    assert!(blind["ok"] == true && blind["sourceSkipped"] == "no-source", "{blind}");
+    assert!(source_entry(&check(&dropped)).is_some(), "원본을 주면 잡는다");
 }
 
 #[test]

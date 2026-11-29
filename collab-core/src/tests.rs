@@ -1484,13 +1484,13 @@ fn roundtrip_check_passes_a_document_rhwp_writes_fully_from_its_model() {
     let mut c = CollabCore::new(DocumentCore::from_bytes(&text_doc()).unwrap());
     let before = c.digest();
     let v = c.roundtrip_check().unwrap();
-    assert_eq!(v, serde_json::json!({ "ok": true, "lost": [], "irDiff": 0 }));
+    assert_eq!(v, serde_json::json!({ "ok": true, "lost": [], "irDiff": 0, "sourceSkipped": "no-source" }));
     assert_eq!(c.digest(), before, "문서를 바꾸지 않는다");
     // HWPX 출처(형식 계열 그대로 점검)
     let hwpx = c.export_hwpx_native().unwrap();
     let h = CollabCore::new(DocumentCore::from_bytes(&hwpx).unwrap());
     assert!(matches!(h.source_format, crate::parser::FileFormat::Hwpx));
-    assert_eq!(h.roundtrip_check().unwrap(), serde_json::json!({ "ok": true, "lost": [], "irDiff": 0 }));
+    assert_eq!(h.roundtrip_check().unwrap(), serde_json::json!({ "ok": true, "lost": [], "irDiff": 0, "sourceSkipped": "no-source" }));
 }
 
 #[test]

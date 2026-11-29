@@ -126,6 +126,7 @@ test('왕복 점검 문구(9단계 P1 원본 대조): source 는 "저장하면 �
   // 견주지 못함·일부만: 형식이 다른 것(HWP3·HWPML)은 알리지 않는다
   assert.equal(roundtripText({ ok: true, lost: [], irDiff: 0, sourceSkipped: 'format' }), ROUNDTRIP_OK_TEXT);
   assert.equal(roundtripText({ ok: true, lost: [], irDiff: 0, sourceSkipped: 'encrypted' }), `${ROUNDTRIP_OK_TEXT} (원래 암호 문서라 올린 원본과는 견주지 못함)`);
+  assert.equal(roundtripText({ ok: true, lost: [], irDiff: 0, sourceSkipped: 'no-source' }), `${ROUNDTRIP_OK_TEXT} (올린 원본을 받지 못해 견주지 못함)`);
   // 9단계 P2: rhwp 가 첫 저장에서 알린 잃음(export)도 같은 문장 — 원본 대조와 함께면 detail 을 잇는다
   const exported = { kind: 'export', count: 1, detail: 'BinData/image1.png (BinData ID 1) 내용을 읽을 수 없어 빈 내용으로 저장했습니다' };
   assert.equal(roundtripText({ ok: false, lost: [exported], irDiff: 0 }), `${ROUNDTRIP_SOURCE_WARNING}(${exported.detail})`);

@@ -545,8 +545,13 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
     내용이 있는데 저장본에서 비면 "…의 내용이 비었음"으로도 잡는다.
     - 견주지 못했으면 결과에 `sourceSkipped`: `"format"`(원본과 첫 저장의 형식이 다름 — HWP3·HWPML 은 HWP5 로 저장한다,
       안내하지 않음) · `"encrypted"`(원래 암호 문서 — 기준점이 rhwp 가 풀어 낸 저장본이다) · `"unreadable"`(원본 zip·CFB 를
-      읽지 못함, `sourceReason`) · `"unsupported"`(원본 대조가 없는 빌드). 원본 CFB 가 엄격한 읽기로 열리지 않아 rhwp 처럼
-      관대한 읽기로 견줬으면 `sourceWeak: "lenient-cfb"`(스트림 경로를 이름으로 되찾는다).
+      읽지 못함, `sourceReason`) · `"unsupported"`(원본 대조가 없는 빌드) · `"no-source"`(원본 바이트 없이 불렀음 — 아래). 원본
+      CFB 가 엄격한 읽기로 열리지 않아 rhwp 처럼 관대한 읽기로 견줬으면 `sourceWeak: "lenient-cfb"`(스트림 경로를 이름으로
+      되찾는다).
+    - **엔진을 직접 부를 때**(`doc.collabRoundtripCheck(원본)`, collab-core `roundtrip_check_with_source`)는 **올린 원본 바이트를
+      넘겨야 원본 대조를 한다.** 넘기지 않으면 6단계 S2 의 점검만 하고 결과에 `sourceSkipped: "no-source"` 가 붙는다 — `ok` 는
+      원본 대조 없이 본 결과라, 원본에만 있고 첫 저장에서 빠지는 조각이 있어도 `true` 일 수 있다. 서버의 점검 워커는 늘 원본을
+      넘긴다(원래 암호 문서는 `encrypted`).
     - 원본 대조는 `POST /rooms` 로 올린 파일에만 한다. 편집기에서 시작(`base`·launcher)하면 올라가는 것은 이미 rhwp 가 다시 쓴
       바이트다.
   - **배포용 문서(9단계 P1):** rhwp 는 저장할 때 배포용(복사·인쇄 제한) 보호를 풀어 일반 문서로 쓴다. 서버는

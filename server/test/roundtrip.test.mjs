@@ -241,7 +241,8 @@ function withUnknownRecord() {
 test('진짜 보조: 깨끗한 문서는 통과, 모르는 레코드를 끼운 문서는 record 경고(warn 은 만들고 뒤에서 요약, block 은 422)', { skip: !HAS_CHECK && '보조가 없다' }, async () => {
   const forged = withUnknownRecord();
   const direct = new wasm.HwpDocument(forged);
-  const rt = JSON.parse(direct.collabRoundtripCheck());
+  // 서버 점검 워커처럼 올린 바이트를 넘긴다(넘기지 않으면 sourceSkipped: no-source — 원본 대조를 하지 않음)
+  const rt = JSON.parse(direct.collabRoundtripCheck(forged));
   direct.free();
   assert.equal(rt.ok, false);
   assert.ok(rt.lost.some((l) => l.kind === 'record' && l.count >= 1), JSON.stringify(rt));

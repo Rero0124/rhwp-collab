@@ -153,7 +153,8 @@ function summarizeRoundtrip(r) {
     ...(l?.kind === 'layout' ? layoutFields(l) : {}),
   })) : [];
   const irDiff = Number.isFinite(r?.irDiff) ? r.irDiff : 0;
-  // 9단계 P1: 원본 대조를 하지 못했거나(sourceSkipped — format·unreadable·encrypted·unsupported) 약하게 했다(sourceWeak)
+  // 9단계 P1: 원본 대조를 하지 못했거나(sourceSkipped — format·unreadable·encrypted·unsupported, 원본 없이 부르면 no-source —
+  // 점검 워커는 늘 원본을 넘기고 암호 문서는 encrypted 로 덮는다) 약하게 했다(sourceWeak)
   const word = (v) => (typeof v === 'string' && v ? v.slice(0, 40) : undefined);
   const source = {
     ...(word(r?.sourceSkipped) ? { sourceSkipped: word(r.sourceSkipped) } : {}),

@@ -109,7 +109,7 @@
   // 9단계 P2: rhwp 의 손실 보고(export)도 같은 문장 — 여럿이면 detail 을 잇는다
   const SAVE_KINDS = new Set(['source', 'export']);
   const sourceText = (all) => { const n = all.reduce((a, l) => a + (l.count ?? 0), 0); const d = all.map((l) => l.detail).filter(Boolean).join('; '); return `rhwp 로 저장하면 편집하지 않아도 이 문서의 일부가 사라집니다(${d ? `${d}${n > 1 ? ` — ${n}곳` : ''}` : `${n}곳`})`; };
-  const SOURCE_NOTE = { encrypted: '원래 암호 문서라 올린 원본과는 견주지 못함', unreadable: '올린 원본의 파일 구조를 읽지 못해 견주지 못함', unsupported: '이 서버는 올린 원본과 견주지 않음', 'lenient-cfb': '올린 원본의 파일 구조가 망가져 일부만 견줌' };
+  const SOURCE_NOTE = { encrypted: '원래 암호 문서라 올린 원본과는 견주지 못함', unreadable: '올린 원본의 파일 구조를 읽지 못해 견주지 못함', unsupported: '이 서버는 올린 원본과 견주지 않음', 'no-source': '올린 원본을 받지 못해 견주지 못함', 'lenient-cfb': '올린 원본의 파일 구조가 망가져 일부만 견줌' };
   const sourceNote = (rt) => { const why = rt.sourceSkipped && rt.sourceSkipped !== 'format' ? rt.sourceSkipped : rt.sourceWeak; return why ? ` (${SOURCE_NOTE[why] ?? why})` : ''; };
   const warnText = (rt) => {
     const layout = (rt.lost ?? []).find((l) => l.kind === 'layout');

@@ -15,7 +15,10 @@ export interface RoundtripLost { kind: string; count: number; detail?: string; p
  */
 export interface RoundtripResult {
   ok: boolean | null; lost: RoundtripLost[]; irDiff: number; reason?: string; layoutUnknown?: 'timeout' | 'error';
-  /** 9단계 P1: 올린 원본과 첫 저장을 견주지 못한 까닭(format·encrypted·unreadable·unsupported) · 약하게 견줌(lenient-cfb) */
+  /**
+   * 9단계 P1: 올린 원본과 첫 저장을 견주지 못한 까닭(format·encrypted·unreadable·unsupported, 엔진을 원본 없이 부르면
+   * no-source) · 약하게 견줌(lenient-cfb)
+   */
   sourceSkipped?: string; sourceReason?: string; sourceWeak?: string;
 }
 /** POST /rooms 응답(warn): 점검이 뒤에서 도는 중 — 결과는 방에 들어가면 welcome·roundtrip 알림으로 온다 */
@@ -58,6 +61,7 @@ const SOURCE_NOTE: Record<string, string> = {
   encrypted: '원래 암호 문서라 올린 원본과는 견주지 못함',
   unreadable: '올린 원본의 파일 구조를 읽지 못해 견주지 못함',
   unsupported: '이 서버는 올린 원본과 견주지 않음',
+  'no-source': '올린 원본을 받지 못해 견주지 못함',
   'lenient-cfb': '올린 원본의 파일 구조가 망가져 일부만 견줌',
 };
 const sourceNote = (rt: RoundtripResult) => {

@@ -298,6 +298,30 @@ fn reapply_range_rebuilds_on_a_new_document() {
 }
 
 #[test]
+fn reapply_range_refuses_when_the_memos_in_the_range_changed() {
+    // 9단계(R5 시드 367): 재료 문단은 기록 때의 메모(필드 id·메모 번호·본문)를 든다. 되감기 뒤 원격이 범위 안 메모를 바꿨거나(본문
+    // 고치기), 내 미확정 메모 넣기가 원격 메모 넣기 뒤로 다시 적용돼 다른 번호를 받으면, 재료를 그대로 끼운 state 는 남의 메모 고침을
+    // 되돌리거나 정본의 구역 꼬리(메모 목록)와 어긋난다(정본 거절 → 재동기화). 만들 때의 규칙대로 메모가 다르면 다시 만들지 않는다.
+    let mut c = doc_with(4);
+    let memo: Value = serde_json::from_str(&c.insert_memo_json_native(0, 1, 0, 1, r#"{"author":"C","text":"처음 메모"}"#).unwrap()).unwrap();
+    let memo = memo["id"].as_u64().unwrap() as u32;
+    let snap = c.save_snapshot_native();
+    let rec = create_table(&mut c, 1);
+    let r = range_of(&[rec], &cat());
+    let (lo, before, after) = (r["lo"].as_u64().unwrap() as usize, r["before"].as_u64().unwrap() as usize, r["after"].as_u64().unwrap() as usize);
+    let confirmed = c.snapshot_save();
+    let recipe = c.undo_restore_range(snap, &spec(0, (lo, before), (lo, after))).unwrap();
+    c.snapshot_restore(confirmed).unwrap();
+    c.set_memo_text(memo, "남이 고친 메모").unwrap(); // 원격: 범위 안 메모의 본문
+    let before_texts = texts(&c);
+    let err = c.undo_reapply_range(recipe, &json!({ "section": 0, "lo": lo, "n": after })).expect_err("범위 안 메모가 달라 다시 만들지 않는다");
+    assert!(format!("{err:?}").contains("범위 안의 메모가 다름"), "{err:?}");
+    assert_eq!(texts(&c), before_texts, "문서는 그대로");
+    assert!(c.get_memo_list_json().contains("남이 고친 메모"), "남의 메모 고침이 남는다");
+    recipe_discard(recipe);
+}
+
+#[test]
 fn docinfo_precondition_allows_appends_and_blocks_changes() {
     let mut c = doc_with(3);
     let snap = c.save_snapshot_native();

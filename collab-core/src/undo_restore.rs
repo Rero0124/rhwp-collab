@@ -570,6 +570,11 @@ impl CollabCore {
         if lo + n > doc.sections.get(section).map_or(0, |s| s.paragraphs.len()) {
             return Err(bad(format!("구역 {section} 의 [{lo}, {}) 가 문단 수를 넘음", lo + n)));
         }
+        // 9단계(시드 367): 재료 문단은 기록 때 문서의 메모 번호(필드 id·메모 번호)를 그대로 든다. 내 미확정 메모 넣기가 원격
+        // 메모 넣기 뒤로 다시 적용되면 지금 문서에서는 다른 번호를 받으므로, 재료를 그대로 끼우면 범위 안 메모와 구역 꼬리(메모
+        // 목록)가 정본과 어긋나 정본이 거절한다(보낸 사람 재동기화 — 미확정을 모두 잃음). 만들 때의 규칙(`same_memos`)을 여기서도
+        // 지킨다 — 다르면 다시 만들지 않는다(부르는 쪽이 이 state 를 버린다).
+        same_memos(&paras, &doc.sections[section].paragraphs[lo..lo + n]).map_err(bad)?;
         if renum::apply(&mut doc.doc_info, &|l| mark.base_len(l), &carried, &mut paras).map_err(bad)? {
             self.inner.rebuild_resolved_styles();
         }

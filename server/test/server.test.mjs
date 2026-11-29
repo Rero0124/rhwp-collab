@@ -224,28 +224,35 @@ test('COLLAB_DELAY_MS: 모든 송신을 늦추되 연결마다 순서를 지킨�
   await slow.close();
 });
 
-test('메시지 상한: 넘는 ops 는 버리고 too-large 로 알린다, 넘는 base 는 연결을 닫는다', async () => {
+test('메시지 상한(9단계 P5): ws 가 받는 도중에 끊는다(1009) — 넘는 ops 는 기록되지 않고, 다른 참여자는 그대로', async () => {
   const small = startServer({ port: 0, log: () => {}, delayMs: 0, maxMessageBytes: 2000, canonical: false });
   await small.ready;
   const surl = `ws://127.0.0.1:${small.port}`;
-  const a = await client('m1', 'A', 'E1', surl);
-  assert.equal((await a.next()).maxMessageBytes, 2000, 'welcome 에 상한');
-  a.send({ type: 'base', data: 'QQ==' });
-  a.send({ type: 'ops', base: 0, entries: [{ kind: 'state', data: 'x'.repeat(3000) }] });
-  const tl = await a.next();
-  assert.equal(tl.type, 'too-large');
-  assert.equal(tl.what, 'ops');
-  assert.equal(tl.limit, 2000);
-  a.send({ type: 'ops', base: 0, entries: [op('ok')] });
-  assert.equal((await a.next()).seq, 1, '버린 메시지는 seq 를 쓰지 않는다');
-
-  const b = await client('m2', 'B', 'E1', surl);
-  assert.equal((await b.next()).base, null);
-  b.send({ type: 'base', data: 'y'.repeat(3000) });
-  assert.equal((await b.next()).what, 'base');
-  await new Promise((r) => b.ws.once('close', r));
-  await a.close();
-  await small.close();
+  try {
+    const a = await client('m1', 'A', 'E1', surl);
+    assert.equal((await a.next()).maxMessageBytes, 2000, 'welcome 에 상한');
+    a.send({ type: 'base', data: 'QQ==' });
+    const b = await client('m1', 'B', 'E1', surl);
+    await b.next();
+    const closedA = new Promise((r) => a.ws.once('close', (code) => r(code)));
+    // 글자 수로는 상한 안, UTF-8 바이트로는 상한을 넘는 묶음(한글 한 자 = 3바이트)
+    const big = JSON.stringify({ type: 'ops', base: 0, entries: [op('가'.repeat(900))] });
+    assert.ok(big.length < 2000 && Buffer.byteLength(big) > 2000);
+    a.ws.send(big);
+    assert.equal(await closedA, 1009, '상한을 넘는 메시지 → 1009 로 닫음');
+    assert.deepEqual(await b.next(), { type: 'cursor-leave', clientId: 'A' });
+    b.send({ type: 'ops', base: 0, entries: [op('ok')] });
+    assert.equal((await b.next()).seq, 1, '넘는 메시지는 seq 를 쓰지 않았다');
+    // 정확히 상한인 메시지는 받는다
+    const exact = { type: 'ops', base: 1, entries: [op('')] };
+    exact.entries[0].a[3] = 'x'.repeat(2000 - Buffer.byteLength(JSON.stringify(exact)));
+    assert.equal(Buffer.byteLength(JSON.stringify(exact)), 2000);
+    b.send(exact);
+    assert.equal((await b.next()).seq, 2, '상한과 같은 크기는 받는다');
+    await b.close();
+  } finally {
+    await small.close();
+  }
 });
 
 test('cursor: 다른 참여자에게만 중계(초당 20회까지), 나가면 cursor-leave', async () => {

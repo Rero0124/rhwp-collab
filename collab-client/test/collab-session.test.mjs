@@ -6,6 +6,7 @@ import { readFileSync, readdirSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { loadWasm, blankBytes, paragraphs } from './support/harness.mjs';
 import { CollabSession, randomClientId, noticeTexts, leftBanner, resyncCauseText } from '../src/session/index.ts';
+import { utf8Length } from '../src/session/collab-session.ts';
 import { bytesToBase64 } from '../src/engine/codec.ts';
 import { ENGINE_FINGERPRINT } from '../src/engine/catalog.ts';
 
@@ -61,7 +62,7 @@ class FakeNet {
   async open(c = this.last) { c.isOpen = true; c.events.open(); await settle(); }
   async deliver(msg, c = this.last) { c.events.message(JSON.stringify(msg)); await settle(); }
   /** 서버 쪽에서 끊김 */
-  async drop(c = this.last) { c.isOpen = false; c.closed = true; c.events.close(); await settle(); }
+  async drop(c = this.last, code = undefined) { c.isOpen = false; c.closed = true; c.events.close(code); await settle(); }
   sentOf(type, c = this.last) { return c.sent.filter((m) => m.type === type); }
 }
 
@@ -391,6 +392,118 @@ test('too-large: 편집 메시지가 상한을 넘으면 보내지 않고 안내
   await net.deliver({ type: 'welcome', seq: 0, base: stateWith(), log: [], resync: true });
   await net.deliver({ type: 'too-large', what: 'base', bytes: 1, limit: 1 });
   assert.equal(h.of('left')[0].reason.code, 'base-too-large');
+  s.dispose();
+});
+
+test('9단계 P5 바이트 잣대: 글자 수로는 상한 안이어도 UTF-8 바이트로 넘으면 보내지 않고 재동기화, ASCII 는 그대로 보냄', async () => {
+  for (const sample of ['abc', '가나다', 'a😀b', JSON.stringify('\ud800x'), '\u07ff\u0800\uffff', '😀'.repeat(50) + '가'.repeat(50)]) {
+    assert.equal(utf8Length(sample), Buffer.byteLength(sample), sample);
+  }
+  assert.equal(utf8Length('\ud800'), Buffer.byteLength('\ud800'), '짝 없는 서로게이트(U+FFFD 3바이트)');
+  assert.equal(utf8Length('\ud800a'), Buffer.byteLength('\ud800a'));
+  const { s, net, h } = await joined({ maxMessageBytes: 600 });
+  edit(s, h, 'a'.repeat(300));
+  await settle();
+  assert.equal(net.sentOf('ops').length, 1, 'ASCII 300자 묶음은 상한 안');
+  const [sent] = net.sentOf('ops');
+  await net.deliver({ type: 'ops', seq: 1, clientId: 'A', entries: sent.entries, batchId: sent.batchId });
+  edit(s, h, '가'.repeat(200));
+  await settle();
+  const payload = JSON.stringify({ type: 'ops', base: 1, entries: [op('가'.repeat(200))], batchId: 'A:2' });
+  assert.ok(payload.length < 600 && Buffer.byteLength(payload) > 600, '글자 수로는 안, 바이트로는 밖');
+  assert.equal(net.sentOf('ops').length, 1, '한글 200자 묶음은 보내지 않음');
+  assert.ok(h.notices().includes('too-large'));
+  assert.equal(s.phase, 'resyncing');
+  s.dispose();
+});
+
+test('9단계 P5 연결 수 한도: limited(connections) → 안내, 서버가 닫으면 retryAfterMs 뒤 다시 붙고 미확정은 그대로 보냄', async () => {
+  const { s, clock, net, h } = await joined();
+  await net.deliver({ type: 'limited', what: 'connections', scope: 'user', retryAfterMs: 30_000 });
+  const [line] = noticeTexts(h.events.filter((e) => e.type === 'notice').at(-1).notice);
+  assert.match(line.text, /다른 창을 닫으면 30초 뒤 다시 연결/);
+  const first = net.last;
+  await net.drop(first, 4429);
+  edit(s, h, '끊긴 동안');
+  await settle();
+  assert.equal(s.status().pending, 1);
+  await clock.advance(29_000);
+  assert.equal(net.last, first, '30초 전에는 다시 붙지 않는다');
+  await clock.advance(1_000);
+  assert.notEqual(net.last, first, '30초 뒤 다시 붙는다');
+  await net.open();
+  const [hello] = net.sentOf('hello');
+  assert.equal(hello.lastSeq, 0, '다시 붙음(따라잡기)');
+  await net.deliver({ type: 'catchup', seq: 0, log: [], maxMessageBytes: 1_000_000, user: USER });
+  assert.equal(net.sentOf('ops').length, 1, '미확정을 보냄');
+  // 한도로 늦춘 것은 한 번만 — 다음 끊김은 보통 백오프
+  await net.drop();
+  assert.ok(clock.waits.at(-1) <= 1000, `다음 끊김은 보통 백오프 (${clock.waits.at(-1)})`);
+  s.dispose();
+});
+
+test('9단계 P5 resync 한도: limited(resync) → 재동기화 상태로 기다렸다가 그때 다시 청함(내 1분 3회 셈에는 안 넣음)', async () => {
+  const { s, clock, net } = await joined();
+  await net.deliver({ type: 'diverged', seq: 0 });
+  assert.equal(net.sentOf('resync').length, 1);
+  await net.deliver({ type: 'limited', what: 'resync', retryAfterMs: 5_000 });
+  assert.equal(s.phase, 'resyncing');
+  await clock.advance(4_900);
+  assert.equal(net.sentOf('resync').length, 1);
+  await clock.advance(100);
+  assert.equal(net.sentOf('resync').length, 2, '알린 때에 다시 청함');
+  assert.equal(s.status().resyncCount, 1);
+  await net.deliver({ type: 'welcome', seq: 0, base: stateWith(), log: [], resync: true });
+  assert.equal(s.phase, 'synced');
+  s.dispose();
+});
+
+test('9단계 P5 1009: 서버가 메시지 상한으로 끊으면 같은 묶음을 다시 보내지 않고 재동기화(lastSeq 없이 hello → welcome 제자리)', async () => {
+  const { s, clock, net, h } = await joined();
+  edit(s, h, '보낸 묶음');
+  await settle();
+  assert.equal(net.sentOf('ops').length, 1);
+  await net.drop(net.last, 1009);
+  assert.ok(h.notices().includes('too-large'));
+  assert.equal(s.phase, 'closed');
+  await clock.advance(1000);
+  await net.open();
+  const [hello] = net.sentOf('hello');
+  assert.equal(hello.lastSeq, undefined, '따라잡기가 아니라 다시 받기');
+  await net.deliver({ type: 'welcome', seq: 0, base: stateWith(), log: [], user: USER, maxMessageBytes: 1_000_000 });
+  assert.equal(s.phase, 'synced');
+  assert.equal(s.status().pending, 0, '미확정을 버림');
+  assert.equal(net.sentOf('ops').length, 0, '같은 묶음을 다시 보내지 않음');
+  s.dispose();
+});
+
+test('9단계 Q3 메모 시각: 서버가 시각을 바꾼 확정(replaced)을 받으면 내 메모의 시각이 서버 값이 되고 문서가 받는 쪽과 같다', async () => {
+  const { s, net, h } = await joined({ base: stateWith('메모를 달 문단') });
+  const json = JSON.stringify({ author: 'A', text: '내 메모' });
+  s.engine.intercept('insertMemo', [0, 0, 0, 3, json], () => h.doc.insertMemo(0, 0, 0, 3, json), h.doc);
+  await settle();
+  const [sent] = net.sentOf('ops');
+  const mine = sent.entries[0];
+  assert.equal(mine.m, 'insertMemo');
+  assert.equal(typeof mine.ctx?.memoTime, 'string', '보낸 쪽이 정한 시각을 싣는다');
+  const localDate = JSON.parse(h.doc.getMemoList())[0].date;
+  // 서버: 2020-02-02 02:02:02 UTC 로 바꿔 replaced 확정
+  const serverTicks = (116_444_736_000_000_000n + BigInt(Date.UTC(2020, 1, 2, 2, 2, 2)) * 10_000n).toString();
+  const confirmed = [{ ...mine, ctx: { ...mine.ctx, memoTime: serverTicks } }];
+  await net.deliver({ type: 'ops', seq: 1, clientId: 'A', entries: confirmed, batchId: sent.batchId, replaced: true });
+  const memos = JSON.parse(h.doc.getMemoList());
+  assert.equal(memos.length, 1, '메모 하나(겹쳐 넣지 않음)');
+  assert.ok(memos[0].date.startsWith('2020-02-0'), `내 메모 시각이 서버 값으로 (${localDate} → ${memos[0].date})`);
+  assert.notEqual(memos[0].date, localDate);
+  assert.equal(s.status().replacedAcks, 1);
+  assert.equal(s.status().pending, 0);
+  // 받는 쪽: 기준점 + 서버 기록
+  const other = new wasm.HwpDocument(gunzipSync(Buffer.from(stateWith('메모를 달 문단'), 'base64')));
+  other.collabSetMemoTime(serverTicks);
+  other.insertMemo(0, 0, 0, 3, json);
+  other.collabSetMemoTime('');
+  assert.equal(h.doc.collabDigest(), other.collabDigest(), '보낸 쪽 = 받는 쪽');
+  other.free();
   s.dispose();
 });
 

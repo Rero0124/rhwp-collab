@@ -37,6 +37,10 @@ import { LocalDocStore, formatOf } from './doc-store.mjs';
 import { Canonical, DEFAULT_PKG } from './canonical.mjs';
 import { AuthError, JOIN_SCOPES, authFromEnv, editPermission, noneAuth, normalizeUser, parseDuration } from './auth.mjs';
 import { createHttpHandler, HttpError } from './http.mjs';
+import {
+  CLOSE_HELLO_TIMEOUT, CLOSE_LIMITED, CONNECTION_RETRY_MS, ConcurrentCount, KeyedRate, MAX_CURSOR_BYTES, MAX_PRE_HELLO_BYTES,
+  MAX_QUEUED_BATCHES, RateWindow, checkLimits, clientAddress, cursorFields, limitsFromEnv, wsPathMatches,
+} from './limits.mjs';
 import { CATALOG, ENGINE_FINGERPRINT } from '../collab-client/src/engine/catalog.ts';
 
 /** digest 를 보관하는 최근 seq 수 (§5 digest 규칙) */
@@ -161,6 +165,24 @@ function memoAuthorViolation(entries, name) {
   return null;
 }
 
+/** FILETIME(1601-01-01 UTC 부터 100ns 틱)의 유닉스 기점 — 업스트림 `model/memo_time.rs` 와 같은 값 */
+const UNIX_EPOCH_TICKS = 116_444_736_000_000_000n;
+/** 9단계 Q3: ms 시각 → 메모 시각(FILETIME 틱, 10진 문자열 — `ctx.memoTime` 의 꼴) */
+export const memoTimeOf = (ms) => (UNIX_EPOCH_TICKS + BigInt(Math.floor(ms)) * 10_000n).toString();
+/**
+ * 9단계 Q3: 메모를 만드는 op(분류표 ctx 에 memoTime)의 시각은 서버가 정한다 — 클라이언트가 보낸 값은 쓰지 않고 `ticks` 로
+ * 바꾼다. 바꾼 op 가 있으면 changed(그 묶음은 replaced 로 기록·방송해 보낸 쪽이 서버 값을 받게 한다).
+ */
+function stampMemoTimes(entries, ticks) {
+  let changed = false;
+  const out = entries.map((e) => {
+    if (e?.kind !== 'op' || !CATALOG[e.m]?.ctx?.includes('memoTime')) return e;
+    changed = true;
+    return { ...e, ctx: { ...(e.ctx && typeof e.ctx === 'object' ? e.ctx : {}), memoTime: ticks } };
+  });
+  return { entries: out, changed };
+}
+
 /**
  * 5단계 입장 이름: hello 때 한 번 정한다(토큰의 name, 없으면 hello 의 이름). rhwp 가 메모 작성자를 저장할 때 쓰는 규칙
  * (`sanitize_author`: 앞뒤 공백 자르기 → `/`·`\`·`;`·제어 문자(Cc) 빼기, 64 UTF-16 단위가 넘으면 실패)과 같게 다듬고
@@ -242,7 +264,12 @@ export function startServer({
   // 6단계 S3 부품 전용 모드: 바깥 시스템의 iframe 안에서만 쓰인다(허용 출처 목록이 필요하다)
   embedOnly = process.env.COLLAB_EMBED_ONLY === '1',
   embedOrigins = process.env.COLLAB_EMBED_ORIGINS ? process.env.COLLAB_EMBED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean) : [],
+  /** 9단계 P5: 연결·재동기화 한도, 서버 핑, 웹소켓 경로(server/limits.mjs LIMIT_DEFAULTS). 준 키만 기본값을 덮는다 */
+  limits = limitsFromEnv(process.env),
+  /** 9단계 Q3: 메모 시각에 쓰는 서버 시계(ms). 시험이 바꿔 끼운다 */
+  memoClock = () => Date.now(),
 } = {}) {
+  const lim = checkLimits(limits);
   if (store && !canonical) throw new Error('영속 저장(store)에는 정본(canonical)이 필요하다');
   if (auth === 'none') auth = noneAuth();
   if (!auth || typeof auth.verify !== 'function') throw new Error('auth 에는 verify(token, room) 가 있어야 한다');
@@ -268,9 +295,13 @@ export function startServer({
   let closed = false;
   /** S1 보조가 없다는 경고를 한 번만 */
   let rewriteWarned = false;
-  // ws 의 하드 상한은 넉넉히 두고(넘으면 ws 가 1009 로 끊는다) 상한 판정은 메시지 처리에서 한다 — 보낸 쪽에
-  // 이유를 알려 주기 위해서다. HTTP(S) 서버 하나에 붙인다(업그레이드에서 Origin 확인).
-  const wss = new WebSocketServer({ noServer: true, maxPayload: Math.max(maxMessageBytes * 2, 1024 * 1024) });
+  // 9단계 P5: 받는 메시지의 하드 상한 = 메시지 상한. 넘는 메시지는 ws 가 받는 도중에 1009 로 끊는다(그만큼 쌓아 두지 않는다).
+  // 클라이언트는 보내기 전에 UTF-8 바이트로 상한을 잰다(규약 §3). HTTP(S) 서버 하나에 붙인다(업그레이드에서 경로·Origin 확인).
+  const wss = new WebSocketServer({ noServer: true, maxPayload: maxMessageBytes });
+  /** P5: 주소마다 열린 연결 수, 사람(자기 sub)마다 들어와 있는 연결 수, 주소마다 새 연결 수 */
+  const addressConns = new ConcurrentCount(lim.connectionsPerAddress);
+  const userConns = new ConcurrentCount(lim.connectionsPerUser);
+  const connectRate = new KeyedRate(lim.connectPerMinute);
 
   // 연결마다 모든 송신이 같은 경로(같은 지연)를 지나므로 순서가 지켜진다.
   const sendRaw = (ws, data) => {
@@ -368,6 +399,8 @@ export function startServer({
       // 여럿이 나눠 쓰는 토큰(초대 토큰): 표시 이름은 hello 의 이름(확인되지 않은 값), sub 에는 연결마다 다른 꼬리
       user.name = typeof msg.name === 'string' ? msg.name : '';
       user.sub = `${user.sub ?? 'anonymous'}~${randomBytes(4).toString('hex')}`;
+      // P5: 나눠 쓰는 토큰은 한 사람이 아니다 — 사람마다의 연결 수 한도는 걸지 않는다(주소마다의 한도만)
+      user.shared = true;
     }
     user.name = entryName(user.name);
     return user;
@@ -395,6 +428,10 @@ export function startServer({
   };
 
   const joinRoom = (ws, msg, user) => {
+    // P5: 사람(자기 sub 가 있는 토큰)마다 들어와 있는 연결 수 — 방을 열기 전에
+    const person = authOn && !user.shared && user.sub ? user.sub : null;
+    if (!userConns.add(person)) return limitConnection(ws, 'user', `sub=${person}`, msg.room);
+    ws.countedUser = person;
     const room = rooms.get(msg.room) ?? openRoom(msg.room);
     const engine = typeof msg.engine === 'string' ? msg.engine : '';
     if (room.engine === undefined) {
@@ -677,8 +714,21 @@ export function startServer({
     // 4단계 U3: state 항목은 형식 필드(kind·data·range)만 남긴다. 정본이 없으면 범위 표시를 확인할 수 없으므로 뗀다 — 받는
     // 쪽은 보통 state 로 다룬다(안전 쪽).
     msg = { ...msg, entries: msg.entries.map((e) => (e?.kind === 'state' ? stateFields(e, Boolean(room.canonical)) : e)) };
+    // 9단계 Q3: 메모를 만드는 op 의 시각은 서버가 정한다(정본 적용·기록 전에). 바꾼 묶음은 replaced 로 기록·방송한다 — 보낸
+    // 쪽은 확정(ack)에서 서버 값으로 되감아 얹는다. replaced 는 서버만 붙인다(보낸 값은 버린다).
+    const stamped = stampMemoTimes(msg.entries, memoTimeOf(memoClock()));
+    msg = { ...msg, entries: stamped.entries, replaced: stamped.changed };
     if (!room.canonical) return commitOps(ws, room, msg, null);
+    // P5: 정본 처리를 기다리는 이 연결의 묶음 수. 정상 클라이언트는 확정을 받은 뒤 다음 묶음을 보낸다 — 넘기면 닫는다.
+    if ((ws.queuedBatches ?? 0) >= MAX_QUEUED_BATCHES) {
+      log(`[${room.name}] 닫음 ${who(ws)}: 확정 전 묶음 ${MAX_QUEUED_BATCHES}개를 넘음`);
+      send(ws, { type: 'error', error: `확정을 받기 전에 보낸 편집 묶음이 ${MAX_QUEUED_BATCHES}개를 넘었다` });
+      setTimeout(() => ws.close(1008, 'too-many-batches'), delayMs + 50);
+      return;
+    }
+    ws.queuedBatches = (ws.queuedBatches ?? 0) + 1;
     enqueue(room, async () => {
+      ws.queuedBatches -= 1;
       if (!room.clients.has(ws)) return;
       if (room.base === null || msg.base !== room.seq) return commitOps(ws, room, msg, null); // reject 경로
       // D6: comment 권한(편집 권한 없음)은 자기 메모만 고치고 지운다 — 정본의 메모 목록으로 확인
@@ -797,6 +847,63 @@ export function startServer({
       broadcast(room, { type: 'diverged', seq });
     }
   };
+
+  // ── 9단계 P5 한도(server/limits.mjs, 규약 §3.4) ─────────────────────────
+
+  /** 연결 수 한도: `limited` 로 알리고 닫는다(4429). scope = address | user. 클라이언트는 retryAfterMs 뒤에 다시 붙는다. */
+  const limitConnection = (ws, scope, detail, roomName = ws.helloRoom ?? '-') => {
+    log(`[${roomName}] limited connections(${scope}) ${detail}`);
+    send(ws, { type: 'limited', what: 'connections', scope, retryAfterMs: CONNECTION_RETRY_MS });
+    setTimeout(() => { if (ws.readyState === ws.OPEN) ws.close(CLOSE_LIMITED, 'limited'); }, delayMs + 50);
+  };
+
+  /** R10 캐럿 중계: 크기·꼴을 보고(넘거나 틀리면 버림) 알려진 필드만, 순서·저장 없이 참여자마다 초당 20회까지. */
+  const handleCursor = (ws, room, msg, bytes) => {
+    const fields = bytes <= MAX_CURSOR_BYTES ? cursorFields(msg) : null;
+    if (!fields) {
+      if (!ws.cursorDropLogged) { ws.cursorDropLogged = true; log(`[${room.name}] cursor 버림 ${who(ws)}: ${bytes > MAX_CURSOR_BYTES ? `${bytes}B > ${MAX_CURSOR_BYTES}B` : '꼴이 틀림'} (이 연결에서 한 번만 남김)`); }
+      return;
+    }
+    const now = Date.now();
+    const t = ws.cursorTimes ?? (ws.cursorTimes = []);
+    while (t.length && now - t[0] > 1000) t.shift();
+    if (t.length >= 20) return;
+    t.push(now);
+    const out = JSON.stringify({ type: 'cursor', clientId: ws.meta.clientId, name: ws.meta.name, seq: fields.seq, caret: fields.caret });
+    for (const other of room.clients) if (other !== ws) sendRaw(other, out);
+  };
+
+  /** resync → welcome(resync). 연결마다 1분 한도를 넘으면 `limited` 로 다시 해도 되는 때를 알린다(연결은 둔다). */
+  const handleResync = (ws, room) => {
+    if (room.base === null) return send(ws, { type: 'error', error: '아직 base 가 없다' });
+    const wait = (ws.resyncWindow ??= new RateWindow(lim.resyncPerMinute)).hit();
+    if (wait > 0) {
+      log(`[${room.name}] limited resync ${who(ws)} (1분 ${lim.resyncPerMinute}회, ${wait}ms 뒤)`);
+      return send(ws, { type: 'limited', what: 'resync', retryAfterMs: wait });
+    }
+    return welcome(room, ws, room.base, { resync: true });
+  };
+
+  /** 연결이 닫힐 때 P5 의 셈을 푼다(방에 들어가기 전에 닫힌 연결도) */
+  const releaseConnection = (ws) => {
+    clearTimeout(ws.helloTimer);
+    if (ws.countedAddress !== undefined) { addressConns.remove(ws.countedAddress); ws.countedAddress = undefined; }
+    if (ws.countedUser) { userConns.remove(ws.countedUser); ws.countedUser = null; }
+  };
+
+  /** 서버 핑: 주기마다 핑을 보내고, 앞 주기의 핑에 퐁이 없던 연결은 끊는다(브라우저는 퐁을 스스로 보낸다). */
+  const pingTimer = lim.pingIntervalMs ? setInterval(() => {
+    for (const ws of wss.clients) {
+      if (ws.alive === false) {
+        log(`[${ws.meta?.room ?? '-'}] 핑 응답 없음 ${who(ws)} — 끊음`);
+        ws.terminate();
+        continue;
+      }
+      ws.alive = false;
+      try { ws.ping(); } catch { /* 닫히는 중 */ }
+    }
+  }, lim.pingIntervalMs) : null;
+  pingTimer?.unref?.();
 
   const handleClose = (ws) => {
     const room = ws.meta && rooms.get(ws.meta.room);
@@ -917,10 +1024,19 @@ export function startServer({
     if (result.ok !== true) for (const r of targets) broadcast(r, { type: 'roundtrip', roundtrip: result });
   }));
 
-  /** POST /rooms: 정본으로 열어 검사한 뒤 새 방(0세대 기준점 = 올린 바이트 그대로)을 만든다. */
-  const createRoomFromFile = async (req, raw) => {
+  /**
+   * POST /rooms 의 본문을 읽기 전(P5): 머리의 토큰(create 권한)과 서버 상태를 본다. 통과하면 확인된 사용자 — 본문은 그 뒤에만
+   * 읽는다(권한 없는 요청이 큰 본문으로 서버를 붙잡지 못하게).
+   */
+  const beforeCreateRoom = async (req) => {
     const user = await authorizeHttp(req, null, ['create']);
     if (!canonical) throw new HttpError(501, 'no-canonical', '정본(COLLAB_CANONICAL)이 꺼져 있어 파일을 검사할 수 없다');
+    if (closed) throw new HttpError(503, 'closing', '서버를 닫는 중이다');
+    return user;
+  };
+
+  /** POST /rooms: 정본으로 열어 검사한 뒤 새 방(0세대 기준점 = 올린 바이트 그대로)을 만든다. user = beforeCreateRoom 의 답 */
+  const createRoomFromFile = async (req, raw, user) => {
     if (closed) throw new HttpError(503, 'closing', '서버를 닫는 중이다');
     try { formatOf(raw); } catch { throw new HttpError(415, 'not-hwp', 'HWP·HWPX 파일이 아니다'); }
     let packed = gzipSync(raw).toString('base64');
@@ -1047,19 +1163,27 @@ export function startServer({
   };
 
   const onRequest = createHttpHandler({
-    api: { createRoom: createRoomFromFile, download: downloadDocument },
+    api: { beforeCreate: beforeCreateRoom, createRoom: createRoomFromFile, download: downloadDocument },
     staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log,
-    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
+    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
     embedOnly: embedOnly ? { origins: embedOrigins } : null,
   });
   const httpServer = tls ? https.createServer({ cert: tls.cert, key: tls.key }, onRequest) : http.createServer(onRequest);
   httpServer.on('upgrade', (req, socket, head) => {
+    const refuse = (status, extra = '') => socket.end(`HTTP/1.1 ${status}\r\nConnection: close\r\n${extra}Content-Length: 0\r\n\r\n`);
+    // P5: 고정 웹소켓 경로(정했으면 그 경로만), 주소마다 1분 새 연결 수
+    if (!wsPathMatches(req, lim.wsPath)) return refuse('404 Not Found');
     if (closed || !originAllowed(req)) {
       log(`업그레이드 거절: Origin ${req.headers.origin ?? '-'}${closed ? ' (닫는 중)' : ''}`);
-      socket.end(`HTTP/1.1 ${closed ? '503 Service Unavailable' : '403 Forbidden'}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
-      return;
+      return refuse(closed ? '503 Service Unavailable' : '403 Forbidden');
     }
-    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req));
+    const address = clientAddress(req, lim.trustProxy);
+    const wait = connectRate.hit(address);
+    if (wait > 0) {
+      log(`업그레이드 거절: 새 연결이 주소마다 1분 ${lim.connectPerMinute}회를 넘음`);
+      return refuse('429 Too Many Requests', `Retry-After: ${Math.ceil(wait / 1000)}\r\n`);
+    }
+    wss.handleUpgrade(req, socket, head, (ws) => wss.emit('connection', ws, req, address));
   });
   const ready = new Promise((resolve, reject) => {
     httpServer.once('listening', resolve);
@@ -1068,14 +1192,27 @@ export function startServer({
   ready.catch(() => {}); // 실패는 ready 를 기다리는 쪽이 받는다
   httpServer.listen(port, host);
 
-  wss.on('connection', (ws) => {
+  wss.on('connection', (ws, req, address = '') => {
+    ws.on('error', (error) => log(`ws 오류 ${who(ws)}: ${error.code ?? ''} ${error.message}`));
+    ws.on('close', () => releaseConnection(ws));
+    // P5: 서버 핑에 답하는가, 주소마다 열린 연결 수, hello 를 기다리는 시간
+    ws.alive = true;
+    ws.on('pong', () => { ws.alive = true; });
+    if (!addressConns.add(address)) return limitConnection(ws, 'address', `열린 연결 ${addressConns.get(address)}`);
+    ws.countedAddress = address;
+    if (lim.helloTimeoutMs) {
+      ws.helloTimer = setTimeout(() => {
+        if (ws.helloRoom || ws.readyState !== ws.OPEN) return;
+        log(`hello 없음 ${lim.helloTimeoutMs}ms — 닫음`);
+        ws.close(CLOSE_HELLO_TIMEOUT, 'hello-timeout');
+      }, lim.helloTimeoutMs);
+      ws.helloTimer.unref?.();
+    }
     ws.on('message', (data) => {
-      if (data.length > maxMessageBytes) {
-        // 본문을 해석하지 않고 종류만 본다(앞부분에 type 이 있다).
-        const what = /"type"\s*:\s*"([a-z-]+)"/.exec(data.subarray(0, 64).toString())?.[1] ?? '?';
-        log(`[${ws.meta?.room ?? '-'}] too-large ${who(ws)} ${what} ${data.length}B > ${maxMessageBytes}B`);
-        send(ws, { type: 'too-large', what, bytes: data.length, limit: maxMessageBytes });
-        if (what === 'base') setTimeout(() => ws.close(), delayMs + 50);
+      // P5: 방에 들기 전(인증 전)에는 작은 메시지만 받는다. 메시지 상한(maxMessageBytes)은 ws 가 받으면서 지킨다(1009).
+      if (!ws.meta && data.length > MAX_PRE_HELLO_BYTES) {
+        log(`닫음: hello 전 메시지 ${data.length}B > ${MAX_PRE_HELLO_BYTES}B`);
+        ws.close(1009, 'too-large');
         return;
       }
       let msg;
@@ -1091,25 +1228,12 @@ export function startServer({
         case 'base': return handleBase(ws, room, msg);
         case 'ops': return handleOps(ws, room, msg);
         case 'digest': return handleDigest(ws, room, msg);
-        case 'cursor': {
-          // R10: 캐럿 중계. 순서·저장 없음, 참여자마다 초당 20회까지.
-          const now = Date.now();
-          const t = ws.cursorTimes ?? (ws.cursorTimes = []);
-          while (t.length && now - t[0] > 1000) t.shift();
-          if (t.length >= 20) return;
-          t.push(now);
-          const out = JSON.stringify({ type: 'cursor', clientId: ws.meta.clientId, name: ws.meta.name, seq: msg.seq, caret: msg.caret ?? null });
-          for (const other of room.clients) if (other !== ws) sendRaw(other, out);
-          return;
-        }
-        case 'resync':
-          if (room.base === null) return send(ws, { type: 'error', error: '아직 base 가 없다' });
-          return welcome(room, ws, room.base, { resync: true });
+        case 'cursor': return handleCursor(ws, room, msg, data.length);
+        case 'resync': return handleResync(ws, room);
         default: return send(ws, { type: 'error', error: `모르는 type: ${msg.type}` });
       }
     });
     ws.on('close', () => handleClose(ws));
-    ws.on('error', (error) => log(`ws 오류 ${who(ws)}: ${error.message}`));
   });
 
   return {
@@ -1126,6 +1250,7 @@ export function startServer({
     /** 서버를 닫는다. 저장소가 있으면 모든 방의 저장본을 쓴 뒤 닫는다(기록은 비우지 않는다 — 다시 붙는 참여자의 계보). */
     close: async () => {
       closed = true;
+      if (pingTimer) clearInterval(pingTimer);
       for (const ws of wss.clients) ws.terminate();
       if (store) await Promise.all([...rooms.values()].map((room) => enqueue(room, () => saveDoc(room, '서버 종료'))));
       for (const room of rooms.values()) { clearTimeout(room.docTimer); clearTimeout(room.generationTimer); await room.canonical?.terminate(); }

@@ -35,6 +35,14 @@ export const FORBIDDEN_NOTICE: Record<string, string> = {
   unsupported: '이 서버는 양식·메모 권한의 편집을 아직 받지 않습니다. 서버 문서로 되돌립니다',
 };
 
+/** 9단계 P5: 서버의 연결 수 한도에 걸렸을 때 — 미확정 편집은 다시 연결되면 보내진다 */
+export function limitedText(scope: 'address' | 'user', retryAfterMs: number): string {
+  const sec = Math.max(1, Math.round(retryAfterMs / 1000));
+  return scope === 'user'
+    ? `같은 계정으로 연 공동편집 창이 너무 많아 서버가 이 창의 연결을 받지 않았습니다. 다른 창을 닫으면 ${sec}초 뒤 다시 연결합니다`
+    : `이 네트워크에서 연 공동편집 연결이 너무 많아 서버가 이 창의 연결을 받지 않았습니다. ${sec}초 뒤 다시 연결합니다`;
+}
+
 export interface NoticeLine { text: string; kind: string }
 
 /** 안내 하나의 줄들(방에 들어올 때만 두 줄) */
@@ -53,6 +61,7 @@ export function noticeTexts(n: Notice): NoticeLine[] {
     case 'view-only': return [{ text: VIEW_ONLY_NOTICE, kind: 'view-only' }];
     case 'encrypted-source': return [{ text: ENCRYPTED_NOTICE, kind: 'encrypted-source' }];
     case 'roundtrip': return [{ text: roundtripText(n.result), kind: 'roundtrip' }];
+    case 'limited': return [{ text: limitedText(n.scope, n.retryAfterMs), kind: 'limited' }];
   }
 }
 

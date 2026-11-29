@@ -148,13 +148,16 @@
   fileInput.addEventListener('change', () => { $('create').disabled = !fileInput.files?.length; $('password-box').hidden = true; $('doc-password').value = ''; });
 
   let created = null;
+  // 9단계 P5: 서버가 웹소켓 경로를 정했으면(/healthz 의 wsPath) 링크에 그 경로를 싣는다(같은 출처라도)
+  let wsPath = null;
+  fetch('/healthz', { cache: 'no-store' }).then((r) => r.json()).then((h) => { if (typeof h?.wsPath === 'string' && h.wsPath.startsWith('/')) wsPath = h.wsPath; }).catch(() => {});
 
-  /** 편집기 링크: 같은 출처면 ?collab(빈 값 = 같은 출처 wss), 아니면 이 서버의 ws 주소를 싣는다. */
+  /** 편집기 링크: 같은 출처면 ?collab(빈 값 = 같은 출처 wss), 아니면(또는 웹소켓 경로가 정해졌으면) 이 서버의 ws 주소를 싣는다. */
   const linkFor = (token) => {
     let editor;
     try { editor = new URL($('editor').value || `${location.origin}/`); } catch { editor = new URL(`${location.origin}/`); }
-    const wsUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/`;
-    const collab = editor.origin === location.origin ? 'collab' : `collab=${encodeURIComponent(wsUrl)}`;
+    const wsUrl = `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}${wsPath ?? '/'}`;
+    const collab = editor.origin === location.origin && !wsPath ? 'collab' : `collab=${encodeURIComponent(wsUrl)}`;
     const frag = new URLSearchParams();
     if (token) frag.set('token', token);
     frag.set('room', created.room);

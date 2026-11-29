@@ -156,6 +156,24 @@ impl super::CollabCore {
         };
         let (field_count, field_dup) = of(IdKind::Field);
         let (instance_count, instance_dup) = of(IdKind::Instance);
+        // 9단계: 짝 없는 필드 끝 — 본문 고아 종료 마커가 앞 문단에서 시작한 필드를 가리키지 않거나(뒤에서 시작하거나 없음) 종류를
+        // 모르는 것. 다시 읽으면 짝을 못 맞춰 종류가 0 이 되고, 저장기는 그것을 내지 않으므로 내보내기를 한 번 더 거치면 사라진다
+        let mut orphans = Vec::new();
+        for (si, section) in doc.sections.iter().enumerate() {
+            let mut begun: BTreeSet<u32> = BTreeSet::new();
+            for (pi, para) in section.paragraphs.iter().enumerate() {
+                for o in &para.orphan_field_ends {
+                    if o.begin_ctrl_id == 0 || !begun.contains(&o.begin_id_ref) {
+                        orphans.push(json!([format!("{si}.{pi}"), o.begin_ctrl_id, o.begin_id_ref, o.field_id]));
+                    }
+                }
+                for c in &para.controls {
+                    if let Control::Field(f) = c {
+                        begun.insert(f.field_id);
+                    }
+                }
+            }
+        }
         let mut bins: BTreeMap<u32, usize> = BTreeMap::new();
         for c in &doc.bin_data_content {
             *bins.entry(c.id as u32).or_default() += 1;
@@ -165,6 +183,7 @@ impl super::CollabCore {
         json!({
             "fields": { "count": field_count, "dup": field_dup },
             "instances": { "count": instance_count, "dup": instance_dup },
+            "danglingFieldEnds": orphans,
             "bins": {
                 "count": doc.bin_data_content.len(), "list": doc.doc_info.bin_data_list.len(), "dup": bin_dup, "dangling": dangling,
                 // DocInfo BinData 항목(저장소 번호·확장자·종류·원본 레코드 길이) — 범위 확인의 "기존 항목이 바뀜" 을 가리는 실마리

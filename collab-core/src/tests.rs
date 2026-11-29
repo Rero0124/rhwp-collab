@@ -2654,3 +2654,44 @@ fn rewrite_keeps_bin_data_the_canonical_has_but_drops_new_unreferenced_ones() {
     assert_eq!(bins(&sent), (2, 2), "시험의 전제: 보낸 state 에는 항목이 둘");
     assert_eq!(bins(&canon.rewrite_state(&sent).unwrap()), (1, 1), "정본에 없는 참조 없는 항목은 거른다");
 }
+
+
+#[test]
+fn typing_at_a_hyperlink_end_at_paragraph_end_keeps_raw_slots() {
+    // 9단계 Q12(모두 섞은 R5 의 범위 거절에서 찾음, 업스트림 이슈 #____): 문단 끝에서 끝나는 링크의 끝에 친 글은 링크를 늘리지
+    // 않는다(시작 경계와 같은 규칙). 원시 위치(char_offsets)는 그 끝 슬롯 앞에 놓여 메모리 문서의 두 정보가 어긋났다 — 저장해
+    // 다시 읽은 문서와 견준다(저장기는 field_ranges 로 다시 쓴다).
+    let target = crate::document_core::hyperlink::HyperlinkTarget::body(0, 0);
+    let mut c = CollabCore::new(blank());
+    c.insert_text_native(0, 0, 0, "x").unwrap();
+    c.insert_hyperlink_native(&target, 0, 1, "https://example.com/a").unwrap();
+    c.insert_text_native(0, 0, 1, "편글다").unwrap();
+    let para = |d: &crate::model::document::Document| {
+        let p = &d.sections[0].paragraphs[0];
+        (p.text.clone(), p.char_offsets.clone(), p.field_ranges.iter().map(|r| (r.start_char_idx, r.end_char_idx)).collect::<Vec<_>>())
+    };
+    let reloaded = DocumentCore::from_bytes(&c.export_hwp_native().unwrap()).unwrap();
+    assert_eq!(para(&c.document).2, vec![(0, 1)], "링크는 늘지 않는다");
+    assert_eq!(para(&c.document), para(&reloaded.document), "메모리 문서의 원시 위치가 저장본과 같다");
+}
+
+#[test]
+fn hyperlink_survives_save_after_typing_at_its_end_and_inserting_a_picture() {
+    // 9단계 Q12: 위 어긋남 뒤 그 문단에 개체를 넣으면 컨트롤 순서가 틀어져(그림이 링크 필드 앞으로), 저장하면 링크가 사라졌다
+    // (혼자 쓰는 문서에서도 — 업스트림 devel 에서 재현).
+    let target = crate::document_core::hyperlink::HyperlinkTarget::body(0, 0);
+    let mut c = CollabCore::new(blank());
+    c.insert_text_native(0, 0, 0, "x").unwrap();
+    c.insert_hyperlink_native(&target, 0, 1, "https://example.com/a").unwrap();
+    c.insert_text_native(0, 0, 1, "편글다").unwrap();
+    c.replace_body_text_local_native(0, 0, 0, 1, "가한시").unwrap();
+    c.insert_text_native(0, 0, 6, "z 다동가").unwrap();
+    c.insert_picture_native(0, 0, 10, &[], &RED_PNG, 1500, 1500, 1, 1, "png", "", None, None).unwrap();
+    let kinds = |json: String| -> Vec<String> {
+        serde_json::from_str::<Value>(&json).unwrap().as_array().unwrap().iter().map(|f| f["fieldType"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(kinds(c.get_field_list_json()), vec!["hyperlink"]);
+    let reloaded = DocumentCore::from_bytes(&c.export_hwp_native().unwrap()).unwrap();
+    assert_eq!(kinds(reloaded.get_field_list_json()), vec!["hyperlink"], "저장해 다시 열어도 링크가 남는다");
+    assert_eq!(CollabCore::new(reloaded).id_audit()["danglingFieldEnds"], json!([]));
+}

@@ -219,6 +219,32 @@ index e8e68c7e..09eafe29 100644
      let time = Utc::now();
      (UNIX_EPOCH_TICKS
          + time.timestamp() * TICKS_PER_SECOND
+diff --git a/src/model/paragraph.rs b/src/model/paragraph.rs
+index 65d4ed29..f707a6a8 100644
+--- a/src/model/paragraph.rs
++++ b/src/model/paragraph.rs
+@@ -1726,7 +1726,20 @@ impl Paragraph {
+             } else {
+                 0
+             };
+-            char_end(self.char_offsets.len() - 1) + trailing_ctrl_count * 8
++            // cc-rhwp 패치(0001, 업스트림 이슈 #____): 문단 끝에서 끝나는 링크(경계 글을 밖에 두는 필드 — 아래 시작 경계와 같은
++            // 판정)의 끝에 친 글은 범위를 늘리지 않으므로, 원시 위치도 그 끝 슬롯 뒤여야 한다. 슬롯 앞에 두면 char_offsets 와
++            // field_ranges 가 어긋나고, 뒤이은 개체 넣기가 컨트롤 순서를 틀려 저장하면 링크가 사라진다. 문단 가운데의 끝은 다음
++            // 글자의 원시 위치가 이미 슬롯 뒤라 괜찮다. 지킴 시험: collab-core `typing_at_a_hyperlink_end_at_paragraph_end_keeps_raw_slots`.
++            let outside_ends = self
++                .field_ranges
++                .iter()
++                .filter(|range| {
++                    range.start_char_idx < range.end_char_idx
++                        && range.end_char_idx == text_len
++                        && keeps_boundary_text_outside(self.controls.get(range.control_idx))
++                })
++                .count() as u32;
++            char_end(self.char_offsets.len() - 1) + (trailing_ctrl_count + outside_ends) * 8
+         } else {
+             // 텍스트가 비어있을 때: 기존 컨트롤 뒤에 삽입 (각 컨트롤 = 8 code units)
+             (self.controls.len() as u32) * 8
 diff --git a/src/wasm_api.rs b/src/wasm_api.rs
 index 80882ecd..32b75208 100644
 --- a/src/wasm_api.rs

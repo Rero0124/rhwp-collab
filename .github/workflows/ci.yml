@@ -198,6 +198,10 @@ jobs:
     container:
       # 8단계 E6 과 같은 Playwright 이미지(Ubuntu 24.04, Node 24, Chromium·Firefox·WebKit 이 들어 있다)
       image: mcr.microsoft.com/playwright:v1.62.1-noble
+    env:
+      # Actions 의 컨테이너는 root 로 돌고 $HOME(/github/home)은 pwuser 것이라 Firefox 가 뜨지 않는다 — Playwright 가 알려 주는
+      # 대로 HOME=/root(첫 수동 실행 run 46252848994 의 실패)
+      HOME: /root
     steps:
       - name: git
         run: command -v git || (apt-get update && apt-get install -y --no-install-recommends git ca-certificates)

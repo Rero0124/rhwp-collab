@@ -743,6 +743,27 @@ fn multi_paragraph_delete_moves_the_following_table_paragraph_up() {
     assert_eq!(first(&c, host - 1) - end(&c, host - 2), gap, "지운 뒤에도 끝 문단 끝 → 표 문단 첫 줄 간격이 그대로");
 }
 
+/// 0001 의 리셋 조건(업스트림 #9593 PR 의 보완): 끝 문단이 새 쪽 첫머리면 그 end 는 새 쪽 좌표다. 합친 문단은 앞 쪽에 남으므로
+/// 뒤 표 문단의 쪽 리셋이 남아야 한다 — 끝 문단 end 로 재면 리셋을 놓쳐 표와 그 뒤가 앞 쪽에 이어 붙는다(쪽이 넘칠 수 있다).
+/// 원본: pic-in-head-02.hwp 구역 0 — 문단 11 은 앞 쪽 끝, 문단 12 는 새 쪽 첫머리, 문단 13 이 위아래 배치 표 호스트.
+#[test]
+fn multi_paragraph_delete_across_a_page_break_keeps_the_page_break() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/samples/pic-in-head-02.hwp");
+    let mut c = CollabCore::new(DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap());
+    let (sec, start, endp) = (0, 11, 12);
+    let first = |c: &CollabCore, p: usize| c.document.sections[sec].paragraphs[p].line_segs[0].vertical_pos;
+    let end = |c: &CollabCore, p: usize| crate::renderer::composer::paragraph_flow_end(&c.document.sections[sec].paragraphs[p]).unwrap();
+    let host_has_table = |c: &CollabCore, p: usize| c.document.sections[sec].paragraphs[p].controls.iter().any(|x| matches!(x, crate::model::control::Control::Table(t) if !t.common.treat_as_char));
+    assert!(first(&c, endp) < end(&c, start), "끝 문단은 새 쪽 첫머리다: {} vs {}", first(&c, endp), end(&c, start));
+    assert!(host_has_table(&c, endp + 1));
+    let pages = c.page_count();
+    // 문단 11 첫머리 ~ 문단 12 의 두 글자 지우기: 12 가 11 에 합쳐지고 표 문단은 12 가 된다
+    c.delete_range_native(sec, start, 0, endp, 2, None).unwrap();
+    assert!(host_has_table(&c, endp));
+    assert!(first(&c, endp) < end(&c, start), "표 문단은 새 쪽에 남는다(쪽 리셋 유지): {} vs {}", first(&c, endp), end(&c, start));
+    assert_eq!(c.page_count(), pages, "쪽 수가 그대로");
+}
+
 // ── 7단계 A: 결과 전송에 자동 범위 표시 ─────────────────────────────────────
 
 /// 자체 스냅샷을 뜨고 `edit` 를 한 뒤 범위 표시를 구한다(엔진이 state 호출 앞뒤로 하는 일). 재료는 푼다.

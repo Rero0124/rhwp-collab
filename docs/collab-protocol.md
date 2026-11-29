@@ -43,7 +43,7 @@
 | `room` | 예 | 들어갈 수 있는 방. 방 이름 하나 또는 `*`(모든 방) |
 | `exp` | 예 | 만료 시각(초 단위 NumericDate) |
 | `name` | 아니요 | 다른 사람 커서 옆에 보일 이름. 없으면 여럿이 나눠 쓰는 토큰으로 본다(아래) |
-| `scope` | 아니요 | 권한. 공백으로 구분한 목록(예: `"form comment"`). 없으면 `edit` |
+| `scope` | 아니요 | 권한. 공백으로 구분한 목록(예: `"form comment"`). 없으면 `edit`(운영 꼴 — `COLLAB_PROFILE=production` — 에서는 `roles` 도 없으면 아무 권한도 없어 들어오지 못한다) |
 | `nbf` | 아니요 | 이 시각 전에는 쓸 수 없다 |
 | `iat` | 아니요 | 발급 시각(서버는 보지 않는다) |
 
@@ -81,7 +81,8 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 `{"작성자": "edit", "검토자": "comment", "열람자": "view"}` — 값은 공백 구분 문자열 또는 배열)로 권한으로 바꾼다. 토큰의
 `roles` 클레임(배열, 또는 역할 하나의 문자열)이나 url 확인 답의 `roles` 가 그 자리다. 여러 역할이면 합치고, `scope` 도 있으면
 함께 합친다. **표에 없는 역할은 아무 권한도 주지 않는다**(기본 거부). `roles` 만 있고 표가 없거나 하나도 맞지 않으면 권한이
-없다(`edit` 로 넓히지 않는다 — `scope` 도 `roles` 도 없을 때만 `edit`). 표에 모르는 권한 이름이 있으면 서버가 시작하지 않는다.
+없다(`edit` 로 넓히지 않는다 — `scope` 도 `roles` 도 없을 때만 `edit`, 운영 꼴에서는 그때도 권한 없음). url 확인 답과 끼운
+검증 함수의 답도 같은 규칙이다. 표에 모르는 권한 이름이 있으면 서버가 시작하지 않는다.
 역할 이름은 기록·로그에 남기지 않고, 최종 권한만 `welcome.user.scope` 로 알린다.
 
 ### 2.3 바깥 시스템에 맡기기 (`COLLAB_AUTH=url`)
@@ -471,7 +472,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   정한다(128비트 무작위, base64url 22자).
 - `201 {room, invite?, inviteExpiresAt?}`. 서버가 토큰을 만들 수 있으면(`hs256`) `invite` 에 그 방 전용 초대 토큰을 권한마다
   하나씩 준다: `{edit, view, form, comment}`. 초대 토큰은 `room` = 새 방, `scope` = 그 권한, `sub: "invite"`, `name` 없음,
-  수명 `COLLAB_INVITE_TTL`(기본 24시간)이다. `url` 방식은 `{room}` 만 주고, 토큰은 바깥 시스템이 발급한다.
+  수명 `COLLAB_INVITE_TTL`(기본 24시간)이다. `url` 방식과 초대 토큰을 끈 서버(`COLLAB_INVITES=off`, 운영 꼴의 기본)는
+  `{room}` 만 주고, 토큰은 바깥 시스템이 발급한다.
 - 실패: 415(HWP·HWPX 가 아님), 422(정본이 열지 못함 — `invalid-document`; 여는 데 정본 워커 시간 제한 `COLLAB_CANONICAL_TIMEOUT_MS` 를 넘기면 `{error: "too-slow", reason: "too-slow"}` — 대개 문서가 커서다, 업로드 페이지·launcher 는 "문서가 커서 여는 데 너무 오래 걸립니다"로 알린다), 413(메시지 상한을 넘음 — `welcome` 에 실을 수 있어야 한다), 501(정본이 꺼짐).
 - **암호 문서:** 기본으로 받지 않는다 — `400 {error: "encrypted", reason: "encrypted", allowed: false}`(rhwp 의 "암호 필요"
   오류를 일반 오류 422 와 구분한다). 서버가 `COLLAB_ALLOW_ENCRYPTED=1` 이면 `allowed: true` 로 답하고, 요청 머리
@@ -612,6 +614,15 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   시각은 검사하지 않는다 — 그 값은 문서 바이트 안에 있고, 서버가 다시 쓴 바이트에도 모델의 값 그대로 남는다. 위의 결과 전송과
   같은 선이다(편집 권한은 신뢰하는 사람에게). 좁은 권한(`comment` 등)은 `state` 를 보낼 수 없으므로 메모 시각을 정할 수 없다.
 - HS256 비밀키는 32바이트 이상이어야 한다(서버가 짧은 키로는 시작하지 않는다). 저장소 밖에 둔다.
+- **운영 꼴(9단계 P4, `COLLAB_PROFILE=production`):** 닫힌 쪽이 기본이다. 인증이 꺼졌거나(없음·`none`), 출처 목록
+  (`COLLAB_ALLOWED_ORIGINS`)이 없거나, url 확인인데 다시 묻기(`COLLAB_AUTH_RECHECK`)를 껐거나, `COLLAB_ROUNDTRIP=block` 인데
+  정본이 꺼졌거나 빌드에 점검 보조가 없으면 서버가 시작하지 않는다(까닭을 모아 알린다). 권한(`scope`)도 역할(`roles`)도 없는
+  토큰·확인 답은 아무 권한도 없다(§2.2). 초대 토큰은 기본으로 만들지 않는다(`COLLAB_INVITES=on` 으로 켠다). 서버를 직접
+  띄우며 확인 방식을 넘기면 `hs256Auth`·`urlAuth` 를 `{strict: true}` 로 만든다(아니면 시작하지 않는다). 암호 문서·배포용 문서
+  받기(`COLLAB_ALLOW_ENCRYPTED`·`COLLAB_ALLOW_DISTRIBUTION`)와 원래 암호 문서의 암호 없는 내려받기(`COLLAB_ENCRYPTED_DOWNLOAD=optional`)는
+  운영 꼴에서도 막지 않고 "경고(운영 꼴): 위험을 받아들인 설정" 한 줄로 알린다. 개발 꼴(기본)은 지금
+  동작 그대로이고, 열린 설정이면 시작할 때 경고 한 줄을 남긴다. 관리 키는 어느 꼴에서도 필수가 아니다 — 없으면 "관리 API
+  꺼짐"을 남기고 관리 API 를 받지 않는다.
 - 열린 연결도 토큰의 `exp` 에 끝나고, url 확인은 연결 중에도 다시 묻는다(§2.4, 9단계 P3). 토큰 수명이 열린 편집의 수명이다.
   곧바로 끝내야 하면 관리 API(§5 `POST /admin/disconnect`)를 부른다.
 - 관리 키(`COLLAB_ADMIN_KEY`)는 32바이트 이상이고 JWT 서명 키와 달라야 한다(서버가 시작하지 않는다). 저장소 밖에 두고 서버끼리만

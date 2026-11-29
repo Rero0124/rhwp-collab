@@ -81,12 +81,27 @@ http://127.0.0.1:7700/?collab=ws://127.0.0.1:8787&room=demo&name=B
 scripts/build-studio.sh                                          # 편집기 빌드 → target/studio
 node server/token.mjs --new-secret > /안전한/경로/collab-secret    # 비밀키 (저장소 밖에 둡니다)
 
-HOST=0.0.0.0 PORT=8443 \
+HOST=0.0.0.0 PORT=8443 COLLAB_PROFILE=production \
 COLLAB_AUTH=hs256 COLLAB_AUTH_SECRET_FILE=/안전한/경로/collab-secret \
+COLLAB_ALLOWED_ORIGINS=https://호스트:8443 COLLAB_INVITES=on \
 COLLAB_TLS_CERT=/경로/cert.pem COLLAB_TLS_KEY=/경로/key.pem \
 COLLAB_STATIC_DIR=target/studio COLLAB_DATA_DIR=./data \
 node server/server.mjs
 ```
+
+`COLLAB_PROFILE=production`(운영 꼴)이면 빠진 설정이 있을 때 서버가 시작하지 않고 그 까닭을 알립니다.
+
+- 인증(`COLLAB_AUTH=hs256` 또는 `url`)과 출처 목록(`COLLAB_ALLOWED_ORIGINS` — 같은 출처로만 쓰면 이 서버의 주소)이 있어야 합니다.
+- `url` 방식이면 연결 중 다시 묻기(`COLLAB_AUTH_RECHECK`)를 끌 수 없고, `COLLAB_ROUNDTRIP=block` 이면 그 점검을 할 수 있는
+  빌드여야 합니다.
+- 권한(`scope`)도 역할(`roles`)도 없는 토큰은 들어오지 못합니다(개발 꼴에서는 편집 권한으로 봅니다).
+- 암호 문서·배포용 문서를 받거나(`COLLAB_ALLOW_ENCRYPTED`·`COLLAB_ALLOW_DISTRIBUTION`) 원래 암호 문서를 암호 없이 내려받게 하면
+  (`COLLAB_ENCRYPTED_DOWNLOAD=optional`) 시작은 하되 경고 한 줄을 남깁니다.
+- 초대 토큰(업로드 페이지·"공동편집 시작…"이 보여 주는 권한별 링크)은 기본으로 만들지 않습니다. 위처럼 업로드 페이지로 링크를
+  나눠 준다면 `COLLAB_INVITES=on` 을 줍니다. 토큰을 바깥 시스템이 발급하면 주지 않습니다.
+
+개발 꼴(기본)은 그대로이고, 열린 설정(인증 없음, 출처 목록 없음 등)으로 시작하면 시작할 때 경고 한 줄을 남깁니다. 관리 키
+(`COLLAB_ADMIN_KEY`)는 어느 꼴에서도 필수가 아니고, 없으면 "관리 API 꺼짐"을 남깁니다.
 
 방은 파일을 올려 만듭니다. 만들기 권한이 있는 토큰으로 업로드 페이지를 엽니다.
 
@@ -186,6 +201,7 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `PORT` | `8787` | 서버 포트. HTTP(S) 와 WebSocket 을 함께 받습니다 |
+| `COLLAB_PROFILE` | `development` | `production` 이면 운영 꼴: 인증·출처 목록이 없으면 시작하지 않고, 권한 없는 토큰을 거절하며, 초대 토큰을 만들지 않습니다(위 "실행 (배포)") |
 | `HOST` | `127.0.0.1` | 서버가 받을 주소. 루프백이 아니면 `COLLAB_AUTH` 를 정해야 시작합니다 |
 | `COLLAB_AUTH` | 루프백이면 `none` | 접속 확인 방식: `hs256`(JWT 공유 비밀키), `url`(바깥 인증 서버), `none`(확인 안 함). 루프백이 아닌 주소에 `none` 을 주면 경고를 남기고 뜹니다 |
 | `COLLAB_AUTH_SECRET` | 없음 | `hs256` 비밀키(32바이트 이상). `COLLAB_AUTH_SECRET_FILE` 로 파일에서 읽을 수도 있습니다 |
@@ -193,6 +209,7 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_AUTH_RECHECK` | `5m` | `url` 방식에서 열린 연결마다 다시 묻는 주기. 거절이면 그 연결을 끊고, 권한이 바뀌었으면 편집기가 곧바로 다시 들어와 새 권한을 받습니다. 인증 서버에 닿지 못하면 연결을 두고 다음 주기에 다시 묻습니다. `0` 은 끔 |
 | `COLLAB_ADMIN_KEY` | 없음 | 관리 API(`POST /admin/disconnect` 등, 서버끼리)의 키(32바이트 이상, `COLLAB_AUTH_SECRET` 과 달라야 함). `COLLAB_ADMIN_KEY_FILE` 로 파일에서 읽을 수도 있습니다. 없으면 관리 API 를 받지 않습니다 |
 | `COLLAB_INVITE_TTL` | `24h` | 방을 만들 때 서버가 만드는 초대 링크의 수명(`hs256` 만). `30m`, `7d`, 초 단위 숫자 |
+| `COLLAB_INVITES` | 개발 꼴 `on`, 운영 꼴 `off` | 방을 만들 때 초대 토큰(권한별 링크)을 만들지. `off` 면 방 이름만 돌려줍니다 |
 | `COLLAB_ROLE_MAP` | 없음 | 바깥 시스템의 역할 이름 → 권한 매핑표(JSON 파일, 예: `{"작성자":"edit","검토자":"comment","열람자":"view"}`). 표에 모르는 권한 이름이 있으면 시작하지 않습니다 |
 | `COLLAB_EMBED_ONLY` | 없음 | `1` 이면 부품 전용 모드: 편집기는 `COLLAB_EMBED_ORIGINS` 의 페이지 안(iframe)에서만 열리고, 업로드 페이지와 "공동편집 시작" 메뉴는 꺼집니다 |
 | `COLLAB_EMBED_ORIGINS` | 없음 | 편집기를 넣을 수 있는 부모 페이지 출처(쉼표로 구분, 예: `https://docs.example.com`) |
@@ -204,7 +221,7 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_ALLOW_DISTRIBUTION` | 없음 | `1` 이면 배포용 문서(복사·인쇄 제한)로도 방을 엽니다. rhwp 는 저장할 때 이 제한을 풀어 일반 문서로 쓰므로, 방의 문서와 내려받은 파일에는 제한이 없습니다(기본은 거절) |
 | `COLLAB_ALLOW_ENCRYPTED` | 없음 | `1` 이면 암호 문서로도 방을 엽니다. 문서 암호는 방을 만들 때 요청 머리 `X-Collab-Document-Password` 로 한 번 받고 저장하지 않습니다. 역방향 프록시가 요청 머리를 기록하지 않게 설정하세요. 그 방의 문서는 암호가 풀린 상태로 저장되고 오갑니다(기본은 거절) |
 | `COLLAB_ENCRYPTED_DOWNLOAD` | `require` | 원래 암호 문서였던 방을 내려받을 때. `require` 는 암호를 걸어서만 내주고(내려받는 사람이 `X-Collab-Document-Password` 로 걸 암호를 줌 — 한글은 퍼센트 인코딩 + `X-Collab-Document-Password-Encoding: uri`, 저장하지 않음), `optional` 은 암호 없이도 내줍니다 |
-| `COLLAB_ALLOWED_ORIGINS` | 없음 | 쉼표로 구분한 출처 목록. 있으면 그 밖의 브라우저 출처에서 오는 WebSocket·방 만들기를 거절합니다. 같은 출처는 언제나 허용합니다 |
+| `COLLAB_ALLOWED_ORIGINS` | 없음 | 쉼표로 구분한 출처 목록. 있으면 그 밖의 브라우저 출처에서 오는 WebSocket·방 만들기를 거절합니다. 같은 출처는 언제나 허용합니다. 운영 꼴에서는 꼭 줍니다 |
 | `COLLAB_TLS_CERT`, `COLLAB_TLS_KEY` | 없음 | PEM 인증서와 키 파일. 둘 다 있으면 HTTPS/wss 로 뜹니다 |
 | `COLLAB_STATIC_DIR` | 없음 | 함께 내줄 편집기 빌드(`scripts/build-studio.sh` 의 `target/studio`) |
 | `COLLAB_DATA_DIR` | 없음 | 문서를 저장할 디렉터리. 없으면 메모리에만 두고 서버를 끄면 사라집니다 |

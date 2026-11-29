@@ -37,6 +37,7 @@ import { LocalDocStore, formatOf } from './doc-store.mjs';
 import { Canonical, DEFAULT_PKG } from './canonical.mjs';
 import { AuthError, JOIN_SCOPES, adminKeyFromEnv, adminKeyMatches, authFromEnv, editPermission, noneAuth, normalizeUser, parseDuration } from './auth.mjs';
 import { createHttpHandler, HttpError } from './http.mjs';
+import { PROFILES, checkProfile } from './profile.mjs';
 import {
   CLOSE_HELLO_TIMEOUT, CLOSE_LIMITED, CONNECTION_RETRY_MS, ConcurrentCount, KeyedRate, MAX_CURSOR_BYTES, MAX_PRE_HELLO_BYTES,
   MAX_QUEUED_BATCHES, RateWindow, checkLimits, clientAddress, cursorFields, limitsFromEnv, wsPathMatches,
@@ -232,6 +233,8 @@ function tlsFromEnv(env) {
 
 export function startServer({
   port = 8787, host = '127.0.0.1', log = console.log,
+  /** 9단계 P4: 운영 꼴 — development(기본, 지금 동작) | production(닫힌 쪽이 기본, 빠진 설정이 있으면 시작하지 않음) */
+  profile = process.env.COLLAB_PROFILE || 'development',
   delayMs = Number(process.env.COLLAB_DELAY_MS ?? 0),
   maxMessageBytes = Number(process.env.COLLAB_MAX_MESSAGE_BYTES ?? DEFAULT_MAX_MESSAGE_BYTES),
   canonical = process.env.COLLAB_CANONICAL !== '0',
@@ -245,7 +248,7 @@ export function startServer({
   generationIdleMs = Number(process.env.COLLAB_GENERATION_IDLE_MS ?? 600_000),
   // 5단계 D1 접속 인증: { mode, verify(token, room), issue? } (server/auth.mjs). 기본은 환경 변수(COLLAB_AUTH 등) —
   // HOST 가 루프백이면 none, 아니면 설정이 없을 때 시작을 거부한다. 'none' 문자열도 받는다.
-  auth = authFromEnv(process.env, { host, warn: log }),
+  auth = authFromEnv(process.env, { host, warn: log, profile }),
   // WebSocket 업그레이드(와 POST /rooms)의 Origin 허용 목록. 같은 출처(Origin 의 호스트 = Host 헤더)는 언제나 허용.
   allowedOrigins = process.env.COLLAB_ALLOWED_ORIGINS ? process.env.COLLAB_ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean) : null,
   // 5단계 D2: 빌드한 studio 를 같은 출처로 내준다
@@ -254,6 +257,8 @@ export function startServer({
   tls = tlsFromEnv(process.env),
   // 5단계 D3: POST /rooms 가 만드는 초대 토큰의 수명(초)
   inviteTtlSec = parseDuration(process.env.COLLAB_INVITE_TTL, 86_400),
+  // 9단계 P4: POST /rooms 가 초대 토큰을 만들지 — on | off. 운영 꼴의 기본은 off(토큰은 바깥 시스템이 발급)
+  invites = process.env.COLLAB_INVITES || (profile === 'production' ? 'off' : 'on'),
   // 5단계 D5: 암호 문서를 받을지. 기본은 막는다(POST /rooms 400 encrypted, 플러그인은 base 를 올리지 않음)
   allowEncrypted = process.env.COLLAB_ALLOW_ENCRYPTED === '1',
   // 9단계 P1: 배포용(복사·인쇄 제한) HWP 를 받을지. 기본은 막는다(POST /rooms 422 distribution) — rhwp 는 저장할 때 이 보호를
@@ -316,6 +321,19 @@ export function startServer({
   if (!['require', 'optional'].includes(encryptedDownload)) throw new Error(`COLLAB_ENCRYPTED_DOWNLOAD 는 require | optional 중 하나다 (지금 ${encryptedDownload})`);
   if (allowDistribution) log('경고: COLLAB_ALLOW_DISTRIBUTION=1 — 배포용 문서로 방을 열면 복사·인쇄 제한이 풀린 일반 문서로 저장된다');
   if (allowEncrypted) log('경고: COLLAB_ALLOW_ENCRYPTED=1 — 암호 문서로 방을 열면 암호가 풀린 상태로 서버 디스크·모든 참여자·내려받은 파일에 남는다');
+  // 9단계 P4: 운영 꼴은 빠진 설정이 있으면 시작하지 않고, 개발 꼴은 열린 설정을 한 줄로 알린다(server/profile.mjs)
+  if (!PROFILES.includes(profile)) throw new Error(`COLLAB_PROFILE 은 ${PROFILES.join(' | ')} 중 하나다 (지금 ${profile})`);
+  if (!['on', 'off'].includes(invites)) throw new Error(`COLLAB_INVITES 는 on | off 중 하나다 (지금 ${invites})`);
+  const production = profile === 'production';
+  /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
+  const strictScope = production || auth.strict === true;
+  {
+    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host });
+    if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
+    if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
+    else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);
+  }
+  if (!adminKey) log('관리 API 꺼짐(COLLAB_ADMIN_KEY 없음) — /admin/… 는 받지 않는다');
   /** @type {Map<string, ReturnType<typeof createRoom>>} */
   const rooms = new Map();
   /** 닫는 중 — 그 뒤의 연결 끊김으로 저장본·세대 전환 타이머를 새로 만들지 않는다 */
@@ -471,7 +489,7 @@ export function startServer({
     if (ws.ended || ws.readyState !== ws.OPEN || closed) return;
     let user;
     try {
-      user = normalizeUser(await auth.verify(ws.auth.token, ws.meta.room), auth.roleMap ?? null);
+      user = normalizeUser(await auth.verify(ws.auth.token, ws.meta.room), auth.roleMap ?? null, { strict: strictScope });
     } catch (error) {
       if (ws.ended || ws.readyState !== ws.OPEN) return;
       if (!(error instanceof AuthError) || error.reason === 'unavailable') {
@@ -535,7 +553,7 @@ export function startServer({
   const authorizeHello = async (msg) => {
     const token = typeof msg.token === 'string' ? msg.token : '';
     if (!token) throw new AuthError('missing', '토큰이 없다');
-    const user = normalizeUser(await auth.verify(token, msg.room), auth.roleMap ?? null);
+    const user = normalizeUser(await auth.verify(token, msg.room), auth.roleMap ?? null, { strict: strictScope });
     if (!JOIN_SCOPES.some((s) => user.scope.includes(s))) throw new AuthError('scope', `방에 들어갈 권한이 없다 (${user.scope.join(' ') || '없음'})`);
     // 방은 서버가 만든다(D3) — 인증을 켜면 없는 방에 hello 로 들어갈 수 없다. 토큰을 확인한 뒤에 본다(방이 있는지 떠보지 못하게).
     if (!rooms.has(msg.room) && !(await storeHas(msg.room))) throw new AuthError('no-room', '없는 방');
@@ -1101,14 +1119,14 @@ export function startServer({
     if (!authOn) return { sub: null, name: null, scope: ['edit', 'create'] };
     const m = /^Bearer\s+(\S+)\s*$/i.exec(req.headers.authorization ?? '');
     if (!m) throw new AuthError('missing', '토큰이 없다');
-    const user = normalizeUser(await auth.verify(m[1], room), auth.roleMap ?? null);
+    const user = normalizeUser(await auth.verify(m[1], room), auth.roleMap ?? null, { strict: strictScope });
     if (!scopes.some((s) => user.scope.includes(s))) throw new AuthError('scope', `권한이 없다 (${scopes.join('·')} 필요)`);
     return user;
   };
 
   /** hs256 처럼 서버가 토큰을 만들 수 있으면 새 방의 초대 토큰(권한마다 하나, name 없음)을 만든다. */
   const makeInvites = (room) => {
-    if (typeof auth.issue !== 'function') return {};
+    if (invites !== 'on' || typeof auth.issue !== 'function') return {}; // P4: 초대 토큰을 끈 서버
     const iat = Math.floor(Date.now() / 1000);
     const exp = iat + inviteTtlSec;
     const invite = {};
@@ -1455,6 +1473,8 @@ export function startServer({
     rooms,
     /** 확인 방식 이름(none | hs256 | url | 끼운 함수의 이름) */
     authMode: auth.mode,
+    /** 9단계 P4: development | production */
+    profile,
     /** HTTPS/wss 로 떴는지 */
     secure: Boolean(tls),
     /** 실제로 열린 포트 (port: 0 으로 띄웠을 때) */
@@ -1506,7 +1526,7 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     () => {
       const shown = host.includes(':') ? `[${host}]` : host;
       const [h, w] = server.secure ? ['https', 'wss'] : ['http', 'ws'];
-      console.log(`cc-rhwp collab server: ${w}://${shown}:${server.port} (인증 ${server.authMode}${process.env.COLLAB_STATIC_DIR ? `, 편집기 ${h}://${shown}:${server.port}/` : ''}, 업로드 ${h}://${shown}:${server.port}/upload)`);
+      console.log(`cc-rhwp collab server: ${w}://${shown}:${server.port} (${server.profile === 'production' ? '운영 꼴, ' : ''}인증 ${server.authMode}${process.env.COLLAB_STATIC_DIR ? `, 편집기 ${h}://${shown}:${server.port}/` : ''}, 업로드 ${h}://${shown}:${server.port}/upload)`);
     },
     (error) => { console.error(error.message); process.exit(1); },
   );

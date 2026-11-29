@@ -1,0 +1,67 @@
+// 9단계 P4 운영 꼴 (docs/collab-protocol.md §6, README "운영 꼴").
+//
+// COLLAB_PROFILE=production 하나로 운영에 필요한 설정을 묶어 확인한다. 운영 꼴은 닫힌 쪽이 기본이고, 빠진 설정이 있으면
+// 서버가 시작하지 않는다. 개발 꼴(기본)은 지금 동작 그대로이고, 열린 설정으로 시작하면 시작할 때 경고 한 줄을 남긴다.
+//
+//   운영 꼴에서 시작을 거절하는 것
+//     - 인증이 꺼졌다(COLLAB_AUTH 가 없거나 none)
+//     - 권한(scope)도 역할(roles)도 없는 토큰·확인 답을 edit 로 보는 확인 방식(서버가 만든 hs256·url 은 운영 꼴에서 거절로 만든다 —
+//       직접 만든 hs256Auth·urlAuth 를 넘기면 { strict: true } 로 만들어야 한다)
+//     - 출처 목록(COLLAB_ALLOWED_ORIGINS)이 없다
+//     - url 확인인데 연결 중 다시 묻기를 껐다(COLLAB_AUTH_RECHECK=0)
+//     - COLLAB_ROUNDTRIP=block 인데 정본이 꺼졌거나, 빌드에 왕복 점검 보조가 없다
+//   운영 꼴의 기본값: 초대 토큰 끔(COLLAB_INVITES, 켜려면 on)
+//   운영 꼴에서도 경고만 하는 것(받아들인 위험): 암호 문서·배포용 문서 받기, 원래 암호 문서를 암호 없이 내려받기
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { isLoopback } from './auth.mjs';
+
+export const PROFILES = ['development', 'production'];
+
+/** 빌드한 rhwp 패키지에 왕복 점검 보조(collabRoundtripCheck)가 있는가 — 정본 워커의 capabilities 와 같은 기준(그 메서드가 있는가) */
+export function pkgHasRoundtripCheck(pkg) {
+  try {
+    return /\bcollabRoundtripCheck\s*\(/.test(readFileSync(path.join(pkg, 'rhwp.js'), 'utf8'));
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 설정을 꼴에 비춰 본다 → { errors, warnings }. errors 가 있으면 서버는 시작하지 않는다(운영 꼴). warnings 는 개발 꼴의 열린
+ * 설정, 운영 꼴에서는 받아들인 위험(둘 다 시작할 때 한 줄로 남긴다). 값은 startServer 가 받은 그대로다.
+ */
+export function checkProfile({
+  profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, host,
+  allowDistribution = false, encryptedDownload = 'require',
+  hasRoundtripCheck = () => pkgHasRoundtripCheck(pkg),
+}) {
+  const errors = [];
+  const open = [];
+  const authOn = auth.mode !== 'none';
+  const originsGiven = Array.isArray(allowedOrigins) && allowedOrigins.length > 0;
+  const builtIn = auth.mode === 'hs256' || auth.mode === 'url';
+  const recheckOff = auth.recheck === true && !(authRecheckSec > 0);
+  const roundtripBlockBroken = roundtripMode === 'block' && (!canonical || !hasRoundtripCheck());
+  // 받아들인 위험 — 운영 꼴에서도 시작은 하되 경고한다
+  const risky = [];
+  if (allowEncrypted) risky.push('암호 문서 받음(COLLAB_ALLOW_ENCRYPTED)');
+  if (allowDistribution) risky.push('배포용 문서 받음(COLLAB_ALLOW_DISTRIBUTION)');
+  if (encryptedDownload === 'optional') risky.push('원래 암호 문서를 암호 없이 내려받음(COLLAB_ENCRYPTED_DOWNLOAD=optional)');
+  if (profile === 'production') {
+    if (!authOn) errors.push('인증이 꺼져 있다 — COLLAB_AUTH(hs256 | url)를 정한다');
+    if (builtIn && auth.strict !== true) errors.push('권한도 역할도 없는 토큰을 edit 로 보는 확인 방식이다 — 직접 만든 hs256Auth·urlAuth 는 { strict: true } 로 만든다');
+    if (!originsGiven) errors.push('COLLAB_ALLOWED_ORIGINS(편집기를 여는 페이지의 출처, 쉼표로 구분)가 없다');
+    if (recheckOff) errors.push('url 확인인데 연결 중 다시 묻기를 껐다 — COLLAB_AUTH_RECHECK 를 0 보다 크게 둔다');
+    if (roundtripBlockBroken) errors.push(canonical ? 'COLLAB_ROUNDTRIP=block 인데 이 빌드에 왕복 점검 보조가 없다' : 'COLLAB_ROUNDTRIP=block 인데 정본(COLLAB_CANONICAL)이 꺼져 있다');
+    return { errors, warnings: risky };
+  }
+  if (!authOn) open.push(isLoopback(host) ? '인증 없음(이 컴퓨터만)' : '인증 없음');
+  if (authOn && auth.strict !== true) open.push('권한 없는 토큰은 edit');
+  if (!originsGiven) open.push('출처 목록 없음');
+  if (authOn && typeof auth.issue === 'function' && invites === 'on') open.push('초대 토큰 켬');
+  if (recheckOff) open.push('url 다시 묻기 꺼짐');
+  if (roundtripBlockBroken) open.push('COLLAB_ROUNDTRIP=block 이지만 점검 보조 없음(점검 없이 방을 만듦)');
+  open.push(...risky);
+  return { errors: [], warnings: open };
+}

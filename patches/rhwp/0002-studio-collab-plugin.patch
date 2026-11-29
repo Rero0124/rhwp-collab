@@ -1,3 +1,25 @@
+diff --git a/rhwp-studio/src/ai/settings/key-store.ts b/rhwp-studio/src/ai/settings/key-store.ts
+index c30b902c..16862ed0 100644
+--- a/rhwp-studio/src/ai/settings/key-store.ts
++++ b/rhwp-studio/src/ai/settings/key-store.ts
+@@ -12,6 +12,7 @@
+  * 키는 로그·오류 메시지·전역 객체에 싣지 않는다.
+  */
+ import type { AiProviderId } from '../provider/models.ts';
++import { browserStorageAllowedByBuild } from '../../core/cc-rhwp-build.ts';
+ 
+ export const PBKDF2_ITERATIONS = 310_000;
+ const MAX_KEY_LENGTH = 512;
+@@ -289,7 +290,8 @@ function request<T>(req: IDBRequest<T>): Promise<T> {
+ export async function openIndexedDbKeyBackend(): Promise<KeyBackend | null> {
+   let db: IDBDatabase;
+   try {
+-    if (typeof indexedDB === 'undefined') return null;
++    // cc-rhwp(9단계 P7): 브라우저 저장소를 끈 빌드는 세션 모드(탭 메모리)로
++    if (!browserStorageAllowedByBuild() || typeof indexedDB === 'undefined') return null;
+     const open = indexedDB.open(DB_NAME, 1);
+     open.onupgradeneeded = () => {
+       if (!open.result.objectStoreNames.contains(STORE_NAME)) {
 diff --git a/rhwp-studio/src/command/commands/file.ts b/rhwp-studio/src/command/commands/file.ts
 index 367e3451..9f5446e5 100644
 --- a/rhwp-studio/src/command/commands/file.ts
@@ -102,6 +124,29 @@ index f1b62473..09798c9b 100644
    /** 다이얼로그가 필요해 자동화가 거절 (`opensDialog`) */
    | 'needs-dialog'
    /** `execute` 가 예외를 던짐 */
+diff --git a/rhwp-studio/src/core/cc-rhwp-build.ts b/rhwp-studio/src/core/cc-rhwp-build.ts
+new file mode 100644
+index 00000000..2a5847c6
+--- /dev/null
++++ b/rhwp-studio/src/core/cc-rhwp-build.ts
+@@ -0,0 +1,17 @@
++/**
++ * cc-rhwp(9단계 P7): 붙이는 쪽이 0002 위에 자기 패치를 얹지 않아도 되게 하는 빌드 손잡이. vite.config.ts 가 빌드할 때 정한다.
++ *
++ * - `CC_RHWP_NO_FORM_ACTIONS=1`: 문서 양식 단추의 명령(스크립트) 실행을 끈다. 다시 켜는 API(`rhwpStudio.forms.setActionsEnabled`)도
++ *   닫힌다 — 켜려 하면 던진다.
++ * - `CC_RHWP_NO_BROWSER_STORAGE=1`: studio 의 브라우저 저장소(IndexedDB — 되살리기 초안·문서 이력·최근 문서·AI 키)를 쓰지 않는다.
++ *   그 기능들은 IndexedDB 를 쓸 수 없는 창(사생활 보호 창 등)과 같이 탭 메모리로만 동작한다.
++ *
++ * 값을 정의하지 않은 곳(노드에서 도는 시험 등)에서는 켜진 것으로 본다.
++ */
++export function formActionsAllowedByBuild(): boolean {
++  return typeof __CC_RHWP_FORM_ACTIONS__ === 'undefined' || __CC_RHWP_FORM_ACTIONS__ !== false;
++}
++
++export function browserStorageAllowedByBuild(): boolean {
++  return typeof __CC_RHWP_BROWSER_STORAGE__ === 'undefined' || __CC_RHWP_BROWSER_STORAGE__ !== false;
++}
 diff --git a/rhwp-studio/src/core/document-dirty-state.ts b/rhwp-studio/src/core/document-dirty-state.ts
 index c28ff9b9..5cbcf759 100644
 --- a/rhwp-studio/src/core/document-dirty-state.ts
@@ -181,6 +226,27 @@ index 00000000..386c0d0e
 +    try { listener(); } catch (error) { console.warn('[FontPolicy] 구독자 오류', error); }
 +  }
 +}
+diff --git a/rhwp-studio/src/core/form-action-policy.ts b/rhwp-studio/src/core/form-action-policy.ts
+index c764a822..1f6b42ca 100644
+--- a/rhwp-studio/src/core/form-action-policy.ts
++++ b/rhwp-studio/src/core/form-action-policy.ts
+@@ -1,10 +1,14 @@
+ // A read-only host can revoke button execution without changing saved scripts.
+ // Every final application checks this again, including already running Workers.
+-let enabled = true;
++import { formActionsAllowedByBuild } from './cc-rhwp-build.ts';
++
++// cc-rhwp(9단계 P7): 빌드에서 끈 단추 실행(`CC_RHWP_NO_FORM_ACTIONS=1`)은 처음부터 꺼져 있고 다시 켤 수 없다
++let enabled = formActionsAllowedByBuild();
+ export function setFormActionsEnabled(value: boolean): void {
+   if (typeof value !== 'boolean') throw new TypeError('Expected a boolean');
++  if (value && !formActionsAllowedByBuild()) throw new Error('FORM_ACTION_DISABLED_BY_BUILD: 이 빌드는 명령 단추 실행을 끄고 만들었습니다.');
+   enabled = value;
+ }
+ export function assertFormActionsEnabled(): void {
+-  if (!enabled) throw new Error('FORM_ACTION_READ_ONLY: 호스트가 명령 단추 실행을 허용하지 않습니다.');
++  if (!enabled || !formActionsAllowedByBuild()) throw new Error('FORM_ACTION_READ_ONLY: 호스트가 명령 단추 실행을 허용하지 않습니다.');
+ }
 diff --git a/rhwp-studio/src/core/wasm-bridge.ts b/rhwp-studio/src/core/wasm-bridge.ts
 index 9c713c46..edf3ca82 100644
 --- a/rhwp-studio/src/core/wasm-bridge.ts
@@ -1560,6 +1626,28 @@ index 00000000..0ef15593
 +  // 글자 하나(공백 포함, Alt 조합으로 나오는 글자 포함). 'ArrowLeft'·'F5'·'Shift' 처럼 이름이 긴 키는 넣는 키가 아니다.
 +  return [...e.key].length === 1;
 +}
+diff --git a/rhwp-studio/src/history/idb-store.ts b/rhwp-studio/src/history/idb-store.ts
+index 9f2c8150..fff93d05 100644
+--- a/rhwp-studio/src/history/idb-store.ts
++++ b/rhwp-studio/src/history/idb-store.ts
+@@ -6,6 +6,7 @@
+ 
+ import type { CompareDocumentSnapshot } from '@/compare/types';
+ import type { DocHistoryEntryMeta } from './types';
++import { browserStorageAllowedByBuild } from '../core/cc-rhwp-build.ts';
+ 
+ const DB_NAME = 'rhwpStudioDocHistory';
+ const DB_VER = 1;
+@@ -28,7 +29,8 @@ export type HistoryPayload =
+   | { kind: 'legacy'; bytes: Uint8Array };
+ 
+ function idbAvailable(): boolean {
+-  return typeof indexedDB !== 'undefined';
++  // cc-rhwp(9단계 P7): 브라우저 저장소를 끈 빌드(`CC_RHWP_NO_BROWSER_STORAGE=1`)는 IndexedDB 가 없는 창처럼 탭 메모리만 쓴다
++  return browserStorageAllowedByBuild() && typeof indexedDB !== 'undefined';
+ }
+ 
+ function openDb(): Promise<IDBDatabase | null> {
 diff --git a/rhwp-studio/src/main.ts b/rhwp-studio/src/main.ts
 index 50b4215d..ebbef6ad 100644
 --- a/rhwp-studio/src/main.ts
@@ -2415,6 +2503,50 @@ index 571e2b4d..7a82c753 100644
    /** 진행 중인 트랜잭션 수. 0 이 될 때까지 unload 는 기다린다. */
    activeTx: number;
  }
+diff --git a/rhwp-studio/src/recent/recent-store.ts b/rhwp-studio/src/recent/recent-store.ts
+index d68402fc..459a150d 100644
+--- a/rhwp-studio/src/recent/recent-store.ts
++++ b/rhwp-studio/src/recent/recent-store.ts
+@@ -16,6 +16,7 @@
+  */
+ 
+ import type { FileSystemFileHandleLike } from '@/command/file-system-access';
++import { browserStorageAllowedByBuild } from '../core/cc-rhwp-build.ts';
+ 
+ const DB_NAME = 'rhwpStudioRecent';
+ const DB_VER = 1;
+@@ -54,7 +55,8 @@ export interface RecentDocInput {
+ const memory = new Map<string, RecentDoc>();
+ 
+ function idbAvailable(): boolean {
+-  return typeof indexedDB !== 'undefined';
++  // cc-rhwp(9단계 P7): 브라우저 저장소를 끈 빌드(`CC_RHWP_NO_BROWSER_STORAGE=1`)는 IndexedDB 가 없는 창처럼 탭 메모리만 쓴다
++  return browserStorageAllowedByBuild() && typeof indexedDB !== 'undefined';
+ }
+ 
+ function createRecentId(): string {
+diff --git a/rhwp-studio/src/recovery/autosave-store.ts b/rhwp-studio/src/recovery/autosave-store.ts
+index 82f12912..77f3743d 100644
+--- a/rhwp-studio/src/recovery/autosave-store.ts
++++ b/rhwp-studio/src/recovery/autosave-store.ts
+@@ -6,6 +6,7 @@
+  */
+ 
+ import type { RecoveryEnvelope } from './recovery-crypto.ts';
++import { browserStorageAllowedByBuild } from '../core/cc-rhwp-build.ts';
+ 
+ const DB_NAME = 'rhwpStudioAutosave';
+ const DB_VER = 1;
+@@ -28,7 +29,8 @@ type DraftRow = Omit<AutosaveDraft, 'data'> & { data?: ArrayBuffer };
+ const memory = new Map<string, AutosaveDraft>();
+ 
+ function idbAvailable(): boolean {
+-  return typeof indexedDB !== 'undefined';
++  // cc-rhwp(9단계 P7): 브라우저 저장소를 끈 빌드(`CC_RHWP_NO_BROWSER_STORAGE=1`)는 IndexedDB 가 없는 창처럼 탭 메모리만 쓴다
++  return browserStorageAllowedByBuild() && typeof indexedDB !== 'undefined';
+ }
+ 
+ function cloneBytes(bytes: Uint8Array): Uint8Array {
 diff --git a/rhwp-studio/src/ui/find-dialog.ts b/rhwp-studio/src/ui/find-dialog.ts
 index 6407dd3b..64e6d105 100644
 --- a/rhwp-studio/src/ui/find-dialog.ts
@@ -2510,10 +2642,10 @@ index f0ae3abb..189f662f 100644
 +  return new HwpSavePasswordDialog(fileName, emptyPassword).showAsync();
  }
 diff --git a/rhwp-studio/src/vite-env.d.ts b/rhwp-studio/src/vite-env.d.ts
-index cc5860ac..870d1a52 100644
+index cc5860ac..779d5317 100644
 --- a/rhwp-studio/src/vite-env.d.ts
 +++ b/rhwp-studio/src/vite-env.d.ts
-@@ -6,3 +6,8 @@ declare const __RHWP_DISABLE_EXTERNAL_WEBFONTS__: boolean;
+@@ -6,3 +6,12 @@ declare const __RHWP_DISABLE_EXTERNAL_WEBFONTS__: boolean;
  declare const __RHWP_HWPCTRL__: boolean;
  /** AI 도우미 플러그인을 이 빌드에 포함하는가 (`RHWP_WITHOUT_AI=1` 이면 false). */
  declare const __RHWP_AI__: boolean;
@@ -2522,6 +2654,83 @@ index cc5860ac..870d1a52 100644
 + * (`CC_RHWP_COLLAB_LAUNCHER=1`, scripts/build-studio.sh)와 `COLLAB_DEV_SERVER` 를 준 개발 서버만 true.
 + */
 +declare const __CC_RHWP_COLLAB_LAUNCHER__: boolean;
++/** cc-rhwp(9단계 P7): 문서 양식 단추의 명령 실행을 이 빌드에서 허용하는가(`CC_RHWP_NO_FORM_ACTIONS=1` 이면 false — 다시 켤 수 없음). */
++declare const __CC_RHWP_FORM_ACTIONS__: boolean;
++/** cc-rhwp(9단계 P7): studio 의 IndexedDB 저장소(되살리기 초안·이력·최근 문서·AI 키)를 쓰는가(`CC_RHWP_NO_BROWSER_STORAGE=1` 이면 false). */
++declare const __CC_RHWP_BROWSER_STORAGE__: boolean;
+diff --git a/rhwp-studio/tests/cc-rhwp-build-knobs.test.ts b/rhwp-studio/tests/cc-rhwp-build-knobs.test.ts
+new file mode 100644
+index 00000000..9271e7e9
+--- /dev/null
++++ b/rhwp-studio/tests/cc-rhwp-build-knobs.test.ts
+@@ -0,0 +1,67 @@
++// cc-rhwp(9단계 P7) 빌드 손잡이: 문서 양식 단추 실행 끄기(다시 켜는 API 도 닫힘), 브라우저 저장소(IndexedDB) 끄기.
++// vite 가 빌드할 때 정하는 값을 전역으로 흉내 내고, 모듈을 새로 읽어(쿼리 문자열) 처음 값을 본다.
++import test from 'node:test';
++import assert from 'node:assert/strict';
++
++type Globals = typeof globalThis & { __CC_RHWP_FORM_ACTIONS__?: boolean; __CC_RHWP_BROWSER_STORAGE__?: boolean; indexedDB?: unknown };
++const g = globalThis as Globals;
++let fresh = 0;
++const load = <T>(path: string): Promise<T> => import(`${path}?knob=${++fresh}`) as Promise<T>;
++type Policy = typeof import('../src/core/form-action-policy.ts');
++
++test('손잡이를 정하지 않으면(노드 시험·기본 빌드) 지금처럼: 단추 실행을 끄고 다시 켤 수 있다', async () => {
++  delete g.__CC_RHWP_FORM_ACTIONS__;
++  const p = await load<Policy>('../src/core/form-action-policy.ts');
++  p.assertFormActionsEnabled();
++  p.setFormActionsEnabled(false);
++  assert.throws(() => p.assertFormActionsEnabled(), /FORM_ACTION_READ_ONLY/);
++  p.setFormActionsEnabled(true);
++  p.assertFormActionsEnabled();
++});
++
++test('CC_RHWP_NO_FORM_ACTIONS 빌드: 처음부터 꺼져 있고, 다시 켜는 API 는 던진다(끄기는 된다)', async () => {
++  g.__CC_RHWP_FORM_ACTIONS__ = false;
++  try {
++    const p = await load<Policy>('../src/core/form-action-policy.ts');
++    assert.throws(() => p.assertFormActionsEnabled(), /FORM_ACTION_READ_ONLY/);
++    assert.throws(() => p.setFormActionsEnabled(true), /FORM_ACTION_DISABLED_BY_BUILD/);
++    assert.throws(() => p.assertFormActionsEnabled(), /FORM_ACTION_READ_ONLY/, '켜려다 실패해도 꺼진 그대로');
++    p.setFormActionsEnabled(false);
++  } finally {
++    delete g.__CC_RHWP_FORM_ACTIONS__;
++  }
++});
++
++test('CC_RHWP_NO_BROWSER_STORAGE 빌드: 최근 문서·문서 이력·되살리기 초안·AI 키가 IndexedDB 를 열지 않고 탭 메모리로 동작한다', async () => {
++  let opened = 0;
++  g.indexedDB = { open() { opened += 1; throw new Error('IndexedDB 를 열면 안 된다'); } };
++  g.__CC_RHWP_BROWSER_STORAGE__ = false;
++  try {
++    const recent = await load<typeof import('../src/recent/recent-store.ts')>('../src/recent/recent-store.ts');
++    await recent.addRecentDoc({ fileName: '보고서.hwp', sourceFormat: 'hwp' });
++    assert.equal((await recent.listRecentDocs()).length, 1, '최근 문서는 탭 메모리에만');
++    const drafts = await load<typeof import('../src/recovery/autosave-store.ts')>('../src/recovery/autosave-store.ts');
++    await drafts.saveAutosaveDraft({ id: drafts.createAutosaveDraftId(), fileName: '보고서.hwp', sourceFormat: 'hwp', savedAt: 1, byteLength: 3, data: new Uint8Array([1, 2, 3]) });
++    assert.equal((await drafts.listAutosaveDrafts()).length, 1, '되살리기 초안은 탭 메모리에만');
++    const history = await load<typeof import('../src/history/idb-store.ts')>('../src/history/idb-store.ts');
++    assert.deepEqual(await history.listHistoryMeta(), [], '문서 이력은 IndexedDB 를 열지 않고 읽는다');
++    const keys = await load<typeof import('../src/ai/settings/key-store.ts')>('../src/ai/settings/key-store.ts');
++    assert.equal(await keys.openIndexedDbKeyBackend(), null, 'AI 키는 세션 모드로');
++    assert.equal(opened, 0, 'IndexedDB.open 을 부르지 않았다');
++  } finally {
++    delete g.__CC_RHWP_BROWSER_STORAGE__;
++    delete g.indexedDB;
++  }
++});
++
++test('저장소 손잡이를 정하지 않으면 IndexedDB 를 쓴다(있을 때)', async () => {
++  let opened = 0;
++  g.indexedDB = { open() { opened += 1; throw new Error('열기 시도'); } };
++  try {
++    const keys = await load<typeof import('../src/ai/settings/key-store.ts')>('../src/ai/settings/key-store.ts');
++    assert.equal(await keys.openIndexedDbKeyBackend(), null, '열기가 실패하면 null');
++    assert.equal(opened, 1, '열려고 했다');
++  } finally {
++    delete g.indexedDB;
++  }
++});
 diff --git a/rhwp-studio/tests/plugin-autosave-suspend.test.ts b/rhwp-studio/tests/plugin-autosave-suspend.test.ts
 new file mode 100644
 index 00000000..5052f728
@@ -3804,10 +4013,10 @@ index 564f230e..cadde804 100644
    },
    "include": ["src"]
 diff --git a/rhwp-studio/vite.config.ts b/rhwp-studio/vite.config.ts
-index 58c83bdd..11b9f48d 100644
+index 58c83bdd..08d52c77 100644
 --- a/rhwp-studio/vite.config.ts
 +++ b/rhwp-studio/vite.config.ts
-@@ -25,6 +25,13 @@ const withHwpctrl = process.env.RHWP_WITHOUT_HWPCTRL !== '1';
+@@ -25,6 +25,20 @@ const withHwpctrl = process.env.RHWP_WITHOUT_HWPCTRL !== '1';
   * AI 청크와 제공자 SDK 가 산출물에 남지 않는다.
   */
  const withAi = process.env.RHWP_WITHOUT_AI !== '1';
@@ -3818,21 +4027,30 @@ index 58c83bdd..11b9f48d 100644
 +const collabDevServer = process.env.COLLAB_DEV_SERVER ?? '';
 +/** cc-rhwp: "공동편집 시작" 메뉴를 묶는가 — 서버가 같은 출처로 내주는 빌드(build-studio)와 위 개발 서버만. */
 +const withCollabLauncher = process.env.CC_RHWP_COLLAB_LAUNCHER === '1' || collabDevServer !== '';
++/**
++ * cc-rhwp(9단계 P7) 빌드 손잡이(src/core/cc-rhwp-build.ts): 다른 시스템에 붙이는 쪽이 0002 위에 자기 패치를 얹지 않고 끈다.
++ * `CC_RHWP_NO_FORM_ACTIONS=1` 은 문서 양식 단추의 명령 실행과 그것을 다시 켜는 API 를, `CC_RHWP_NO_BROWSER_STORAGE=1` 은 studio 의
++ * IndexedDB 저장소(되살리기 초안·이력·최근 문서·AI 키)를 끈다.
++ */
++const withFormActions = process.env.CC_RHWP_NO_FORM_ACTIONS !== '1';
++const withBrowserStorage = process.env.CC_RHWP_NO_BROWSER_STORAGE !== '1';
  
  export default defineConfig({
    define: {
-@@ -36,6 +43,10 @@ export default defineConfig({
+@@ -36,6 +50,12 @@ export default defineConfig({
      ),
      __RHWP_HWPCTRL__: JSON.stringify(withHwpctrl),
      __RHWP_AI__: JSON.stringify(withAi),
 +    __CC_RHWP_COLLAB_LAUNCHER__: JSON.stringify(withCollabLauncher),
++    __CC_RHWP_FORM_ACTIONS__: JSON.stringify(withFormActions),
++    __CC_RHWP_BROWSER_STORAGE__: JSON.stringify(withBrowserStorage),
 +    // cc-rhwp: 개발 서버에서만 — 편집기(7700)와 공동편집 서버가 다른 출처라 링크에 서버의 ws 주소를 싣는다(빌드는 빈 값 =
 +    // 같은 출처 wss). 개발 서버는 HMR 이 같은 출처 웹소켓을 쓰므로 ws 를 넘기지 않는다.
 +    __CC_RHWP_COLLAB_DEV_WS__: JSON.stringify(collabDevServer ? `${collabDevServer.replace(/^http/, 'ws').replace(/\/+$/, '')}/` : ''),
    },
    resolve: {
      alias: {
-@@ -47,6 +58,10 @@ export default defineConfig({
+@@ -47,6 +67,10 @@ export default defineConfig({
        // 플러그인 패키지 — 동적 import 로만 들어오므로 별도 청크가 된다.
        // 올리지 않으면 코드도 로드되지 않는다(플러그인 없는 studio 의 초기 비용 0).
        '@rhwp/hwpctrl/studio-plugin': resolve(configDir, '..', 'npm', 'hwpctrl-ocx', 'src', 'studio-plugin.mjs'),
@@ -3843,7 +4061,7 @@ index 58c83bdd..11b9f48d 100644
      },
    },
    // AI SDK 는 질문할 때 동적 import 로만 들어온다. 개발 서버가 그때 처음 발견하면 의존성을
-@@ -57,14 +72,18 @@ export default defineConfig({
+@@ -57,14 +81,18 @@ export default defineConfig({
    server: {
      host: '127.0.0.1',
      port: 7700,
@@ -3870,7 +4088,7 @@ index 58c83bdd..11b9f48d 100644
      } : undefined,
      fs: {
        // [Task #741 후속] 외부 file path 그림 영역 영역 samples/ dir 영역 영역 fetch 가능 영역.
-@@ -75,6 +94,8 @@ export default defineConfig({
+@@ -75,6 +103,8 @@ export default defineConfig({
          subsecondWasmDir,
          resolve(configDir, '..', 'samples'),
          resolve(configDir, '..', 'npm', 'editor'),

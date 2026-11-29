@@ -10,6 +10,7 @@
 //     - 출처 목록(COLLAB_ALLOWED_ORIGINS)이 없다
 //     - url 확인인데 연결 중 다시 묻기를 껐다(COLLAB_AUTH_RECHECK=0)
 //     - COLLAB_ROUNDTRIP=block 인데 정본이 꺼졌거나, 빌드에 왕복 점검 보조가 없다
+//     - 끼워 쓰기 출처 목록(COLLAB_EMBED_ORIGINS — 편집기 HTML 의 frame-ancestors, 9단계 P7)이 없다. 넣지 않으면 none
 //   운영 꼴의 기본값: 초대 토큰 끔(COLLAB_INVITES, 켜려면 on)
 //   운영 꼴에서도 경고만 하는 것(받아들인 위험): 암호 문서·배포용 문서 받기, 원래 암호 문서를 암호 없이 내려받기
 import { readFileSync } from 'node:fs';
@@ -33,7 +34,7 @@ export function pkgHasRoundtripCheck(pkg) {
  */
 export function checkProfile({
   profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, host,
-  allowDistribution = false, encryptedDownload = 'require',
+  allowDistribution = false, encryptedDownload = 'require', embedOrigins = [],
   hasRoundtripCheck = () => pkgHasRoundtripCheck(pkg),
 }) {
   const errors = [];
@@ -54,11 +55,13 @@ export function checkProfile({
     if (!originsGiven) errors.push('COLLAB_ALLOWED_ORIGINS(편집기를 여는 페이지의 출처, 쉼표로 구분)가 없다');
     if (recheckOff) errors.push('url 확인인데 연결 중 다시 묻기를 껐다 — COLLAB_AUTH_RECHECK 를 0 보다 크게 둔다');
     if (roundtripBlockBroken) errors.push(canonical ? 'COLLAB_ROUNDTRIP=block 인데 이 빌드에 왕복 점검 보조가 없다' : 'COLLAB_ROUNDTRIP=block 인데 정본(COLLAB_CANONICAL)이 꺼져 있다');
+    if (embedOrigins.length === 0) errors.push('COLLAB_EMBED_ORIGINS(편집기를 iframe 으로 넣을 페이지의 출처 — 넣지 않으면 none, 같은 출처만이면 self)가 없다');
     return { errors, warnings: risky };
   }
   if (!authOn) open.push(isLoopback(host) ? '인증 없음(이 컴퓨터만)' : '인증 없음');
   if (authOn && auth.strict !== true) open.push('권한 없는 토큰은 edit');
   if (!originsGiven) open.push('출처 목록 없음');
+  if (embedOrigins.length === 0) open.push('끼워 쓰기 출처 목록 없음(어느 페이지나 편집기를 iframe 으로 넣을 수 있음)');
   if (authOn && typeof auth.issue === 'function' && invites === 'on') open.push('초대 토큰 켬');
   if (recheckOff) open.push('url 다시 묻기 꺼짐');
   if (roundtripBlockBroken) open.push('COLLAB_ROUNDTRIP=block 이지만 점검 보조 없음(점검 없이 방을 만듦)');

@@ -180,8 +180,10 @@ const EMBED_ONLY_PAGE = `<!doctype html><html lang="ko"><head><meta charset="utf
  * @param {null | { origins: string[] }} [opts.embedOnly] 6단계 S3 부품 전용 모드: 편집기 HTML 에 CSP frame-ancestors, 최상위
  *   탐색(Sec-Fetch-Dest: document)은 403 안내 페이지, 업로드 페이지 끔
  */
-export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originAllowed, log, health = () => ({}), embedOnly = null }) {
-  const frameAncestors = embedOnly ? { 'content-security-policy': `frame-ancestors ${embedOnly.origins.join(' ')}` } : {};
+export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originAllowed, log, health = () => ({}), embedOnly = null, htmlCsp = null, uploadCsp = null }) {
+  // 9단계 P7: 편집기 HTML 의 정책(끼워 쓰기 출처 목록의 frame-ancestors, COLLAB_CSP). 주지 않으면 부품 전용 모드의 frame-ancestors 만
+  const editorPolicy = htmlCsp ?? (embedOnly ? `frame-ancestors ${embedOnly.origins.join(' ')}` : null);
+  const frameAncestors = editorPolicy ? { 'content-security-policy': editorPolicy } : {};
   return async (req, res) => {
     let url;
     try { url = new URL(req.url ?? '/', 'http://x'); } catch { return sendJson(res, 400, { error: 'bad-url' }); }
@@ -247,7 +249,7 @@ export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originA
       if (pathname === '/healthz') return sendJson(res, 200, { ok: true, ...health() }, { 'access-control-allow-origin': '*' });
       if ((pathname === '/upload' || pathname === '/upload.html') && !embedOnly) {
         const stat = await fs.stat(UPLOAD_PAGE);
-        return serveFile(req, res, { file: UPLOAD_PAGE, stat });
+        return serveFile(req, res, { file: UPLOAD_PAGE, stat }, { headers: uploadCsp ? { 'content-security-policy': uploadCsp } : {} });
       }
       if (staticDir) {
         const found = await resolveStatic(staticDir, pathname);

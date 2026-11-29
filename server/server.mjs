@@ -36,7 +36,8 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { LocalDocStore, formatOf } from './doc-store.mjs';
 import { Canonical, DEFAULT_PKG } from './canonical.mjs';
 import { AuthError, JOIN_SCOPES, adminKeyFromEnv, adminKeyMatches, authFromEnv, editPermission, noneAuth, normalizeUser, parseDuration } from './auth.mjs';
-import { createHttpHandler, HttpError } from './http.mjs';
+import { createHttpHandler, HttpError, UPLOAD_PAGE } from './http.mjs';
+import { editorCsp, embedSources, uploadCsp } from './csp.mjs';
 import { PROFILES, checkProfile } from './profile.mjs';
 import {
   CLOSE_HELLO_TIMEOUT, CLOSE_LIMITED, CONNECTION_RETRY_MS, ConcurrentCount, KeyedRate, MAX_CURSOR_BYTES, MAX_PRE_HELLO_BYTES,
@@ -288,7 +289,10 @@ export function startServer({
   rangeCheck = process.env.COLLAB_RANGE_CHECK || 'live',
   // 6단계 S3 부품 전용 모드: 바깥 시스템의 iframe 안에서만 쓰인다(허용 출처 목록이 필요하다)
   embedOnly = process.env.COLLAB_EMBED_ONLY === '1',
+  // 9단계 P7: 이 목록은 부품 전용이 아니어도 편집기 HTML 의 frame-ancestors 가 된다(self·none 도 받는다, 운영 꼴은 필수)
   embedOrigins = process.env.COLLAB_EMBED_ORIGINS ? process.env.COLLAB_EMBED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean) : [],
+  /** 9단계 P7: 편집기 HTML 의 전체 Content-Security-Policy — null | 'recommended' | 정책 문자열(server/csp.mjs) */
+  csp = process.env.COLLAB_CSP || null,
   /** 9단계 P5: 연결·재동기화 한도, 서버 핑, 웹소켓 경로(server/limits.mjs LIMIT_DEFAULTS). 준 키만 기본값을 덮는다 */
   limits = limitsFromEnv(process.env),
   /** 9단계 Q3: 메모 시각에 쓰는 서버 시계(ms). 시험이 바꿔 끼운다 */
@@ -321,6 +325,10 @@ export function startServer({
   if (!['require', 'optional'].includes(encryptedDownload)) throw new Error(`COLLAB_ENCRYPTED_DOWNLOAD 는 require | optional 중 하나다 (지금 ${encryptedDownload})`);
   if (allowDistribution) log('경고: COLLAB_ALLOW_DISTRIBUTION=1 — 배포용 문서로 방을 열면 복사·인쇄 제한이 풀린 일반 문서로 저장된다');
   if (allowEncrypted) log('경고: COLLAB_ALLOW_ENCRYPTED=1 — 암호 문서로 방을 열면 암호가 풀린 상태로 서버 디스크·모든 참여자·내려받은 파일에 남는다');
+  // 9단계 P7: 끼워 쓰기 출처 목록 → 편집기·업로드 페이지의 frame-ancestors, 전체 정책(COLLAB_CSP) — server/csp.mjs
+  const embedSrc = embedSources(embedOrigins, { embedOnly });
+  const htmlCsp = editorCsp({ csp, sources: embedSrc });
+  const uploadPageCsp = uploadCsp(readFileSync(UPLOAD_PAGE, 'utf8'), { csp, sources: embedSrc });
   // 9단계 P4: 운영 꼴은 빠진 설정이 있으면 시작하지 않고, 개발 꼴은 열린 설정을 한 줄로 알린다(server/profile.mjs)
   if (!PROFILES.includes(profile)) throw new Error(`COLLAB_PROFILE 은 ${PROFILES.join(' | ')} 중 하나다 (지금 ${profile})`);
   if (!['on', 'off'].includes(invites)) throw new Error(`COLLAB_INVITES 는 on | off 중 하나다 (지금 ${invites})`);
@@ -328,7 +336,7 @@ export function startServer({
   /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
   const strictScope = production || auth.strict === true;
   {
-    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host });
+    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, embedOrigins });
     if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
     if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
     else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);
@@ -1397,6 +1405,8 @@ export function startServer({
     staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log,
     health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
     embedOnly: embedOnly ? { origins: embedOrigins } : null,
+    // 9단계 P7: 편집기 HTML·업로드 페이지의 Content-Security-Policy
+    htmlCsp, uploadCsp: uploadPageCsp,
   });
   const httpServer = tls ? https.createServer({ cert: tls.cert, key: tls.key }, onRequest) : http.createServer(onRequest);
   httpServer.on('upgrade', (req, socket, head) => {

@@ -31,7 +31,7 @@ const tempDir = () => { const d = mkdtempSync(path.join(tmpdir(), 'cc-rhwp-p4-')
 
 /** 운영 꼴의 최소 설정(시험용) */
 const prodOpts = (extra = {}) => ({
-  port: 0, log: () => {}, delayMs: 0, profile: 'production', auth: hs256Auth(SECRET, { strict: true }), allowedOrigins: ORIGINS, ...extra,
+  port: 0, log: () => {}, delayMs: 0, profile: 'production', auth: hs256Auth(SECRET, { strict: true }), allowedOrigins: ORIGINS, embedOrigins: ['none'], ...extra,
 });
 async function serve(opts) {
   const s = startServer(opts);
@@ -46,7 +46,7 @@ const refused = (opts) => {
 // ── 꼴 판정(단위) ─────────────────────────────────────────────────────
 
 test('checkProfile: 운영 꼴은 빠진 설정마다 오류, 개발 꼴은 열린 설정을 경고로', () => {
-  const base = { profile: 'production', auth: { mode: 'hs256', strict: true, issue: () => '' }, allowedOrigins: ORIGINS, roundtripMode: 'warn', canonical: true, pkg: DEFAULT_PKG, authRecheckSec: 300, invites: 'off', allowEncrypted: false, host: '127.0.0.1' };
+  const base = { profile: 'production', auth: { mode: 'hs256', strict: true, issue: () => '' }, allowedOrigins: ORIGINS, roundtripMode: 'warn', canonical: true, pkg: DEFAULT_PKG, authRecheckSec: 300, invites: 'off', allowEncrypted: false, host: '127.0.0.1', embedOrigins: ['none'] };
   assert.deepEqual(checkProfile(base), { errors: [], warnings: [] });
   const err = (over) => checkProfile({ ...base, ...over }).errors;
   assert.match(err({ auth: { mode: 'none' } }).join(), /인증이 꺼져/);
@@ -60,6 +60,7 @@ test('checkProfile: 운영 꼴은 빠진 설정마다 오류, 개발 꼴은 열�
   assert.match(err({ roundtripMode: 'block', hasRoundtripCheck: () => false }).join(), /왕복 점검 보조/);
   assert.deepEqual(err({ roundtripMode: 'block', hasRoundtripCheck: () => true }), []);
   assert.deepEqual(err({ auth: { mode: 'custom' } }), [], '끼운 검증 함수는 서버가 strict 로 정리한다');
+  assert.match(err({ embedOrigins: [] }).join(), /COLLAB_EMBED_ORIGINS/, '9단계 P7: 끼워 쓰기 출처 목록'); 
   // 받아들인 위험은 운영 꼴에서도 시작하되 경고
   const risky = checkProfile({ ...base, allowEncrypted: true, allowDistribution: true, encryptedDownload: 'optional' });
   assert.deepEqual(risky.errors, []);
@@ -67,6 +68,7 @@ test('checkProfile: 운영 꼴은 빠진 설정마다 오류, 개발 꼴은 열�
   const dev = checkProfile({ ...base, profile: 'development', auth: { mode: 'none' }, allowedOrigins: null, allowEncrypted: true });
   assert.deepEqual(dev.errors, []);
   assert.deepEqual(dev.warnings, ['인증 없음(이 컴퓨터만)', '출처 목록 없음', '암호 문서 받음(COLLAB_ALLOW_ENCRYPTED)']);
+  assert.deepEqual(checkProfile({ ...base, profile: 'development', auth: { mode: 'none' }, embedOrigins: [] }).warnings, ['인증 없음(이 컴퓨터만)', '끼워 쓰기 출처 목록 없음(어느 페이지나 편집기를 iframe 으로 넣을 수 있음)']);
   const devHs = checkProfile({ ...base, profile: 'development', auth: { mode: 'hs256', issue: () => '' }, invites: 'on' });
   assert.deepEqual(devHs.warnings, ['권한 없는 토큰은 edit', '초대 토큰 켬']);
 });
@@ -152,7 +154,7 @@ test('시작 줄: 개발 꼴의 열린 설정 한 줄, 관리 키가 없으면 "
   const lines = (opts) => { const out = []; const s = startServer({ port: 0, canonical: false, ...opts, log: (m) => out.push(m) }); servers.push(s); return out; };
   const dev = lines({ auth: 'none' });
   assert.equal(dev.filter((l) => l.startsWith('경고(개발 꼴): 열린 설정 — ')).length, 1);
-  assert.match(dev.find((l) => l.startsWith('경고(개발 꼴)')), /인증 없음\(이 컴퓨터만\), 출처 목록 없음.*COLLAB_PROFILE=production/);
+  assert.match(dev.find((l) => l.startsWith('경고(개발 꼴)')), /인증 없음\(이 컴퓨터만\), 출처 목록 없음, 끼워 쓰기 출처 목록 없음.*COLLAB_PROFILE=production/);
   assert.ok(dev.includes('관리 API 꺼짐(COLLAB_ADMIN_KEY 없음) — /admin/… 는 받지 않는다'));
   const prod = lines({ ...prodOpts(), log: undefined, adminKey: randomBytes(32).toString('base64url') });
   assert.deepEqual(prod.filter((l) => l.startsWith('경고(개발 꼴)') || l.startsWith('관리 API 꺼짐')), []);

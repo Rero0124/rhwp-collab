@@ -13,7 +13,8 @@
 //   운영 꼴의 기본값: 초대 토큰 끔(COLLAB_INVITES, 켜려면 on)
 //   운영 꼴에서도 경고만 하는 것(받아들인 위험): 암호 문서·배포용 문서 받기, 원래 암호 문서를 암호 없이 내려받기, 저장소를 쓰는데
 //     보존 기한이 없음(COLLAB_RETENTION_DAYS — 9단계 P6, 방을 지우는 것은 바깥 시스템의 DELETE /rooms 에 맡긴다는 뜻),
-//     저장 알림 주소가 https 가 아님(COLLAB_WEBHOOK_URL — 9단계 Q1, 이 컴퓨터 안의 주소는 뺀다)
+//     저장 알림 주소가 https 가 아님(COLLAB_WEBHOOK_URL — 9단계 Q1, 이 컴퓨터 안의 주소는 뺀다), 로그에 방 이름·sub·표시 이름을
+//     그대로 남김(COLLAB_LOG_IDS=plain — 9단계 Q8, 운영 꼴 기본은 hash)
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isLoopback } from './auth.mjs';
@@ -35,7 +36,7 @@ export function pkgHasRoundtripCheck(pkg) {
  */
 export function checkProfile({
   profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, host,
-  allowDistribution = false, encryptedDownload = 'require', stored = false, retentionDays = null, webhookUrl = null,
+  allowDistribution = false, encryptedDownload = 'require', stored = false, retentionDays = null, webhookUrl = null, logIdsMode = null,
   hasRoundtripCheck = () => pkgHasRoundtripCheck(pkg),
 }) {
   const errors = [];
@@ -56,6 +57,7 @@ export function checkProfile({
   const plainWebhook = (() => { try { const u = new URL(webhookUrl); return u.protocol === 'http:' && !isLoopback(u.hostname.replace(/^\[|\]$/g, '')); } catch { return false; } })();
   if (profile === 'production') {
     if (plainWebhook) risky.push('저장 알림 주소가 https 가 아님(COLLAB_WEBHOOK_URL)');
+    if (logIdsMode === 'plain') risky.push('로그에 방 이름·sub·표시 이름을 그대로 남김(COLLAB_LOG_IDS=plain)');
     if (noRetention) risky.push('보존 기한 없음(COLLAB_RETENTION_DAYS — 방 사본·편집 기록이 지울 때까지 남음)');
     if (!authOn) errors.push('인증이 꺼져 있다 — COLLAB_AUTH(hs256 | url)를 정한다');
     if (builtIn && auth.strict !== true) errors.push('권한도 역할도 없는 토큰을 edit 로 보는 확인 방식이다 — 직접 만든 hs256Auth·urlAuth 는 { strict: true } 로 만든다');

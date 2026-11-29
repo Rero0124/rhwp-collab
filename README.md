@@ -97,7 +97,8 @@ node server/server.mjs
 - 권한(`scope`)도 역할(`roles`)도 없는 토큰은 들어오지 못합니다(개발 꼴에서는 편집 권한으로 봅니다).
 - 암호 문서·배포용 문서를 받거나(`COLLAB_ALLOW_ENCRYPTED`·`COLLAB_ALLOW_DISTRIBUTION`) 원래 암호 문서를 암호 없이 내려받게 하면
   (`COLLAB_ENCRYPTED_DOWNLOAD=optional`) 시작은 하되 경고 한 줄을 남깁니다. 저장소(`COLLAB_DATA_DIR`)를 쓰는데 보존 기한
-  (`COLLAB_RETENTION_DAYS`)이 없을 때, 저장 알림 주소(`COLLAB_WEBHOOK_URL`)가 https 가 아닐 때도 그렇습니다(방을 지우는 것을
+  (`COLLAB_RETENTION_DAYS`)이 없을 때, 저장 알림 주소(`COLLAB_WEBHOOK_URL`)가 https 가 아닐 때, 로그에 식별자를 그대로 남길 때
+  (`COLLAB_LOG_IDS=plain` — 운영 꼴의 기본은 `hash`)도 그렇습니다(방을 지우는 것을
   바깥 시스템의 `DELETE /rooms` 에 맡긴다면 보존 기한은 그대로 둡니다).
 - 초대 토큰(업로드 페이지·"공동편집 시작…"이 보여 주는 권한별 링크)은 기본으로 만들지 않습니다. 위처럼 업로드 페이지로 링크를
   나눠 준다면 `COLLAB_INVITES=on` 을 줍니다. 토큰을 바깥 시스템이 발급하면 주지 않습니다.
@@ -219,6 +220,8 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_ROUNDTRIP_TIMEOUT_MS` | `15000` | 왕복 점검 시간 상한(ms). 점검은 따로 둔 작업자에서 돌고, 넘으면 "점검 못 함(시간 초과)"으로 둡니다 |
 | `COLLAB_ROUNDTRIP_LAYOUT` | `on` | 왕복 점검 다음에 배치(쪽 수·문단·개체 위치)도 같은지 봅니다. 같은 시간 상한 안에서 돌고, 시간이 모자라면 배치만 "점검 못 함"으로 둡니다. `off` 는 배치를 보지 않습니다 |
 | `COLLAB_RANGE_CHECK` | `live` | 되돌리기 등이 보낸 "이 범위만 바꿈" 표시를 서버가 확인하는 방식. `live` 는 결과를 읽기 전에 지금 문서에서 비교 기준을 만들어 큰 문서에서 빠르고, `reload` 는 예전 방식(기준을 다시 읽어 만듦)입니다. 판정은 같습니다. 문제가 보일 때 `reload` 로 되돌리세요 |
+| `COLLAB_LOG_IDS` | 개발 `plain`, 운영 `hash` | 서버 로그에 방 이름·사용자 식별자(sub)·표시 이름을 어떻게 남길지. `hash` 는 같은 값이 같은 짧은 해시가 되어 운영자가 이어 볼 수 있고, `off` 는 남기지 않습니다. 문서 내용과 토큰은 어느 설정에서도 남기지 않습니다(규약 §6) |
+| `COLLAB_LOG_SALT` | 없음 | `hash` 의 열쇠(16바이트 이상, `COLLAB_LOG_SALT_FILE` 로 파일에서도). 주면 서버를 다시 띄워도 해시가 같습니다. 찾을 값의 해시는 `COLLAB_LOG_SALT=… node server/log-ids.mjs sub <값>` |
 | `COLLAB_WEBHOOK_URL` | 없음 | 저장 알림 주소. 서버가 문서를 저장할 때(편집 뒤 잠잠함, 모두 나감, 세대 넘김, 방 지움) 방·seq·sha256·형식·잃음 수를 JSON 으로 POST 합니다(문서 내용은 싣지 않음). 받는 쪽은 그 뒤 `GET /rooms/<방>/document` 로 받습니다. 실패하면 몇 번 다시 보내고 로그만 남기며, 편집과 저장은 기다리지 않습니다 |
 | `COLLAB_WEBHOOK_SECRET` | 없음 | 저장 알림 서명 비밀(32바이트 이상, 관리 키·`COLLAB_AUTH_SECRET` 과 달라야 함). `COLLAB_WEBHOOK_SECRET_FILE` 로 파일에서 읽을 수도 있습니다. 알림에 `X-Collab-Signature: sha256=<HMAC("<X-Collab-Timestamp>.<본문>")>` 를 답니다. 주소를 주면 반드시 있어야 합니다 |
 | `COLLAB_RETENTION_DAYS` | 없음 | 보존 기한(일). 저장소의 방이 이만큼 비어 있으면(열린 편집이 없고 마지막 활동이 그 전) 문서 사본과 편집 기록을 폴더째 지웁니다. 서버가 뜰 때와 하루에 한 번 봅니다. 없으면 지우지 않습니다 |
@@ -341,6 +344,10 @@ node collab-client/test/sim.mjs --seeds 500 --ops 200 --clients 3
 
 브라우저 시험은 `collab-client/e2e/`에 있으며 Chrome이 필요합니다. 각 파일 첫머리에 준비할 것과 실행 방법이
 적혀 있습니다. 배포 구성(HTTPS, 인증, 파일로 방 만들기)은 `collab-client/e2e/s5-deploy.mjs` 로 시험합니다.
+
+GitHub Actions(`.github/workflows/ci.yml`)가 커밋마다 위 시험(무작위 동시 편집은 짧게)과 분류표 지문 확인을 Linux 에서
+돌립니다. WASM 빌드는 입력(업스트림 rev·패치·collab-core)이 같으면 캐시를 씁니다. 브라우저 간 시험
+(`s31-cross-browser` — Chromium·Firefox·WebKit)은 Actions 화면에서 `ci` 를 수동으로 돌릴 때 `e2e` 를 고르면 돕니다.
 
 ### rhwp 버전 올리기
 

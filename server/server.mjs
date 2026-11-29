@@ -39,6 +39,7 @@ import { AuthError, JOIN_SCOPES, adminKeyFromEnv, adminKeyMatches, authFromEnv, 
 import { createHttpHandler, HttpError } from './http.mjs';
 import { PROFILES, checkProfile } from './profile.mjs';
 import { createWebhook, webhookFromEnv } from './webhook.mjs';
+import { createLogIds, logIdsFromEnv } from './log-ids.mjs';
 import {
   CLOSE_HELLO_TIMEOUT, CLOSE_LIMITED, CONNECTION_RETRY_MS, ConcurrentCount, KeyedRate, MAX_CURSOR_BYTES, MAX_PRE_HELLO_BYTES,
   MAX_QUEUED_BATCHES, RateWindow, checkLimits, clientAddress, cursorFields, limitsFromEnv, wsPathMatches,
@@ -171,12 +172,13 @@ const roundtripUnknown = (reason) => ({ ok: null, reason, lost: [], irDiff: 0 })
 const MEMO_CREATE = ['insertMemo', 'insertMemoByPath', 'insertMemoReply'];
 const memoJsonIndex = (m) => { const i = CATALOG[m]?.params?.indexOf('json') ?? -1; return i >= 0 ? i : { insertMemo: 4, insertMemoByPath: 5, insertMemoReply: 1 }[m]; };
 /** 묶음의 메모 만들기 op 중 작성자가 name 과 다른 것이 있으면 그 까닭. 작성자를 읽을 수 없어도 거절한다. */
-function memoAuthorViolation(entries, name) {
+function memoAuthorViolation(entries, name, shown = (n) => JSON.stringify(n)) {
   for (const e of entries) {
     if (e?.kind !== 'op' || !MEMO_CREATE.includes(e.m) || !Array.isArray(e.a)) continue;
     let author;
     try { author = JSON.parse(e.a[memoJsonIndex(e.m)])?.author; } catch { author = undefined; }
-    if (author !== name) return `${e.m} 의 작성자 ${JSON.stringify(author ?? null)} ≠ 연결의 이름 ${JSON.stringify(name)}`;
+    // 로그에만 쓰는 말 — 이름은 9단계 Q8 COLLAB_LOG_IDS 꼴(shown)로
+    if (author !== name) return `${e.m} 의 작성자 ${shown(author ?? null)} ≠ 연결의 이름 ${shown(name)}`;
   }
   return null;
 }
@@ -309,6 +311,8 @@ export function startServer({
    * COLLAB_WEBHOOK_SECRET(_FILE)에서(server/webhook.mjs). 없으면 알리지 않는다
    */
   webhook = undefined,
+  /** 9단계 Q8: 로그의 식별자 꼴 {mode: plain|hash|off, salt?} — 주지 않으면 COLLAB_LOG_IDS·COLLAB_LOG_SALT(server/log-ids.mjs) */
+  logIds = undefined,
 } = {}) {
   const lim = checkLimits(limits);
   if (store && !canonical) throw new Error('영속 저장(store)에는 정본(canonical)이 필요하다');
@@ -317,6 +321,7 @@ export function startServer({
   const authOn = auth.mode !== 'none';
   if (typeof adminKey === 'string') adminKey = Buffer.from(adminKey, 'utf8');
   if (webhook === undefined) webhook = webhookFromEnv(process.env, { adminKey });
+  const ids = createLogIds(logIds ?? logIdsFromEnv(process.env, { profile }));
   if (webhook && !(typeof webhook.url === 'string' && webhook.secret)) throw new Error('webhook 에는 url 과 secret 이 있어야 한다');
   if (!(Number.isFinite(authRecheckSec) && authRecheckSec >= 0)) throw new Error(`COLLAB_AUTH_RECHECK 는 0 이상의 기간이다 (지금 ${authRecheckSec})`);
   if (embedOnly) {
@@ -343,7 +348,7 @@ export function startServer({
   /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
   const strictScope = production || auth.strict === true;
   {
-    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null });
+    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode });
     if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
     if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
     else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);
@@ -373,7 +378,8 @@ export function startServer({
     const data = JSON.stringify(msg);
     for (const ws of room.clients) sendRaw(ws, data);
   };
-  const who = (ws) => `${ws.meta?.name ?? '?'}(${(ws.meta?.clientId ?? '?').slice(0, 8)})`;
+  /** 로그의 참여자: 표시 이름(9단계 Q8 COLLAB_LOG_IDS 꼴) + clientId 앞 8자리(연결마다 무작위) */
+  const who = (ws) => `${ids.name(ws.meta?.name)}(${(ws.meta?.clientId ?? '?').slice(0, 8)})`;
 
   /** 기록을 메시지 상한 안에 들어가는 조각으로 나눈다(조각마다 최소 한 묶음). */
   const chunkLog = (items, budget) => {
@@ -406,7 +412,7 @@ export function startServer({
       // S2: 왕복 점검에 경고가 있거나 점검을 끝내지 못한 방이면 결과를 싣는다(참여자가 처음 들어올 때 한 번 알린다)
       ...(room.roundtrip && room.roundtrip.ok !== true ? { roundtrip: room.roundtrip } : {}), ...(base === null && allowEncrypted ? { allowEncrypted: true } : {}), ...extra });
     for (const chunk of chunks.slice(1)) send(ws, { type: 'catchup', seq: seqOf(chunk), log: chunk, cont: true, maxMessageBytes });
-    log(`[${room.name}] welcome${extra.resync ? '(resync)' : ''} ${who(ws)} seq=${room.seq} base=${base === null ? 'null (담당)' : `${base.length}B64`} log=${logItems.length}${chunks.length > 1 ? ` (${chunks.length}조각)` : ''} 세대 ${room.generation} 참여자=${room.clients.size}`);
+    log(`[${ids.room(room.name)}] welcome${extra.resync ? '(resync)' : ''} ${who(ws)} seq=${room.seq} base=${base === null ? 'null (담당)' : `${base.length}B64`} log=${logItems.length}${chunks.length > 1 ? ` (${chunks.length}조각)` : ''} 세대 ${room.generation} 참여자=${room.clients.size}`);
   };
 
   /** S3-4: 다시 붙은 참여자에게 끊긴 동안의 묶음만 보낸다(그 참여자의 문서·미확정은 그대로). */
@@ -414,7 +420,7 @@ export function startServer({
     room.clients.add(ws);
     const missing = room.log.filter((item) => item.seq > from);
     send(ws, { type: 'catchup', seq: room.seq, log: missing, maxMessageBytes, ...userOf(ws) });
-    log(`[${room.name}] catchup ${who(ws)} ${from} → ${room.seq} (${missing.length}건) 참여자=${room.clients.size}`);
+    log(`[${ids.room(room.name)}] catchup ${who(ws)} ${from} → ${room.seq} (${missing.length}건) 참여자=${room.clients.size}`);
   };
 
   /** 인증을 켠 서버는 welcome·catchup 에 확인된 사용자(sub·표시 이름·권한)를 싣는다. */
@@ -423,9 +429,9 @@ export function startServer({
   /** 방을 메모리에 연다(저장소가 있으면 복원을 사슬에 건다). */
   const openRoom = (name) => {
     const room = createRoom(name);
-    if (canonical) room.canonical = new Canonical({ pkg, timeoutMs: canonicalTimeoutMs, rangeCheck, log: (m) => log(`[${name}] ${m}`) });
+    if (canonical) room.canonical = new Canonical({ pkg, timeoutMs: canonicalTimeoutMs, rangeCheck, log: (m) => log(`[${ids.room(name)}] ${m}`) });
     rooms.set(name, room);
-    log(`[${room.name}] 방 생성${canonical ? ' (정본)' : ''}${store ? ' (저장)' : ''}`);
+    log(`[${ids.room(room.name)}] 방 생성${canonical ? ' (정본)' : ''}${store ? ' (저장)' : ''}`);
     if (store) enqueue(room, () => restoreRoom(room));
     return room;
   };
@@ -433,6 +439,8 @@ export function startServer({
   /** 9단계 Q1: 저장 알림 — 보내기는 방의 처리 사슬 밖에서(막혀도 편집·저장은 기다리지 않는다) */
   const notifier = webhook ? createWebhook({ ...webhook, log: (m) => log(m) }) : null;
   if (notifier) log(`저장 알림(웹훅) 켬: ${new URL(webhook.url).origin}`);
+  // 9단계 Q8: 로그의 식별자 꼴
+  if (ids.mode !== 'plain') log(`로그 식별자: ${ids.mode}${ids.mode === 'hash' && !ids.salted ? ' (COLLAB_LOG_SALT 없음 — 서버를 다시 띄우면 해시가 바뀐다)' : ''}`);
   const SAVE_REASON = { 잠잠함: 'idle', '마지막 참여자 나감': 'empty', '서버 종료': 'shutdown', 요청: 'request' };
 
   /**
@@ -460,7 +468,7 @@ export function startServer({
       ...(doc ? { sha256: doc.sha256, format: doc.format, bytes: doc.bytes, ...(Number.isInteger(doc.contentLoss) ? { contentLoss: doc.contentLoss } : {}) } : {}),
       ...extra,
     });
-    log(`[${room.name}] 저장 알림 ${reason} seq ${room.seq} (${id})`);
+    log(`[${ids.room(room.name)}] 저장 알림 ${reason} seq ${room.seq} (${id})`);
   };
 
   /** 9단계 P6: 지우는 중인 방 — 그동안 저장소에 있어도 없는 방으로 본다 */
@@ -475,7 +483,7 @@ export function startServer({
 
   /** D1: unauthorized 를 보내고 닫는다(닫는 코드 4401). */
   const unauthorized = (ws, reason, detail = '') => {
-    log(`[${ws.helloRoom ?? '-'}] unauthorized ${reason}${detail ? ` (${detail})` : ''}`);
+    log(`[${ids.room(ws.helloRoom)}] unauthorized ${reason}${detail ? ` (${detail})` : ''}`);
     send(ws, { type: 'unauthorized', reason });
     setTimeout(() => { if (ws.readyState === ws.OPEN) ws.close(4401, reason); }, delayMs + 50);
   };
@@ -544,7 +552,7 @@ export function startServer({
     } catch (error) {
       if (ws.ended || ws.readyState !== ws.OPEN) return;
       if (!(error instanceof AuthError) || error.reason === 'unavailable') {
-        log(`[${ws.meta.room}] 다시 묻기 실패 ${who(ws)} — 연결을 두고 다음 주기에 다시 묻는다 (${error?.message ?? error})`);
+        log(`[${ids.room(ws.meta.room)}] 다시 묻기 실패 ${who(ws)} — 연결을 두고 다음 주기에 다시 묻는다 (${error?.message ?? error})`);
         scheduleRecheck(ws);
         return;
       }
@@ -593,7 +601,7 @@ export function startServer({
     const bad = (v) => v !== null && (typeof v !== 'string' || v === '');
     if (bad(room) || bad(sub) || (room === null && sub === null)) throw new HttpError(400, 'bad-request', 'room 또는 sub(비지 않은 문자열)가 필요하다');
     const disconnected = disconnectWhere({ room, sub }, 'revoked');
-    log(`관리 요청(관리 키): 연결 끊기${room !== null ? ` room=${room}` : ''}${sub !== null ? ` sub=${sub}` : ''} → ${disconnected}`);
+    log(`관리 요청(관리 키): 연결 끊기${room !== null ? ` room=${ids.room(room)}` : ''}${sub !== null ? ` sub=${ids.sub(sub)}` : ''} → ${disconnected}`);
     return { disconnected };
   };
 
@@ -650,7 +658,7 @@ export function startServer({
   const joinRoom = (ws, msg, user) => {
     // P5: 사람(자기 sub 가 있는 토큰)마다 들어와 있는 연결 수 — 방을 열기 전에
     const person = authOn && !user.shared && user.sub ? user.sub : null;
-    if (!userConns.add(person)) return limitConnection(ws, 'user', `sub=${person}`, msg.room);
+    if (!userConns.add(person)) return limitConnection(ws, 'user', `sub=${ids.sub(person)}`, msg.room);
     ws.countedUser = person;
     const room = rooms.get(msg.room) ?? openRoom(msg.room);
     const engine = typeof msg.engine === 'string' ? msg.engine : '';
@@ -658,7 +666,7 @@ export function startServer({
       room.engine = room.canonical ? serverEngine : engine;
     }
     if (room.engine !== engine) {
-      log(`[${room.name}] incompatible ${msg.name ?? '?'} 엔진 ${engine || '(없음)'} ≠ 방 ${room.engine || '(없음)'}`);
+      log(`[${ids.room(room.name)}] incompatible ${ids.name(msg.name)} 엔진 ${engine || '(없음)'} ≠ 방 ${room.engine || '(없음)'}`);
       send(ws, { type: 'incompatible', engine: room.engine });
       setTimeout(() => ws.close(), delayMs + 50);
       return;
@@ -671,7 +679,7 @@ export function startServer({
       user: { sub: user.sub, name: user.name, scope: user.scope },
       announce: user.announce === true,
     };
-    if (authOn) log(`[${room.name}] 인증 ${who(ws)} sub=${user.sub} scope=${user.scope.join(' ')}`);
+    if (authOn) log(`[${ids.room(room.name)}] 인증 ${who(ws)} sub=${ids.sub(user.sub)} scope=${user.scope.join(' ')}`);
     ws.resumeFrom = Number.isInteger(msg.lastSeq) && msg.lastSeq >= 0 ? msg.lastSeq : null;
     ws.resumeGeneration = Number.isInteger(msg.generation) ? msg.generation : 0;
     // 저장소가 있으면 복원(앞선 처리)이 끝난 뒤에 들인다.
@@ -700,7 +708,7 @@ export function startServer({
       return welcome(room, ws, null);
     }
     room.waiting.push(ws);
-    log(`[${room.name}] ${who(ws)} base 대기 (담당 ${who(room.baseOwner)})`);
+    log(`[${ids.room(room.name)}] ${who(ws)} base 대기 (담당 ${who(room.baseOwner)})`);
   };
 
   /** 정본 digest 를 seq 에 기록한다(최근 DIGEST_WINDOW 개). */
@@ -711,7 +719,7 @@ export function startServer({
 
   /** 방 안에서 정본 처리를 차례로 잇는다(앞의 처리가 실패해도 사슬은 이어진다). */
   const enqueue = (room, job) => {
-    room.queue = room.queue.then(job).catch((error) => log(`[${room.name}] 정본 처리 오류: ${error?.stack ?? error}`));
+    room.queue = room.queue.then(job).catch((error) => log(`[${ids.room(room.name)}] 정본 처리 오류: ${error?.stack ?? error}`));
     return room.queue;
   };
 
@@ -739,7 +747,7 @@ export function startServer({
       saved = await store.load(room.name);
     } catch (error) {
       room.broken = `저장된 기록을 읽지 못함: ${error.message}`;
-      log(`[${room.name}] 복원 실패: ${room.broken}`);
+      log(`[${ids.room(room.name)}] 복원 실패: ${room.broken}`);
       return;
     }
     if (!saved) return;
@@ -749,17 +757,17 @@ export function startServer({
       let next = null;
       if (saved.doc && saved.meta.docSeq === lastSeq) {
         next = saved.doc;
-        log(`[${room.name}] 엔진이 바뀜(${saved.meta.engine} → ${serverEngine}): 저장본(seq ${lastSeq})을 새 기준점으로`);
+        log(`[${ids.room(room.name)}] 엔진이 바뀜(${saved.meta.engine} → ${serverEngine}): 저장본(seq ${lastSeq})을 새 기준점으로`);
       } else {
         const res = await room.canonical.rebuild(gzipSync(saved.base).toString('base64'), saved.log);
         if (!res.ok) {
           room.broken = `엔진이 바뀌었고(${saved.meta.engine}) 저장본이 마지막 seq 를 덮지 못하며, 남은 기록을 새 엔진으로 재생하지 못함: ${res.reason}`;
-          log(`[${room.name}] 복원 실패: ${room.broken}`);
+          log(`[${ids.room(room.name)}] 복원 실패: ${room.broken}`);
           return;
         }
         const ex = await room.canonical.export();
         next = gunzipSync(Buffer.from(ex.data, 'base64'));
-        log(`[${room.name}] 경고: 엔진이 바뀜(${saved.meta.engine} → ${serverEngine})인데 저장본이 seq ${saved.meta.docSeq ?? '-'} 까지만 덮음 — 남은 기록 ${saved.log.length}건을 새 엔진으로 재생해 새 기준점으로`);
+        log(`[${ids.room(room.name)}] 경고: 엔진이 바뀜(${saved.meta.engine} → ${serverEngine})인데 저장본이 seq ${saved.meta.docSeq ?? '-'} 까지만 덮음 — 남은 기록 ${saved.log.length}건을 새 엔진으로 재생해 새 기준점으로`);
       }
       const packed = gzipSync(next).toString('base64');
       const loaded = await room.canonical.load(packed);
@@ -779,7 +787,7 @@ export function startServer({
     const res = await room.canonical.rebuild(base, saved.log);
     if (!res.ok) {
       room.broken = `복원 중 정본 적용 실패: ${res.reason}`;
-      log(`[${room.name}] 복원 실패: ${room.broken}`);
+      log(`[${ids.room(room.name)}] 복원 실패: ${room.broken}`);
       return;
     }
     room.generation = saved.meta.generation;
@@ -790,7 +798,7 @@ export function startServer({
     room.docSeq = saved.meta.docSeq;
     pickBasePoint(room, base, saved.meta.baseSeq, saved.log);
     keepCanonDigest(room, room.seq, res.digest);
-    log(`[${room.name}] 복원: 세대 ${room.generation} 기준점 seq ${saved.meta.baseSeq} + 기록 ${saved.log.length} → seq ${room.seq} 정본 ${res.digest.slice(0, 12)}`);
+    log(`[${ids.room(room.name)}] 복원: 세대 ${room.generation} 기준점 seq ${saved.meta.baseSeq} + 기록 ${saved.log.length} → seq ${room.seq} 정본 ${res.digest.slice(0, 12)}`);
   };
 
   /**
@@ -812,12 +820,12 @@ export function startServer({
     clearTimeout(room.docTimer);
     room.docTimer = null;
     const ex = await room.canonical.export({ report: true });
-    if (!ex.ok) { log(`[${room.name}] 저장본 실패(내보내기): ${ex.reason}`); return; }
+    if (!ex.ok) { log(`[${ids.room(room.name)}] 저장본 실패(내보내기): ${ex.reason}`); return; }
     const loss = keepContentLoss(room, ex.report);
     if (loss?.count && contentLossMode === 'block') {
       room.docLossSeq = room.seq;
       if (store) await store.setDocLoss(room.name, { seq: room.seq, ...loss });
-      log(`[${room.name}] 저장본 쓰지 않음 seq ${room.seq} (${why}): rhwp 가 저장하며 ${loss.count}건을 잃는다고 알림(COLLAB_CONTENT_LOSS=block)`);
+      log(`[${ids.room(room.name)}] 저장본 쓰지 않음 seq ${room.seq} (${why}): rhwp 가 저장하며 ${loss.count}건을 잃는다고 알림(COLLAB_CONTENT_LOSS=block)`);
       // 받아 갈 수 없는 판이다 — 알리되 sha256 없이(내려받기는 422)
       notifyDoc(room, reason, null, { contentLoss: loss.count, blocked: true });
       return;
@@ -826,7 +834,7 @@ export function startServer({
     if (store) await store.saveDoc(room.name, { seq: room.seq, data: raw, loss: loss?.count ? loss : null });
     room.docSeq = room.seq;
     const doc = keepDoc(room, raw, loss ? loss.count : undefined);
-    if (store) log(`[${room.name}] 저장본 seq ${room.seq} (${why}, ${raw.length}B)${loss?.count ? ` — 경고: rhwp 가 저장하며 ${loss.count}건을 잃음` : ''}`);
+    if (store) log(`[${ids.room(room.name)}] 저장본 seq ${room.seq} (${why}, ${raw.length}B)${loss?.count ? ` — 경고: rhwp 가 저장하며 ${loss.count}건을 잃음` : ''}`);
     notifyDoc(room, reason, doc);
   };
 
@@ -852,7 +860,7 @@ export function startServer({
   const changeGeneration = async (room, why) => {
     if (!store || !room.canonical || room.base === null || room.broken) return;
     const ex = await room.canonical.export();
-    if (!ex.ok) { log(`[${room.name}] 세대 전환 실패(내보내기): ${ex.reason}`); return; }
+    if (!ex.ok) { log(`[${ids.room(room.name)}] 세대 전환 실패(내보내기): ${ex.reason}`); return; }
     const raw = gunzipSync(Buffer.from(ex.data, 'base64'));
     const generation = room.generation + 1;
     await store.setBase(room.name, { baseSeq: room.seq, data: raw, engine: serverEngine, generation });
@@ -863,7 +871,7 @@ export function startServer({
     pickBasePoint(room, ex.data, room.seq, []);
     room.canonDigests.clear();
     keepCanonDigest(room, room.seq, reread.digest);
-    log(`[${room.name}] 세대 전환 → ${generation} (${why}): 기준점 seq ${room.seq}, 정본 다시 읽음 ${reread.digest.slice(0, 12)}`);
+    log(`[${ids.room(room.name)}] 세대 전환 → ${generation} (${why}): 기준점 seq ${room.seq}, 정본 다시 읽음 ${reread.digest.slice(0, 12)}`);
     // 9단계 Q1: 세대를 넘겼다 — 이 seq 의 파일(사용자 저장본이 덮으면 그것, 아니면 새 기준점 바이트)
     notifyDoc(room, 'generation', (await docInfo(room)) ?? keepDoc(room, raw, room.contentLoss?.seq === room.seq ? room.contentLoss.count : undefined));
   };
@@ -871,7 +879,7 @@ export function startServer({
   /** 9단계 P6: 마지막 활동 시각을 저장소 meta 에(보존 기한의 기준) — 방을 내릴 때·서버를 닫을 때 */
   const touchRoom = async (room) => {
     if (!store || typeof store.touch !== 'function' || room.base === null || room.deleted) return;
-    try { await store.touch(room.name); } catch (error) { log(`[${room.name}] 마지막 활동 시각을 남기지 못함: ${error?.message ?? error}`); }
+    try { await store.touch(room.name); } catch (error) { log(`[${ids.room(room.name)}] 마지막 활동 시각을 남기지 못함: ${error?.message ?? error}`); }
   };
 
   /**
@@ -904,7 +912,7 @@ export function startServer({
       if (changed !== null) return { changed };
       const stored = store && typeof store.remove === 'function' ? await store.remove(name) : false;
       if (!room && !stored) return null;
-      log(`[${name}] 방 지움(${why}): 연결 ${disconnected} 끊음${stored ? ', 저장 폴더 지움' : ''}`);
+      log(`[${ids.room(name)}] 방 지움(${why}): 연결 ${disconnected} 끊음${stored ? ', 저장 폴더 지움' : ''}`);
       // 9단계 Q1: 지웠다 — 더는 받아 갈 수 없다(sha256 없이)
       notifyDoc(room ?? { name, seq: null, generation: null }, 'deleted', null);
       return { deleted: true, disconnected };
@@ -952,7 +960,7 @@ export function startServer({
       deleting.add(name);
       try {
         if (rooms.has(name)) continue; // 훑는 사이 누가 열었다
-        if (await store.remove(name)) { removed.push(name); log(`[${name}] 보존 기한(${retentionDays}일)이 지나 지움: 마지막 활동 ${new Date(last).toISOString()}`); }
+        if (await store.remove(name)) { removed.push(name); log(`[${ids.room(name)}] 보존 기한(${retentionDays}일)이 지나 지움: 마지막 활동 ${new Date(last).toISOString()}`); }
       } finally {
         deleting.delete(name);
       }
@@ -981,21 +989,21 @@ export function startServer({
       await room.canonical?.terminate();
       rooms.delete(room.name);
       await touchRoom(room);
-      log(`[${room.name}] 메모리에서 내림`);
+      log(`[${ids.room(room.name)}] 메모리에서 내림`);
     }), generationIdleMs);
     room.generationTimer.unref?.();
   };
 
   /** 권한이 모자란 메시지: 연결은 두고 그 메시지만 거절한다(D0·D4). reason = scope | unsupported | confined */
   const forbidden = (ws, room, what, reason, msg = {}, detail = '') => {
-    log(`[${room.name}] forbidden ${who(ws)} ${what} ${reason}${detail ? ` (${detail})` : ''}`);
+    log(`[${ids.room(room.name)}] forbidden ${who(ws)} ${what} ${reason}${detail ? ` (${detail})` : ''}`);
     send(ws, { type: 'forbidden', what, reason, ...(typeof msg.batchId === 'string' ? { batchId: msg.batchId } : {}) });
   };
 
   const handleBase = (ws, room, msg) => {
     if (ws.meta.perm.level !== 'edit') return forbidden(ws, room, 'base', 'scope');
     if (room.base !== null || room.baseOwner !== ws) {
-      log(`[${room.name}] base 무시: ${who(ws)} 는 담당이 아니거나 이미 정해짐`);
+      log(`[${ids.room(room.name)}] base 무시: ${who(ws)} 는 담당이 아니거나 이미 정해짐`);
       return send(ws, { type: 'error', error: 'base 를 보낼 차례가 아니다' });
     }
     if (typeof msg.data !== 'string' || !msg.data) {
@@ -1004,7 +1012,7 @@ export function startServer({
     // D5: 플러그인이 "원래 암호 문서"라고 알린 base. 서버는 바이트만으로는 알 수 없다(암호 없는 바이트) — 플러그인 확인은
     // 실수로 공유하는 것을 막는 장치다.
     if (msg.encryptedSource === true && !allowEncrypted) {
-      log(`[${room.name}] base 거절 ${who(ws)}: 암호 문서(서버가 받지 않음)`);
+      log(`[${ids.room(room.name)}] base 거절 ${who(ws)}: 암호 문서(서버가 받지 않음)`);
       send(ws, { type: 'invalid', what: 'base', reason: 'encrypted' });
       setTimeout(() => ws.close(), delayMs + 50);
       return;
@@ -1015,7 +1023,7 @@ export function startServer({
       const res = await room.canonical.load(msg.data);
       if (room.base !== null || room.baseOwner !== ws) return; // 적재하는 동안 담당이 나갔다
       if (!res.ok) {
-        log(`[${room.name}] base 거절 ${who(ws)}: ${res.reason}`);
+        log(`[${ids.room(room.name)}] base 거절 ${who(ws)}: ${res.reason}`);
         send(ws, { type: 'invalid', what: 'base', reason: res.reason });
         setTimeout(() => ws.close(), delayMs + 50);
         return;
@@ -1037,7 +1045,7 @@ export function startServer({
     room.baseSeq = room.seq;
     if (digest) keepCanonDigest(room, room.seq, digest);
     room.baseOwner = null;
-    log(`[${room.name}] base 확정 by ${who(ws)} (${data.length}B64)${digest ? ` 정본 ${digest.slice(0, 12)}` : ''}`);
+    log(`[${ids.room(room.name)}] base 확정 by ${who(ws)} (${data.length}B64)${digest ? ` 정본 ${digest.slice(0, 12)}` : ''}`);
     const waiting = room.waiting.splice(0);
     for (const w of waiting) if (w.readyState === w.OPEN) welcome(room, w, room.base);
   };
@@ -1054,7 +1062,7 @@ export function startServer({
     // rhwp 가 모델에 남기지 않는 레코드를 끼운 바이트가 판정을 지나 다른 참여자에게 그대로 갈 수 있기 때문이다.
     if (perm.level === 'confined' && msg.entries.some((e) => e?.kind === 'state')) return forbidden(ws, room, 'ops', 'scope', msg, '좁은 권한의 state');
     // D6: 메모 작성자는 그 연결의 이름(토큰의 name, 없으면 hello 의 표시 이름)이어야 한다 — 모든 권한
-    const authorWhy = memoAuthorViolation(msg.entries, ws.meta.name);
+    const authorWhy = memoAuthorViolation(msg.entries, ws.meta.name, ids.name);
     if (authorWhy) return forbidden(ws, room, 'ops', 'author', msg, authorWhy);
     if (perm.level === 'confined' && !room.canonical) return forbidden(ws, room, 'ops', 'unsupported', msg, '정본이 꺼져 있음');
     // 4단계 U3: state 항목은 형식 필드(kind·data·range)만 남긴다. 정본이 없으면 범위 표시를 확인할 수 없으므로 뗀다 — 받는
@@ -1067,7 +1075,7 @@ export function startServer({
     if (!room.canonical) return commitOps(ws, room, msg, null);
     // P5: 정본 처리를 기다리는 이 연결의 묶음 수. 정상 클라이언트는 확정을 받은 뒤 다음 묶음을 보낸다 — 넘기면 닫는다.
     if ((ws.queuedBatches ?? 0) >= MAX_QUEUED_BATCHES) {
-      log(`[${room.name}] 닫음 ${who(ws)}: 확정 전 묶음 ${MAX_QUEUED_BATCHES}개를 넘음`);
+      log(`[${ids.room(room.name)}] 닫음 ${who(ws)}: 확정 전 묶음 ${MAX_QUEUED_BATCHES}개를 넘음`);
       send(ws, { type: 'error', error: `확정을 받기 전에 보낸 편집 묶음이 ${MAX_QUEUED_BATCHES}개를 넘었다` });
       setTimeout(() => ws.close(1008, 'too-many-batches'), delayMs + 50);
       return;
@@ -1082,12 +1090,12 @@ export function startServer({
         ? { confine: perm.kinds, ...(perm.kinds.includes('comment') ? { memoOwner: ws.meta.name } : {}) } : {});
       if (!res.ok && res.forbidden) return forbidden(ws, room, 'ops', res.reason, msg, res.detail ?? '');
       if (!res.ok) {
-        log(`[${room.name}] invalid ${who(ws)} base=${msg.base}: ${res.reason}${res.panic ? ' (패닉 — 정본 재생성)' : ''}`);
+        log(`[${ids.room(room.name)}] invalid ${who(ws)} base=${msg.base}: ${res.reason}${res.panic ? ' (패닉 — 정본 재생성)' : ''}`);
         send(ws, { type: 'invalid', what: 'ops', reason: res.reason, ...(typeof msg.batchId === 'string' ? { batchId: msg.batchId } : {}) });
         if (res.panic) {
           const rebuilt = await room.canonical.rebuild(room.base, room.log);
           const expect = room.canonDigests.get(room.seq);
-          log(`[${room.name}] 정본 재생성 (세대 ${room.canonical.generation}) ${rebuilt.ok ? `digest ${rebuilt.digest.slice(0, 12)}${expect && expect !== rebuilt.digest ? ` ≠ 기대 ${expect.slice(0, 12)}` : ''}` : `실패: ${rebuilt.reason}`}`);
+          log(`[${ids.room(room.name)}] 정본 재생성 (세대 ${room.canonical.generation}) ${rebuilt.ok ? `digest ${rebuilt.digest.slice(0, 12)}${expect && expect !== rebuilt.digest ? ` ≠ 기대 ${expect.slice(0, 12)}` : ''}` : `실패: ${rebuilt.reason}`}`);
         }
         return;
       }
@@ -1106,7 +1114,7 @@ export function startServer({
         try {
           await store.append(room.name, item);
         } catch (error) {
-          log(`[${room.name}] 기록 쓰기 실패 ${who(ws)}: ${error.message} — 거절, 정본 재생성`);
+          log(`[${ids.room(room.name)}] 기록 쓰기 실패 ${who(ws)}: ${error.message} — 거절, 정본 재생성`);
           send(ws, { type: 'invalid', what: 'ops', reason: '서버가 편집을 저장하지 못했습니다', ...(typeof msg.batchId === 'string' ? { batchId: msg.batchId } : {}) });
           await room.canonical.rebuild(room.base, room.log);
           return;
@@ -1133,7 +1141,7 @@ export function startServer({
 
   const commitOps = (ws, room, msg, digest) => {
     if (room.base === null || msg.base !== room.seq) {
-      log(`[${room.name}] reject ${who(ws)} base=${msg.base} room.seq=${room.seq}${room.base === null ? ' (base 없음)' : ''}`);
+      log(`[${ids.room(room.name)}] reject ${who(ws)} base=${msg.base} room.seq=${room.seq}${room.base === null ? ' (base 없음)' : ''}`);
       return send(ws, { type: 'reject', seq: room.seq, ...(typeof msg.batchId === 'string' ? { batchId: msg.batchId } : {}) });
     }
     room.seq += 1;
@@ -1150,7 +1158,7 @@ export function startServer({
       room.log.push(entry);
     }
     const kinds = msg.entries.map((e) => (e?.kind === 'state' ? 'STATE' : e?.m)).join(',');
-    log(`[${room.name}] seq=${room.seq} ${who(ws)} entries=${msg.entries.length} [${kinds.length > 160 ? `${kinds.slice(0, 160)}…` : kinds}]${lastState >= 0 ? ' (새 기준점)' : ''}`);
+    log(`[${ids.room(room.name)}] seq=${room.seq} ${who(ws)} entries=${msg.entries.length} [${kinds.length > 160 ? `${kinds.slice(0, 160)}…` : kinds}]${lastState >= 0 ? ' (새 기준점)' : ''}`);
     // replaced(기록 항목에 있음): 정본이 state 를 다시 쓴 묶음(6단계 S1) — 보낸 쪽은 자기 state 를 이 바이트로 바꿔 다시 읽는다
     broadcast(room, { type: 'ops', ...entry });
     scheduleDocSave(room);
@@ -1168,10 +1176,10 @@ export function startServer({
     const canon = room.canonDigests.get(seq);
     if (canon !== undefined) {
       if (canon === digest) {
-        log(`[${room.name}] digest seq=${seq} ${who(ws)} 정본과 일치`);
+        log(`[${ids.room(room.name)}] digest seq=${seq} ${who(ws)} 정본과 일치`);
         return;
       }
-      log(`[${room.name}] DIVERGED seq=${seq} ${who(ws)} ${digest.slice(0, 12)} ≠ 정본 ${canon.slice(0, 12)}`);
+      log(`[${ids.room(room.name)}] DIVERGED seq=${seq} ${who(ws)} ${digest.slice(0, 12)} ≠ 정본 ${canon.slice(0, 12)}`);
       return send(ws, { type: 'diverged', seq });
     }
     // 정본이 없으면 처음 보고가 기준이 되어 방 전체를 재동기화시킬 수 있다 — 편집 권한(edit)이 없는 연결의 보고는 쓰지 않는다.
@@ -1180,14 +1188,14 @@ export function startServer({
     if (!first) {
       room.digests.set(seq, { digest, clientId: ws.meta.clientId });
       for (const key of room.digests.keys()) if (key <= room.seq - DIGEST_WINDOW) room.digests.delete(key);
-      log(`[${room.name}] digest seq=${seq} ${who(ws)} ${digest.slice(0, 12)}`);
+      log(`[${ids.room(room.name)}] digest seq=${seq} ${who(ws)} ${digest.slice(0, 12)}`);
       return;
     }
     if (first.digest === digest) {
-      log(`[${room.name}] digest seq=${seq} ${who(ws)} 일치`);
+      log(`[${ids.room(room.name)}] digest seq=${seq} ${who(ws)} 일치`);
       return;
     }
-    log(`[${room.name}] DIVERGED seq=${seq} ${who(ws)} ${digest.slice(0, 12)} ≠ ${first.digest.slice(0, 12)} (${first.clientId.slice(0, 8)})`);
+    log(`[${ids.room(room.name)}] DIVERGED seq=${seq} ${who(ws)} ${digest.slice(0, 12)} ≠ ${first.digest.slice(0, 12)} (${first.clientId.slice(0, 8)})`);
     if (!room.diverged.has(seq)) {
       room.diverged.add(seq);
       broadcast(room, { type: 'diverged', seq });
@@ -1197,8 +1205,8 @@ export function startServer({
   // ── 9단계 P5 한도(server/limits.mjs, 규약 §3.4) ─────────────────────────
 
   /** 연결 수 한도: `limited` 로 알리고 닫는다(4429). scope = address | user. 클라이언트는 retryAfterMs 뒤에 다시 붙는다. */
-  const limitConnection = (ws, scope, detail, roomName = ws.helloRoom ?? '-') => {
-    log(`[${roomName}] limited connections(${scope}) ${detail}`);
+  const limitConnection = (ws, scope, detail, roomName = ws.helloRoom) => {
+    log(`[${ids.room(roomName)}] limited connections(${scope}) ${detail}`);
     send(ws, { type: 'limited', what: 'connections', scope, retryAfterMs: CONNECTION_RETRY_MS });
     setTimeout(() => { if (ws.readyState === ws.OPEN) ws.close(CLOSE_LIMITED, 'limited'); }, delayMs + 50);
   };
@@ -1207,7 +1215,7 @@ export function startServer({
   const handleCursor = (ws, room, msg, bytes) => {
     const fields = bytes <= MAX_CURSOR_BYTES ? cursorFields(msg) : null;
     if (!fields) {
-      if (!ws.cursorDropLogged) { ws.cursorDropLogged = true; log(`[${room.name}] cursor 버림 ${who(ws)}: ${bytes > MAX_CURSOR_BYTES ? `${bytes}B > ${MAX_CURSOR_BYTES}B` : '꼴이 틀림'} (이 연결에서 한 번만 남김)`); }
+      if (!ws.cursorDropLogged) { ws.cursorDropLogged = true; log(`[${ids.room(room.name)}] cursor 버림 ${who(ws)}: ${bytes > MAX_CURSOR_BYTES ? `${bytes}B > ${MAX_CURSOR_BYTES}B` : '꼴이 틀림'} (이 연결에서 한 번만 남김)`); }
       return;
     }
     const now = Date.now();
@@ -1224,7 +1232,7 @@ export function startServer({
     if (room.base === null) return send(ws, { type: 'error', error: '아직 base 가 없다' });
     const wait = (ws.resyncWindow ??= new RateWindow(lim.resyncPerMinute)).hit();
     if (wait > 0) {
-      log(`[${room.name}] limited resync ${who(ws)} (1분 ${lim.resyncPerMinute}회, ${wait}ms 뒤)`);
+      log(`[${ids.room(room.name)}] limited resync ${who(ws)} (1분 ${lim.resyncPerMinute}회, ${wait}ms 뒤)`);
       return send(ws, { type: 'limited', what: 'resync', retryAfterMs: wait });
     }
     return welcome(room, ws, room.base, { resync: true });
@@ -1241,7 +1249,7 @@ export function startServer({
   const pingTimer = lim.pingIntervalMs ? setInterval(() => {
     for (const ws of wss.clients) {
       if (ws.alive === false) {
-        log(`[${ws.meta?.room ?? '-'}] 핑 응답 없음 ${who(ws)} — 끊음`);
+        log(`[${ids.room(ws.meta?.room)}] 핑 응답 없음 ${who(ws)} — 끊음`);
         ws.terminate();
         continue;
       }
@@ -1257,7 +1265,7 @@ export function startServer({
     if (!room) return;
     room.clients.delete(ws);
     room.waiting = room.waiting.filter((w) => w !== ws);
-    log(`[${room.name}] 나감 ${who(ws)} 참여자=${room.clients.size}`);
+    log(`[${ids.room(room.name)}] 나감 ${who(ws)} 참여자=${room.clients.size}`);
     broadcast(room, { type: 'cursor-leave', clientId: ws.meta.clientId });
     if (room.baseOwner === ws) {
       // base 를 보내기 전에 나갔다. 기다리던 다음 참여자에게 담당을 넘긴다.
@@ -1314,7 +1322,7 @@ export function startServer({
   const checkRoundtrip = async (name, packed, { encrypted = false } = {}) => {
     const t0 = Date.now();
     // 워커 자체의 호출 시간 제한은 상한보다 길게 — 상한은 아래 deadline 이 지킨다
-    const checker = new Canonical({ pkg, timeoutMs: roundtripTimeoutMs + 60_000, log: (m) => log(`[${name}] 점검 워커: ${m}`) });
+    const checker = new Canonical({ pkg, timeoutMs: roundtripTimeoutMs + 60_000, log: (m) => log(`[${ids.room(name)}] 점검 워커: ${m}`) });
     roundtripCheckers.add(checker);
     let timer;
     const deadline = new Promise((resolve) => { timer = setTimeout(() => resolve({ timeout: true }), roundtripTimeoutMs); });
@@ -1326,11 +1334,11 @@ export function startServer({
     try {
       const rt = await Promise.race([work, deadline]);
       if (rt.timeout) {
-        log(`[${name}] 왕복 점검 시간 초과(${roundtripTimeoutMs}ms) — 점검 워커를 버림`);
+        log(`[${ids.room(name)}] 왕복 점검 시간 초과(${roundtripTimeoutMs}ms) — 점검 워커를 버림`);
         return roundtripUnknown('timeout');
       }
       if (!rt.ok) {
-        log(`[${name}] 왕복 점검 실패: ${rt.reason}`);
+        log(`[${ids.room(name)}] 왕복 점검 실패: ${rt.reason}`);
         return roundtripUnknown('error');
       }
       if (!rt.supported) return null;
@@ -1347,7 +1355,7 @@ export function startServer({
           layoutNote = `, 배치 ${lay.ms}ms`;
         }
       }
-      log(`[${name}] 왕복 점검 ${result.ok ? '통과' : `경고 ${result.lost.map((l) => `${l.kind}×${l.count}`).join(', ') || `IR 차이 ${result.irDiff}`}`} (점검 ${rt.ms}ms${layoutNote}, 열기 포함 ${Date.now() - t0}ms)`);
+      log(`[${ids.room(name)}] 왕복 점검 ${result.ok ? '통과' : `경고 ${result.lost.map((l) => `${l.kind}×${l.count}`).join(', ') || `IR 차이 ${result.irDiff}`}`} (점검 ${rt.ms}ms${layoutNote}, 열기 포함 ${Date.now() - t0}ms)`);
       return result;
     } finally {
       clearTimeout(timer);
@@ -1367,7 +1375,7 @@ export function startServer({
     const targets = new Set([room, rooms.get(room.name)].filter(Boolean));
     for (const r of targets) r.roundtrip = result;
     if (store) {
-      try { await store.setRoundtrip(room.name, result); } catch (error) { log(`[${room.name}] 왕복 점검 결과를 저장하지 못함: ${error?.message ?? error}`); }
+      try { await store.setRoundtrip(room.name, result); } catch (error) { log(`[${ids.room(room.name)}] 왕복 점검 결과를 저장하지 못함: ${error?.message ?? error}`); }
     }
     if (result.ok !== true) for (const r of targets) broadcast(r, { type: 'roundtrip', roundtrip: result });
   }));
@@ -1393,7 +1401,7 @@ export function startServer({
     if (!fits(packed)) throw new HttpError(413, 'too-large', `문서가 메시지 상한 ${maxMessageBytes}바이트를 넘는다`, { limit: maxMessageBytes });
     const name = randomBytes(16).toString('base64url');
     const room = createRoom(name);
-    room.canonical = new Canonical({ pkg, timeoutMs: canonicalTimeoutMs, rangeCheck, log: (m) => log(`[${name}] ${m}`) });
+    room.canonical = new Canonical({ pkg, timeoutMs: canonicalTimeoutMs, rangeCheck, log: (m) => log(`[${ids.room(name)}] ${m}`) });
     room.engine = serverEngine;
     let res = await room.canonical.load(packed);
     if (!res.ok && res.encrypted) {
@@ -1458,7 +1466,7 @@ export function startServer({
     keepCanonDigest(room, 0, res.digest);
     rooms.set(name, room);
     scheduleUnload(room);
-    log(`[${name}] 방 생성(파일 ${raw.length}B, ${formatOf(raw)})${user.sub ? ` by ${user.sub}` : ''} 정본 ${res.digest.slice(0, 12)}${store ? ' (저장)' : ''}${room.encryptedSource ? ' — 경고: 원래 암호 문서, 암호 없이 보관' : ''}`);
+    log(`[${ids.room(name)}] 방 생성(파일 ${raw.length}B, ${formatOf(raw)})${user.sub ? ` by ${ids.sub(user.sub)}` : ''} 정본 ${res.digest.slice(0, 12)}${store ? ' (저장)' : ''}${room.encryptedSource ? ' — 경고: 원래 암호 문서, 암호 없이 보관' : ''}`);
     if (roundtripLater) room.roundtripCheck = roundtripInBackground(room, packed);
     return { room: name, ...makeInvites(name), ...(roundtripLater ? { roundtrip: { pending: true } } : room.roundtrip ? { roundtrip: room.roundtrip } : {}),
       // 7단계 C: 원래 암호 문서였던 방 — 업로드 페이지가 내려받기에 암호 칸을 보인다
@@ -1519,7 +1527,7 @@ export function startServer({
     if (room.clients.size === 0 && room.waiting.length === 0) scheduleUnload(room);
     if (out === null) throw new HttpError(500, 'export-failed', '내보내지 못했다');
     if (out instanceof HttpError) throw out;
-    log(`[${name}] 문서 내려받기 seq ${out.seq} (${out.raw.length}B${out.encrypted ? ', 암호를 걸어' : ''}${out.contentLoss ? `, 경고: rhwp 가 저장하며 ${out.contentLoss}건을 잃음` : ''})`);
+    log(`[${ids.room(name)}] 문서 내려받기 seq ${out.seq} (${out.raw.length}B${out.encrypted ? ', 암호를 걸어' : ''}${out.contentLoss ? `, 경고: rhwp 가 저장하며 ${out.contentLoss}건을 잃음` : ''})`);
     return { ...out, format: out.format ?? formatOf(out.raw) };
   };
 
@@ -1566,7 +1574,7 @@ export function startServer({
       // 9단계 P6: 방 지우기·받아 간 뒤 지우기(관리 키만)
       deleteRoom: adminDeleteRoom, taken: adminTaken,
     },
-    staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log,
+    staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log, logPath: ids.path,
     health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
     embedOnly: embedOnly ? { origins: embedOrigins } : null,
   });

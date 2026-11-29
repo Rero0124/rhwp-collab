@@ -180,7 +180,7 @@ const EMBED_ONLY_PAGE = `<!doctype html><html lang="ko"><head><meta charset="utf
  * @param {null | { origins: string[] }} [opts.embedOnly] 6단계 S3 부품 전용 모드: 편집기 HTML 에 CSP frame-ancestors, 최상위
  *   탐색(Sec-Fetch-Dest: document)은 403 안내 페이지, 업로드 페이지 끔
  */
-export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originAllowed, log, health = () => ({}), embedOnly = null }) {
+export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originAllowed, log, health = () => ({}), embedOnly = null, logPath = (p) => p }) {
   const frameAncestors = embedOnly ? { 'content-security-policy': `frame-ancestors ${embedOnly.origins.join(' ')}` } : {};
   return async (req, res) => {
     let url;
@@ -297,7 +297,7 @@ export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originA
       }
       return sendJson(res, 404, { error: 'not-found' });
     } catch (error) {
-      if (!(error instanceof HttpError) && !(error instanceof AuthError)) log(`HTTP ${req.method} ${pathname} 오류: ${error?.stack ?? error}`);
+      if (!(error instanceof HttpError) && !(error instanceof AuthError)) log(`HTTP ${req.method} ${logPath(pathname)} 오류: ${error?.stack ?? error}`);
       if (res.headersSent) return res.destroy();
       return sendError(res, error);
     }

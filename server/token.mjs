@@ -15,7 +15,7 @@ import { MIN_SECRET_BYTES, SCOPES, parseDuration, signHs256 } from './auth.mjs';
 const usage = `쓰는 법:
   node server/token.mjs --new-secret
   node server/token.mjs --room <방|*> [--scope "edit"] [--name 이름] [--sub 식별자] [--ttl 24h] [--secret-file 경로]
-권한(--scope, 공백으로 구분): ${SCOPES.join(', ')} — 없으면 edit`;
+권한(--scope, 공백으로 구분): ${SCOPES.join(', ')} — 없으면 edit(토큰에 scope 로 적는다 — 운영 꼴 서버는 권한 없는 토큰을 받지 않는다)`;
 
 const { values } = parseArgs({
   options: {
@@ -44,7 +44,8 @@ const secret = process.env.COLLAB_AUTH_SECRET || (file ? readFileSync(file, 'utf
 if (!secret) fail('비밀키가 없습니다 (COLLAB_AUTH_SECRET 또는 COLLAB_AUTH_SECRET_FILE)');
 if (Buffer.byteLength(secret) < MIN_SECRET_BYTES) fail(`비밀키는 ${MIN_SECRET_BYTES}바이트 이상이어야 합니다`);
 
-const scopes = values.scope ? values.scope.split(/\s+/).filter(Boolean) : [];
+// 9단계 P4: 권한을 주지 않으면 edit 를 토큰에 적는다(운영 꼴 서버는 scope·roles 없는 토큰을 거절한다)
+const scopes = values.scope ? values.scope.split(/\s+/).filter(Boolean) : ['edit'];
 const unknown = scopes.filter((s) => !SCOPES.includes(s));
 if (unknown.length) fail(`모르는 권한: ${unknown.join(', ')}`);
 
@@ -53,7 +54,7 @@ const claims = {
   sub: values.sub ?? (values.name ? `user:${values.name}` : `user:${randomBytes(4).toString('hex')}`),
   ...(values.name ? { name: values.name } : {}),
   room: values.room,
-  ...(scopes.length ? { scope: scopes.join(' ') } : {}),
+  scope: scopes.join(' '),
   iat: now,
   exp: now + parseDuration(values.ttl, 86_400),
 };

@@ -84,9 +84,11 @@ export function loadRoleMap(file) {
  * 주지 않는다(기본 거부). scope 도 roles 도 없으면 edit. 모르는 권한 이름은 버린다(앞으로 생길 권한을 옛 서버가 넓게
  * 해석하지 않게). 역할 이름은 결과에 남기지 않는다(기록·로그에 가지 않게 — 최종 권한만 welcome.user.scope 로 알린다).
  * 9단계 P3: exp(초 단위 NumericDate)가 있으면 그대로 싣는다 — 서버가 그 시각에 연결을 끊는다(없으면 싣지 않는다).
+ * 9단계 P4: strict(운영 꼴)면 scope 도 roles 도 없을 때 edit 로 보지 않는다(아무 권한도 없음 → 방에 들어가지 못함).
  * @param {Map<string, string[]> | null} [roleMap]
+ * @param {{ strict?: boolean }} [opts]
  */
-export function normalizeUser({ sub, name, scope, roles, exp } = {}, roleMap = null) {
+export function normalizeUser({ sub, name, scope, roles, exp } = {}, roleMap = null, { strict = false } = {}) {
   const hasScope = scope !== undefined && scope !== null;
   const hasRoles = roles !== undefined && roles !== null;
   let list = [];
@@ -94,7 +96,7 @@ export function normalizeUser({ sub, name, scope, roles, exp } = {}, roleMap = n
   if (hasRoles) {
     for (const role of Array.isArray(roles) ? roles : [roles]) list.push(...(roleMap?.get(String(role)) ?? []));
   }
-  if (!hasScope && !hasRoles) list = ['edit'];
+  if (!hasScope && !hasRoles) list = strict ? [] : ['edit'];
   return {
     sub: typeof sub === 'string' && sub ? sub : null,
     name: typeof name === 'string' && name ? name : null,
@@ -173,8 +175,8 @@ export function noneAuth() {
   return { mode: 'none', verify: async () => ({ sub: null, name: null, scope: ['edit', 'create'] }) };
 }
 
-/** HS256 공유 비밀키. `issue` 로 초대 토큰을 만들 수 있다. */
-export function hs256Auth(secret, { tolerance = CLOCK_TOLERANCE_SEC, roleMap = null } = {}) {
+/** HS256 공유 비밀키. `issue` 로 초대 토큰을 만들 수 있다. strict(9단계 P4): 권한·역할 없는 토큰은 아무 권한도 없음 */
+export function hs256Auth(secret, { tolerance = CLOCK_TOLERANCE_SEC, roleMap = null, strict = false } = {}) {
   const key = Buffer.isBuffer(secret) ? secret : Buffer.from(String(secret ?? ''), 'utf8');
   if (key.length < MIN_SECRET_BYTES) throw new Error(`COLLAB_AUTH_SECRET 는 ${MIN_SECRET_BYTES}바이트 이상이어야 한다 (지금 ${key.length})`);
   return {
@@ -182,10 +184,11 @@ export function hs256Auth(secret, { tolerance = CLOCK_TOLERANCE_SEC, roleMap = n
     roleMap,
     /** 9단계 P3: 연결을 끊는 시각 = exp + 이 값(확인이 통과하는 마지막 시각과 같게) */
     tolerance,
+    strict,
     verify: async (token, room) => {
       const claims = verifyHs256(token, key, { tolerance });
       if (!roomAllowed(claims.room, room)) throw new AuthError('room', '토큰의 방이 다르다');
-      return normalizeUser(claims, roleMap);
+      return normalizeUser(claims, roleMap, { strict });
     },
     /** 서명한 토큰을 만든다(초대 토큰·시험). */
     issue: (claims) => signHs256(claims, key),
@@ -197,7 +200,7 @@ export function hs256Auth(secret, { tolerance = CLOCK_TOLERANCE_SEC, roleMap = n
  * 닿지 못하거나(네트워크·시간 초과·5xx) 답이 형식에 맞지 않으면 unavailable — 클라이언트는 다시 붙는다.
  * 9단계 P3: 연결 중에도 서버가 주기적으로 다시 묻는다(recheck). 답의 exp(초)가 있으면 그 시각에 연결을 끊는다.
  */
-export function urlAuth(url, { timeoutMs = 5000, fetchImpl = globalThis.fetch, roleMap = null } = {}) {
+export function urlAuth(url, { timeoutMs = 5000, fetchImpl = globalThis.fetch, roleMap = null, strict = false } = {}) {
   if (!/^https?:\/\//.test(String(url ?? ''))) throw new Error(`COLLAB_AUTH_URL 이 http(s) 주소가 아니다: ${url}`);
   return {
     mode: 'url',
@@ -205,6 +208,7 @@ export function urlAuth(url, { timeoutMs = 5000, fetchImpl = globalThis.fetch, r
     /** 9단계 P3: 연결 중에도 주기적으로 다시 묻는다(주기는 서버 설정 COLLAB_AUTH_RECHECK) */
     recheck: true,
     tolerance: 0,
+    strict,
     verify: async (token, room) => {
       if (typeof token !== 'string' || !token) throw new AuthError('missing', '토큰이 없다');
       let res;
@@ -223,7 +227,7 @@ export function urlAuth(url, { timeoutMs = 5000, fetchImpl = globalThis.fetch, r
       if (res.status >= 500) throw new AuthError('unavailable', `인증 서버 오류 ${res.status}`);
       if (!body || typeof body !== 'object') throw new AuthError('unavailable', '인증 서버 답이 객체가 아니다');
       if (body.ok !== true) throw new AuthError(typeof body.reason === 'string' ? body.reason : 'invalid', '인증 서버가 거절함');
-      const user = normalizeUser(body, roleMap);
+      const user = normalizeUser(body, roleMap, { strict });
       if (!user.sub) throw new AuthError('unavailable', '인증 서버 답에 sub 가 없다');
       return user;
     },
@@ -242,9 +246,12 @@ export function isLoopback(host) {
 /**
  * 환경 변수로 확인 방식을 정한다. 기본값: HOST 가 루프백이면 none, 아니면 설정이 없을 때 시작을 거부한다.
  * 루프백이 아닌데 COLLAB_AUTH=none 을 명시하면 허용하고 경고를 남긴다.
+ * 9단계 P4: 운영 꼴(profile = production)은 인증이 꺼지면(없음·none) 시작을 거부하고, 권한·역할 없는 토큰을 거절한다(strict).
  */
-export function authFromEnv(env = process.env, { host = '127.0.0.1', warn = console.warn } = {}) {
+export function authFromEnv(env = process.env, { host = '127.0.0.1', warn = console.warn, profile = 'development' } = {}) {
   const mode = env.COLLAB_AUTH ?? '';
+  const strict = profile === 'production';
+  if (strict && (mode === '' || mode === 'none')) throw new Error('운영 꼴(COLLAB_PROFILE=production)에는 인증이 필요하다 — COLLAB_AUTH(hs256 | url)를 정한다');
   // 6단계 S3: 바깥 시스템의 역할 → 우리 권한 매핑표(JSON 파일). 표가 잘못되면 시작하지 않는다.
   const roleMap = env.COLLAB_ROLE_MAP ? loadRoleMap(env.COLLAB_ROLE_MAP) : null;
   if (mode === '') {
@@ -259,11 +266,11 @@ export function authFromEnv(env = process.env, { host = '127.0.0.1', warn = cons
     let secret = env.COLLAB_AUTH_SECRET;
     if (!secret && env.COLLAB_AUTH_SECRET_FILE) secret = readFileSync(env.COLLAB_AUTH_SECRET_FILE, 'utf8').replace(/\r?\n$/, '');
     if (!secret) throw new Error('COLLAB_AUTH=hs256 에는 COLLAB_AUTH_SECRET 또는 COLLAB_AUTH_SECRET_FILE 이 필요하다');
-    return hs256Auth(secret, { roleMap });
+    return hs256Auth(secret, { roleMap, strict });
   }
   if (mode === 'url') {
     if (!env.COLLAB_AUTH_URL) throw new Error('COLLAB_AUTH=url 에는 COLLAB_AUTH_URL 이 필요하다');
-    return urlAuth(env.COLLAB_AUTH_URL, { roleMap });
+    return urlAuth(env.COLLAB_AUTH_URL, { roleMap, strict });
   }
   throw new Error(`모르는 COLLAB_AUTH: ${mode} (none | hs256 | url)`);
 }

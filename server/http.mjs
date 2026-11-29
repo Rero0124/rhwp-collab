@@ -199,6 +199,35 @@ export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originA
         const body = await readBody(req, ADMIN_BODY_BYTES);
         return sendJson(res, 200, await api.disconnect(req, body));
       }
+      // 9단계 P6: 받아 간 뒤 지우기(관리 키만) — 본문 {seq}
+      const taken = /^\/admin\/rooms\/([^/]+)\/taken$/.exec(pathname);
+      if (taken && api.taken) {
+        if (req.method !== 'POST') return sendJson(res, 405, { error: 'method' }, { allow: 'POST' });
+        if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' }, closeUnread(req, res));
+        let room;
+        try { room = decodeURIComponent(taken[1]); } catch { return sendJson(res, 400, { error: 'bad-url' }, closeUnread(req, res)); }
+        try {
+          await api.beforeAdmin(req);
+        } catch (error) {
+          return sendError(res, error, closeUnread(req, res));
+        }
+        const body = await readBody(req, ADMIN_BODY_BYTES);
+        return sendJson(res, 200, await api.taken(req, room, body));
+      }
+      // 9단계 P6: 방 지우기(관리 키만 — 남의 문서와 기록을 지우는 일이라 바깥 시스템만 부른다)
+      const roomPath = /^\/rooms\/([^/]+)$/.exec(pathname);
+      if (roomPath && api.deleteRoom) {
+        if (req.method !== 'DELETE') return sendJson(res, 405, { error: 'method' }, { allow: 'DELETE' });
+        if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' }, closeUnread(req, res));
+        let room;
+        try { room = decodeURIComponent(roomPath[1]); } catch { return sendJson(res, 400, { error: 'bad-url' }, closeUnread(req, res)); }
+        try {
+          await api.beforeAdmin(req);
+        } catch (error) {
+          return sendError(res, error, closeUnread(req, res));
+        }
+        return sendJson(res, 200, await api.deleteRoom(req, room));
+      }
       if (pathname === '/rooms') {
         if (req.method !== 'POST') return sendJson(res, 405, { error: 'method' }, { allow: 'POST' });
         if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' }, closeUnread(req, res));

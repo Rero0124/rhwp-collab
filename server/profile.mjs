@@ -11,7 +11,8 @@
 //     - url 확인인데 연결 중 다시 묻기를 껐다(COLLAB_AUTH_RECHECK=0)
 //     - COLLAB_ROUNDTRIP=block 인데 정본이 꺼졌거나, 빌드에 왕복 점검 보조가 없다
 //   운영 꼴의 기본값: 초대 토큰 끔(COLLAB_INVITES, 켜려면 on)
-//   운영 꼴에서도 경고만 하는 것(받아들인 위험): 암호 문서·배포용 문서 받기, 원래 암호 문서를 암호 없이 내려받기
+//   운영 꼴에서도 경고만 하는 것(받아들인 위험): 암호 문서·배포용 문서 받기, 원래 암호 문서를 암호 없이 내려받기, 저장소를 쓰는데
+//     보존 기한이 없음(COLLAB_RETENTION_DAYS — 9단계 P6, 방을 지우는 것은 바깥 시스템의 DELETE /rooms 에 맡긴다는 뜻)
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isLoopback } from './auth.mjs';
@@ -33,7 +34,7 @@ export function pkgHasRoundtripCheck(pkg) {
  */
 export function checkProfile({
   profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, host,
-  allowDistribution = false, encryptedDownload = 'require',
+  allowDistribution = false, encryptedDownload = 'require', stored = false, retentionDays = null,
   hasRoundtripCheck = () => pkgHasRoundtripCheck(pkg),
 }) {
   const errors = [];
@@ -48,7 +49,10 @@ export function checkProfile({
   if (allowEncrypted) risky.push('암호 문서 받음(COLLAB_ALLOW_ENCRYPTED)');
   if (allowDistribution) risky.push('배포용 문서 받음(COLLAB_ALLOW_DISTRIBUTION)');
   if (encryptedDownload === 'optional') risky.push('원래 암호 문서를 암호 없이 내려받음(COLLAB_ENCRYPTED_DOWNLOAD=optional)');
+  // 9단계 P6: 운영 꼴에서만 — 필수는 아니다(바깥 시스템이 DELETE /rooms 로 지울 수도 있다)
+  const noRetention = stored && !(retentionDays > 0);
   if (profile === 'production') {
+    if (noRetention) risky.push('보존 기한 없음(COLLAB_RETENTION_DAYS — 방 사본·편집 기록이 지울 때까지 남음)');
     if (!authOn) errors.push('인증이 꺼져 있다 — COLLAB_AUTH(hs256 | url)를 정한다');
     if (builtIn && auth.strict !== true) errors.push('권한도 역할도 없는 토큰을 edit 로 보는 확인 방식이다 — 직접 만든 hs256Auth·urlAuth 는 { strict: true } 로 만든다');
     if (!originsGiven) errors.push('COLLAB_ALLOWED_ORIGINS(편집기를 여는 페이지의 출처, 쉼표로 구분)가 없다');

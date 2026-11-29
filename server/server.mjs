@@ -270,6 +270,12 @@ export function startServer({
    * 내려받기는 422 content-loss). rhwp 가 곁 자료로 왕복 보존하는 보고는 잃음이 아니다(collab-core content_loss_summary)
    */
   contentLossMode = process.env.COLLAB_CONTENT_LOSS || 'warn',
+  /**
+   * 9단계 P6: 보존 기한(일) — 저장소의 방이 이만큼 비어 있으면(메모리에 없고 마지막 활동 meta.lastActive·savedAt 이 그 전)
+   * 폴더째 지운다. 서버가 뜰 때와 retentionSweepMs(기본 하루)마다 훑는다. 없으면 지우지 않는다
+   */
+  retentionDays = process.env.COLLAB_RETENTION_DAYS ? Number(process.env.COLLAB_RETENTION_DAYS) : null,
+  retentionSweepMs = 86_400_000,
   // 6단계 S2: 파일로 방을 만들 때 왕복 점검 — warn(결과를 알림) | block(통과하지 못하면 422) | off
   roundtripMode = process.env.COLLAB_ROUNDTRIP || 'warn',
   /** 7단계 C: 원래 암호 문서였던 방(encryptedSource)의 내려받기 — require(암호를 걸어서만) | optional */
@@ -313,6 +319,7 @@ export function startServer({
       if (!u || !/^https?:$/.test(u.protocol) || u.origin !== o) throw new Error(`COLLAB_EMBED_ORIGINS 의 값이 출처(scheme://host[:port])가 아니다: ${o}`);
     }
   }
+  if (retentionDays !== null && !(Number.isFinite(retentionDays) && retentionDays > 0)) throw new Error(`COLLAB_RETENTION_DAYS 는 양수(일)다 (지금 ${retentionDays})`);
   if (!['warn', 'block'].includes(contentLossMode)) throw new Error(`COLLAB_CONTENT_LOSS 는 warn | block 중 하나다 (지금 ${contentLossMode})`);
   if (!['warn', 'block', 'off'].includes(roundtripMode)) throw new Error(`COLLAB_ROUNDTRIP 은 warn | block | off 중 하나다 (지금 ${roundtripMode})`);
   if (!(Number.isFinite(roundtripTimeoutMs) && roundtripTimeoutMs > 0)) throw new Error(`COLLAB_ROUNDTRIP_TIMEOUT_MS 는 양수(ms)다 (지금 ${roundtripTimeoutMs})`);
@@ -328,7 +335,7 @@ export function startServer({
   /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
   const strictScope = production || auth.strict === true;
   {
-    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host });
+    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays });
     if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
     if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
     else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);
@@ -415,9 +422,12 @@ export function startServer({
     return room;
   };
 
+  /** 9단계 P6: 지우는 중인 방 — 그동안 저장소에 있어도 없는 방으로 본다 */
+  const deleting = new Set();
+
   /** 저장소에 방이 있는지(인증을 켜면 hello 로 방을 새로 만들 수 없다). */
   const storeHas = async (name) => {
-    if (!store) return false;
+    if (!store || deleting.has(name)) return false;
     if (typeof store.has === 'function') return store.has(name);
     return (await store.load(name)) !== null;
   };
@@ -801,6 +811,96 @@ export function startServer({
     log(`[${room.name}] 세대 전환 → ${generation} (${why}): 기준점 seq ${room.seq}, 정본 다시 읽음 ${reread.digest.slice(0, 12)}`);
   };
 
+  /** 9단계 P6: 마지막 활동 시각을 저장소 meta 에(보존 기한의 기준) — 방을 내릴 때·서버를 닫을 때 */
+  const touchRoom = async (room) => {
+    if (!store || typeof store.touch !== 'function' || room.base === null || room.deleted) return;
+    try { await store.touch(room.name); } catch (error) { log(`[${room.name}] 마지막 활동 시각을 남기지 못함: ${error?.message ?? error}`); }
+  };
+
+  /**
+   * 9단계 P6: 방을 지운다 — 열린 연결을 끊고(no-room — 클라이언트는 포기하고 안내한다), 정본 워커를 내리고, 저장소의 방
+   * 폴더(기준점·기록·저장본·meta)를 통째로 지운다. 같은 이름으로 다시 만들면 새 방이다. expectSeq 가 있으면 그 방의 지금 seq
+   * 가 같을 때만 지운다(받아 간 판 뒤로 편집이 있으면 지우지 않는다 — 확인과 지우기를 방의 처리 사슬 안에서 함께).
+   * → {deleted: true, disconnected} | {changed: 지금 seq} | null(없는 방)
+   */
+  const deleteRoom = async (name, why, { expectSeq } = {}) => {
+    let room = rooms.get(name);
+    // 받아 간 판과 견주려면 seq 를 알아야 한다 — 메모리에 없으면 저장소에서 연다(복원이 처리 사슬에 먼저 걸린다)
+    if (!room && expectSeq !== undefined && (await storeHas(name))) room = rooms.get(name) ?? openRoom(name);
+    deleting.add(name);
+    try {
+      let disconnected = 0;
+      let changed = null;
+      if (room) {
+        await enqueue(room, async () => {
+          if (expectSeq !== undefined && room.seq !== expectSeq) { changed = room.seq; return; }
+          room.deleted = true;
+          room.broken = room.broken ?? '지운 방';
+          disconnected = disconnectWhere({ room: name }, 'no-room');
+          for (const ws of room.waiting.splice(0)) if (endConnection(ws, 'no-room', '방을 지움')) disconnected += 1;
+          clearTimeout(room.docTimer);
+          clearTimeout(room.generationTimer);
+          await room.canonical?.terminate();
+          if (rooms.get(name) === room) rooms.delete(name);
+        });
+      }
+      if (changed !== null) return { changed };
+      const stored = store && typeof store.remove === 'function' ? await store.remove(name) : false;
+      if (!room && !stored) return null;
+      log(`[${name}] 방 지움(${why}): 연결 ${disconnected} 끊음${stored ? ', 저장 폴더 지움' : ''}`);
+      return { deleted: true, disconnected };
+    } finally {
+      deleting.delete(name);
+    }
+  };
+
+  /** 9단계 P6 DELETE /rooms/{room}(관리 키만 — 본문을 읽기 전에 확인했다) */
+  const adminDeleteRoom = async (req, name) => {
+    const out = await deleteRoom(name, '관리 요청');
+    if (!out) throw new HttpError(404, 'no-room', '없는 방');
+    return { room: name, ...out };
+  };
+
+  /**
+   * 9단계 P6 POST /admin/rooms/{room}/taken 본문 {seq}(관리 키만): 바깥 시스템이 그 seq 의 문서를 받아 갔다 — 그 뒤로 편집이
+   * 없으면 방을 지운다. seq 는 늘 밝힌다(없으면 400 — 어느 판을 받았는지 모르고 지우지 않는다). 그 뒤로 편집이 있으면 409 changed.
+   */
+  const adminTaken = async (req, name, raw) => {
+    let body;
+    try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'bad-json', '본문이 JSON 이 아니다'); }
+    const seq = body?.seq;
+    if (!Number.isInteger(seq) || seq < 0) throw new HttpError(400, 'bad-request', '받아 간 판의 seq(0 이상 정수)가 필요하다 — X-Collab-Seq 로 받은 값');
+    const out = await deleteRoom(name, `바깥 시스템이 seq ${seq} 를 받아 감`, { expectSeq: seq });
+    if (!out) throw new HttpError(404, 'no-room', '없는 방');
+    if (out.changed !== undefined) throw new HttpError(409, 'changed', `받아 간 판(seq ${seq}) 뒤로 편집이 있어(지금 seq ${out.changed}) 지우지 않았다`, { seq: out.changed });
+    return { room: name, seq, ...out };
+  };
+
+  /**
+   * 9단계 P6 보존 기한: 저장소의 방 중 메모리에 없고(열린 연결·정본 워커가 없다) 마지막 활동(meta.lastActive, 없으면 savedAt)이
+   * retentionDays 전인 것을 지운다. → 지운 방 이름들
+   */
+  const sweepRetention = async () => {
+    if (!store || retentionDays === null || closed || typeof store.rooms !== 'function' || typeof store.remove !== 'function') return [];
+    const cutoff = Date.now() - retentionDays * 86_400_000;
+    const removed = [];
+    for (const name of await store.rooms()) {
+      if (closed || rooms.has(name) || deleting.has(name)) continue;
+      let meta;
+      try { meta = await store.readMeta(name); } catch { continue; }
+      const last = Date.parse(meta.lastActive ?? meta.savedAt ?? '');
+      if (!Number.isFinite(last) || last > cutoff) continue;
+      deleting.add(name);
+      try {
+        if (rooms.has(name)) continue; // 훑는 사이 누가 열었다
+        if (await store.remove(name)) { removed.push(name); log(`[${name}] 보존 기한(${retentionDays}일)이 지나 지움: 마지막 활동 ${new Date(last).toISOString()}`); }
+      } finally {
+        deleting.delete(name);
+      }
+    }
+    return removed;
+  };
+
   /** 참여자가 모두 나간 방: 저장본을 쓰고, 10분 동안 아무도 오지 않으면 세대 전환 뒤 메모리에서 내린다. */
   const onRoomEmpty = (room) => {
     if (closed) return; // 서버를 닫는 중(close 가 저장본을 쓴다)
@@ -821,6 +921,7 @@ export function startServer({
       clearTimeout(room.docTimer);
       await room.canonical?.terminate();
       rooms.delete(room.name);
+      await touchRoom(room);
       log(`[${room.name}] 메모리에서 내림`);
     }), generationIdleMs);
     room.generationTimer.unref?.();
@@ -1202,7 +1303,8 @@ export function startServer({
    */
   const roundtripInBackground = (room, packed) => checkRoundtrip(room.name, packed, { encrypted: room.encryptedSource }).then((result) => enqueue(room, async () => {
     room.roundtripCheck = null;
-    if (!result || closed) return;
+    // 9단계 P6: 점검이 도는 동안 방을 지웠으면 결과를 남기지 않는다(지운 폴더를 meta 로 되살리지 않게)
+    if (!result || closed || room.deleted) return;
     const targets = new Set([room, rooms.get(room.name)].filter(Boolean));
     for (const r of targets) r.roundtrip = result;
     if (store) {
@@ -1393,6 +1495,8 @@ export function startServer({
       beforeCreate: beforeCreateRoom, createRoom: createRoomFromFile, download: downloadDocument, contentLoss: documentContentLoss,
       // 9단계 P3: 관리 API — 본문을 읽기 전에 관리 키를 본다
       beforeAdmin: (req) => authorizeManage(req, null), disconnect: adminDisconnect,
+      // 9단계 P6: 방 지우기·받아 간 뒤 지우기(관리 키만)
+      deleteRoom: adminDeleteRoom, taken: adminTaken,
     },
     staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log,
     health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
@@ -1421,6 +1525,13 @@ export function startServer({
   });
   ready.catch(() => {}); // 실패는 ready 를 기다리는 쪽이 받는다
   httpServer.listen(port, host);
+  // 9단계 P6: 보존 기한 — 뜰 때 한 번, 그 뒤 retentionSweepMs 마다
+  let retentionTimer = null;
+  if (store && retentionDays !== null) {
+    ready.then(() => sweepRetention().catch((error) => log(`보존 기한 훑기 실패: ${error?.message ?? error}`)), () => {});
+    retentionTimer = setInterval(() => sweepRetention().catch((error) => log(`보존 기한 훑기 실패: ${error?.message ?? error}`)), retentionSweepMs);
+    retentionTimer.unref?.();
+  }
 
   wss.on('connection', (ws, req, address = '') => {
     ws.on('error', (error) => log(`ws 오류 ${who(ws)}: ${error.code ?? ''} ${error.message}`));
@@ -1481,13 +1592,18 @@ export function startServer({
     get port() { return httpServer.address().port; },
     /** 9단계 P3: 방·sub 가 맞는 열린 연결을 끊는다(서버를 직접 띄우는 바깥 시스템용, 관리 API 와 같음) → 끊은 수 */
     disconnect: ({ room = null, sub = null } = {}, reason = 'revoked') => disconnectWhere({ room, sub }, reason),
+    /** 9단계 P6: 방을 지운다(관리 API 와 같음) → {deleted, disconnected} | {changed} | null */
+    deleteRoom: (name, { expectSeq } = {}) => deleteRoom(name, '직접 부름', { expectSeq }),
+    /** 9단계 P6: 보존 기한을 지금 훑는다 → 지운 방 이름들 */
+    sweepRetention: () => sweepRetention(),
     ready,
     /** 서버를 닫는다. 저장소가 있으면 모든 방의 저장본을 쓴 뒤 닫는다(기록은 비우지 않는다 — 다시 붙는 참여자의 계보). */
     close: async () => {
       closed = true;
       if (pingTimer) clearInterval(pingTimer);
       for (const ws of wss.clients) ws.terminate();
-      if (store) await Promise.all([...rooms.values()].map((room) => enqueue(room, () => saveDoc(room, '서버 종료'))));
+      clearInterval(retentionTimer);
+      if (store) await Promise.all([...rooms.values()].map((room) => enqueue(room, async () => { await saveDoc(room, '서버 종료'); await touchRoom(room); })));
       for (const room of rooms.values()) { clearTimeout(room.docTimer); clearTimeout(room.generationTimer); await room.canonical?.terminate(); }
       await Promise.all([...roundtripCheckers].map((c) => c.terminate()));
       await new Promise((resolve) => wss.close(() => resolve()));

@@ -10,7 +10,8 @@
 //   doc.hwp | doc.hwpx    사용자 저장본("원본 파일에 저장"). 정본을 내보낸 것. 재생 기준으로 쓰지 않는다
 //                         (엔진 업그레이드 때 마지막 seq 까지 덮고 있으면 새 기준점으로만).
 //   meta.json             {room, generation, baseSeq, engine, baseFormat, docSeq, docFormat, encryptedSource?, roundtrip?,
-//                         docLoss?(9단계 P2: 저장본을 쓸 때 rhwp 가 알린 잃음 {seq, count, losses, known}), savedAt}
+//                         docLoss?(9단계 P2: 저장본을 쓸 때 rhwp 가 알린 잃음 {seq, count, losses, known}),
+//                         lastActive?(9단계 P6: 방을 메모리에서 내린 때·서버를 닫은 때 — 보존 기한의 기준), savedAt}
 //
 // 쓰기 규칙: 기록은 매 묶음 덧붙이고 fsync 한 뒤에 돌아온다(방송은 그다음). 파일은 임시 파일에 쓰고 fsync →
 // rename(원자적) → 디렉터리 fsync. 세대 전환은 base → meta → 기록 비우기 순서라, 어느 단계에서 죽어도 다시 열면
@@ -31,6 +32,9 @@ import path from 'node:path';
  * @property {(room: string, b: { baseSeq: number, data: Buffer, engine: string, generation: number }) => Promise<Meta>} setBase
  * @property {(room: string, d: { seq: number, data: Buffer, loss?: object|null }) => Promise<Meta>} saveDoc
  * @property {(room: string, docLoss: object) => Promise<Meta>} setDocLoss
+ * @property {(room: string) => Promise<boolean>} [remove] 9단계 P6 방 지우기
+ * @property {(room: string) => Promise<Meta>} [touch] 9단계 P6 마지막 활동 시각
+ * @property {() => Promise<string[]>} [rooms] 저장된 방 이름들(보존 기한이 훑는다)
  * @property {() => Promise<string[]>} rooms
  */
 
@@ -175,6 +179,22 @@ export class LocalDocStore {
     const { docLoss: _old, ...prev } = await this.readMeta(room);
     const meta = { ...prev, docSeq: seq, docFormat, ...(loss ? { docLoss: { seq, ...loss } } : {}), savedAt: new Date().toISOString() };
     await writeAtomic(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 1));
+    return meta;
+  }
+
+  /** 9단계 P6: 방 폴더(기준점·기록·저장본·meta)를 통째로 지운다 → 지웠으면 true, 없었으면 false */
+  async remove(room) {
+    const dir = this.dir(room);
+    try { await fs.access(dir); } catch { return false; }
+    await fs.rm(dir, { recursive: true, force: true });
+    await fsyncPath(this.root);
+    return true;
+  }
+
+  /** 9단계 P6: 마지막 활동 시각(방을 메모리에서 내릴 때·서버를 닫을 때) — 보존 기한(COLLAB_RETENTION_DAYS)이 이것을 본다 */
+  async touch(room) {
+    const meta = { ...(await this.readMeta(room)), lastActive: new Date().toISOString() };
+    await writeAtomic(path.join(this.dir(room), 'meta.json'), JSON.stringify(meta, null, 1));
     return meta;
   }
 

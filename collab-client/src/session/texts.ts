@@ -26,7 +26,8 @@ export const UNAUTHORIZED_TEXT: Record<UnauthorizedReason, string> = {
   expired: '인증이 만료되었습니다. 다시 열어 주세요',
   room: '이 링크로는 이 방에 들어갈 수 없습니다',
   scope: '이 링크에는 방에 들어갈 권한이 없습니다',
-  'no-room': '방이 없습니다. 링크를 확인해 주세요',
+  // 9단계 P6: 방을 지웠을 때(DELETE /rooms·받아 간 뒤 지우기·보존 기한)도 이 이유로 끊는다 — 둘 다 말이 되게
+  'no-room': '방이 없습니다. 공동편집이 끝나 방이 정리되었거나 링크가 틀렸습니다',
   unavailable: '인증 서버에 닿지 못했습니다',
   // 9단계 P3: 연결 중에 서버가 끊음
   revoked: '접속 권한이 거두어져 공동편집을 마쳤습니다',

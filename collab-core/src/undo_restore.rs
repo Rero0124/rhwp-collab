@@ -543,8 +543,10 @@ impl CollabCore {
         let (slo, sn) = span_of(&spec["src"], "src")?;
         let (dlo, dn) = span_of(&spec["dst"], "dst")?;
         let snap = self.studio_snapshot(snapshot_id).expect("위에서 확인한 스냅샷");
-        let (paras, src) = (snap.sections[section].paragraphs[slo..slo + sn].to_vec(), DocInfoMark::of(snap));
+        let (mut paras, src) = (snap.sections[section].paragraphs[slo..slo + sn].to_vec(), DocInfoMark::of(snap));
         let prev_old_end = prev_end_of(snap, section, slo);
+        // 9단계 Q12: 스냅샷 뒤에 지운 개체의 번호를 새 개체가 받았으면 되살린 개체와 겹친다 — 재료에 새 번호를 매긴다
+        crate::collab::id_audit::reidentify_if_colliding(&self.inner.document, section, dlo, dn, &mut paras)?;
         splice(&mut self.inner, section, dlo, dn, &paras, prev_old_end)?;
         let recipe = self.make_recipe(section, dlo, paras, src, base_of(spec));
         Ok(keep_recipe(recipe))
@@ -578,6 +580,9 @@ impl CollabCore {
         if renum::apply(&mut doc.doc_info, &|l| mark.base_len(l), &carried, &mut paras).map_err(bad)? {
             self.inner.rebuild_resolved_styles();
         }
+        // 9단계 Q12(R5 시드 75·316): 재료가 든 개체 번호(표 instance id 따위)를 그사이 원격이 만든 개체가 받았으면, 그대로
+        // 끼운 state 는 번호가 겹친 채 정본을 지나 모두에게 조용히 남는다 — 재료에 새 번호를 매긴다(E1 의 DocInfo 다시 매기기와 같은 자리)
+        crate::collab::id_audit::reidentify_if_colliding(&self.inner.document, section, lo, n, &mut paras)?;
         splice(&mut self.inner, section, lo, n, &paras, prev_end)
     }
 
@@ -646,9 +651,11 @@ impl CollabCore {
         let section = spec["section"].as_u64().unwrap_or(0) as usize;
         let (dlo, dn) = span_of(&spec["dst"], "dst")?;
         let pos = self.inner.fragment_store.iter().position(|(fid, _)| *fid == frag_id).expect("위에서 확인한 조각");
-        let paras = self.inner.fragment_store[pos].1.captured_paras.clone();
+        let mut paras = self.inner.fragment_store[pos].1.captured_paras.clone();
         // 조각은 앞 문단 끝을 들고 있지 않다 — 엔진이 명령 직후 잰 값(`prevEnd`, 지우기는 앞 문단을 건드리지 않는다)을 쓴다
         let prev_old_end = spec.get("prevEnd").and_then(Value::as_i64).map(|v| v as i32);
+        // 9단계 Q12: 지운 뒤 그 개체 번호를 새 개체가 받았으면(R5 `--base` 시드 234·308) 되살린 개체와 겹친다 — 새 번호를 매긴다
+        crate::collab::id_audit::reidentify_if_colliding(&self.inner.document, section, dlo, dn, &mut paras)?;
         splice(&mut self.inner, section, dlo, dn, &paras, prev_old_end)?;
         self.inner.fragment_store.remove(pos);
         let mark = DocInfoMark::parse(mark).expect("위에서 확인한 표시");
@@ -788,6 +795,8 @@ pub(crate) fn compare_hint(base: &Document, now: &Document, sec: usize, lo: usiz
         }
         compare_section(a, b, i, lo, before, after)?;
     }
+    // 9단계 Q12: 안전망 — 적용 뒤 새로 생긴 번호 겹침(instance id·필드 id)은 거절한다. 원래 있던 겹침은 세지 않는다
+    crate::collab::id_audit::no_new_duplicates(base, now)?;
     Ok(())
 }
 

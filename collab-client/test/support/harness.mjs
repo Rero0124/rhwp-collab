@@ -423,6 +423,24 @@ export class Server {
     }
     throw new Error('drain 이 끝나지 않음');
   }
+  /** 9단계 Q12: 시작 문서의 전역 번호 겹침(`collabIdAudit` JSON) — 끝 문서와 견줄 기준 */
+  baseAudit() {
+    const doc = new wasm.HwpDocument(this.base);
+    const a = doc.collabIdAudit();
+    doc.free();
+    return a;
+  }
+  /** 9단계 Q12: 서버 로그를 새 문서에 재생한 문서의 전역 번호 겹침 */
+  replayAudit() {
+    const doc = new wasm.HwpDocument(this.base);
+    const engine = new CollabEngine();
+    engine.attach(doc);
+    engine.replayAll(this.log);
+    const a = doc.collabIdAudit();
+    engine.detach();
+    doc.free();
+    return a;
+  }
   /** 서버 로그를 새 문서에 재생한 digest (기록하지 않는 엔진으로). 지금 기준점 + 그 뒤 기록(재시작한 서버가 만드는 문서). */
   replayDigest() {
     const doc = new wasm.HwpDocument(this.base);

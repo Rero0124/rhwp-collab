@@ -155,9 +155,18 @@ export class LocalDocStore {
     const enc = encryptedSource ?? prev?.encryptedSource ?? false;
     // roundtrip(6단계 S2): 방을 열 때의 왕복 점검 결과 — 주지 않으면 앞 세대의 값을 잇는다
     const rt = roundtrip ?? prev?.roundtrip ?? null;
-    const meta = { room, generation, baseSeq, engine, baseFormat, docSeq: prev?.docSeq ?? null, docFormat: prev?.docFormat ?? null, ...(enc ? { encryptedSource: true } : {}), ...(rt ? { roundtrip: rt } : {}), savedAt: new Date().toISOString() };
+    // memoOwners(9단계 Q2): 메모 id → 만든 사람 — 메모 번호는 문서에 남으므로 세대 전환에도 앞 세대의 값을 잇는다
+    const owners = prev?.memoOwners ?? null;
+    const meta = { room, generation, baseSeq, engine, baseFormat, docSeq: prev?.docSeq ?? null, docFormat: prev?.docFormat ?? null, ...(enc ? { encryptedSource: true } : {}), ...(rt ? { roundtrip: rt } : {}), ...(owners ? { memoOwners: owners } : {}), savedAt: new Date().toISOString() };
     await writeAtomic(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 1));
     await writeAtomic(path.join(dir, 'log.jsonl'), '');
+    return meta;
+  }
+
+  /** 9단계 Q2: 메모 주인({id: {key, author}})을 meta 에(메모를 만든 묶음을 기록한 뒤, 방송 전에) */
+  async setMemoOwners(room, memoOwners) {
+    const meta = { ...(await this.readMeta(room)), memoOwners, savedAt: new Date().toISOString() };
+    await writeAtomic(path.join(this.dir(room), 'meta.json'), JSON.stringify(meta, null, 1));
     return meta;
   }
 

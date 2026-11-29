@@ -69,7 +69,8 @@ export class Canonical {
    * 벗어나면 되돌린 뒤 {ok: false, forbidden: true, reason} 을 준다(5단계 D4).
    */
   apply(entries, { confine, memoOwner } = {}) {
-    return this.call('apply', { entries, ...(confine?.length ? { confine } : {}), ...(typeof memoOwner === 'string' ? { memoOwner } : {}) });
+    // 9단계 Q2: memoOwner = {owned: {메모 id: 작성자}} — 그 연결의 사람이 만든 메모(서버가 적은 주인)
+    return this.call('apply', { entries, ...(confine?.length ? { confine } : {}), ...(memoOwner && typeof memoOwner === 'object' ? { memoOwner } : {}) });
   }
   /** 6단계 S2: 왕복 점검(모든 부분을 모델에서 다시 쓴 결과 vs 원본) — {supported, result, ms} */
   roundtrip() { return this.call('roundtrip'); }

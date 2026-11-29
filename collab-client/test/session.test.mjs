@@ -3,6 +3,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { AuthSession, buildHello, classifyUnauthorized, editLevel, knownUnauthorized } from '../src/session/index.ts';
+import { noticeTexts } from '../src/session/texts.ts';
 
 test('토큰 공급자: 처음은 connect, 다시 붙을 때 reconnect', async () => {
   const asked = [];
@@ -132,4 +133,10 @@ test('왕복 점검 문구(9단계 P1 원본 대조): source 는 "저장하면 �
     `${ROUNDTRIP_SOURCE_WARNING}(조각 Contents/extra.xml; ${exported.detail} — 2곳)`);
   assert.equal(roundtripBlockedText({ ok: false, lost: [exported], irDiff: 0 }), 'rhwp 가 이 문서의 일부를 다루지 못해 방을 만들지 않았습니다: 저장하면 빈 내용이 되는 부분 1개');
   assert.equal(roundtripText({ ok: false, lost: [source], irDiff: 0, sourceWeak: 'lenient-cfb' }), `${ROUNDTRIP_SOURCE_WARNING}(조각 Contents/extra.xml; Contents/header.xml 의 hh:trackChange 2→0 — 2곳) (올린 원본의 파일 구조가 망가져 일부만 견줌)`);
+});
+
+test('9단계 Q2: 서버가 남의 메모 편집을 거절(forbidden author)하면 그 까닭을 알린다(보기 전용 문구가 아니다)', () => {
+  const [line] = noticeTexts({ code: 'forbidden', reason: 'author' });
+  assert.match(line.text, /내가 만든 메모만/);
+  assert.equal(line.kind, 'forbidden');
 });

@@ -25,7 +25,7 @@ export const UNAUTHORIZED_REASONS = ['missing', 'invalid', 'expired', 'room', 's
 export type UnauthorizedReason = (typeof UNAUTHORIZED_REASONS)[number];
 
 /** 규약 §2.5 `forbidden.reason` */
-export const FORBIDDEN_REASONS = ['scope', 'unsupported', 'confined'] as const;
+export const FORBIDDEN_REASONS = ['scope', 'unsupported', 'confined', 'author'] as const;
 export type ForbiddenReason = (typeof FORBIDDEN_REASONS)[number];
 
 /** 권한(scope) — 규약 §2.2 */

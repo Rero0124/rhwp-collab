@@ -60,6 +60,12 @@ function createRoom(name) {
     base: null,
     /** base 를 보내기로 한 참여자. base 가 정해지면 null */
     baseOwner: null,
+    /**
+     * 9단계 Q2: 메모의 주인 — 메모 id → {key: 만든 사람(memoKey), author: 만들 때의 작성자}. comment 권한의 "자기 메모"는 이것으로
+     * 판정한다(표시 이름이 아니라). 저장소가 있으면 meta.json 의 memoOwners 로 남는다.
+     * @type {Map<number, {key: string, author: string}>}
+     */
+    memoOwners: new Map(),
     /** welcome 을 기다리는 참여자 (base 대기) */
     waiting: [],
     /** 기준점(base 또는 마지막 state) 이후의 항목. @type {Array<{seq:number, clientId:string, entries:unknown[]}>} */
@@ -183,6 +189,25 @@ function memoAuthorViolation(entries, name, shown = (n) => JSON.stringify(n)) {
   }
   return null;
 }
+
+/**
+ * 9단계 Q2: 메모 주인을 가리는 사람의 열쇠. 자기 sub 가 있는 토큰이면 `sub:<sub>`. 여럿이 나눠 쓰는 토큰(이름 없는 초대 토큰 —
+ * 서버가 sub 에 연결마다 꼬리를 붙인다)은 같은 사람을 가릴 수 없으므로 `shared:<토큰의 sub>:<입장 이름>` — 같은 초대 토큰에서
+ * 같은 이름으로 들어온 사람끼리만 같은 주인이다. 인증을 끈 서버는 null(모두 edit 라 주인을 볼 일이 없다).
+ */
+export function memoKeyOf({ sub, authSub, name, shared }) {
+  if (shared) return `shared:${authSub ?? 'anonymous'}:${name ?? ''}`;
+  return typeof sub === 'string' && sub ? `sub:${sub}` : null;
+}
+/** 9단계 Q2: 그 사람(memoKey)이 만든 메모 → {id: 만들 때의 작성자} (정본 워커의 memoOwner.owned) */
+function ownedMemos(room, key) {
+  const out = {};
+  if (!key) return out;
+  for (const [id, o] of room.memoOwners) if (o.key === key) out[id] = o.author;
+  return out;
+}
+/** 저장소 meta 의 memoOwners({id: {key, author}}) → Map */
+const memoOwnersFrom = (obj) => new Map(Object.entries(obj ?? {}).map(([id, o]) => [Number(id), o]).filter(([id, o]) => Number.isInteger(id) && typeof o?.key === 'string'));
 
 /** FILETIME(1601-01-01 UTC 부터 100ns 틱)의 유닉스 기점 — 업스트림 `model/memo_time.rs` 와 같은 값 */
 const UNIX_EPOCH_TICKS = 116_444_736_000_000_000n;
@@ -635,6 +660,7 @@ export function startServer({
       user.shared = true;
     }
     user.name = entryName(user.name);
+    user.memoKey = memoKeyOf(user); // Q2: 메모 주인 — 입장 이름을 다듬은 뒤
     return user;
   };
 
@@ -685,6 +711,8 @@ export function startServer({
       sub: user.sub,
       perm: editPermission(user.scope),
       user: { sub: user.sub, name: user.name, scope: user.scope },
+      /** 9단계 Q2: 메모 주인을 가리는 열쇠(memoKeyOf) */
+      memoKey: user.memoKey ?? null,
       announce: user.announce === true,
     };
     if (authOn) log(`[${ids.room(room.name)}] 인증 ${who(ws)} sub=${ids.sub(user.sub)} scope=${user.scope.join(' ')}`);
@@ -785,6 +813,7 @@ export function startServer({
       room.generationSeq = lastSeq;
       room.encryptedSource = Boolean(saved.meta.encryptedSource);
       room.roundtrip = saved.meta.roundtrip ?? null;
+      room.memoOwners = memoOwnersFrom(saved.meta.memoOwners); // Q2
       room.seq = lastSeq;
       room.docSeq = saved.meta.docSeq;
       pickBasePoint(room, packed, lastSeq, []);
@@ -802,6 +831,7 @@ export function startServer({
     room.generationSeq = saved.meta.baseSeq;
     room.encryptedSource = Boolean(saved.meta.encryptedSource);
     room.roundtrip = saved.meta.roundtrip ?? null;
+    room.memoOwners = memoOwnersFrom(saved.meta.memoOwners); // Q2
     room.seq = lastSeq;
     room.docSeq = saved.meta.docSeq;
     pickBasePoint(room, base, saved.meta.baseSeq, saved.log);
@@ -1093,9 +1123,9 @@ export function startServer({
       ws.queuedBatches -= 1;
       if (!room.clients.has(ws)) return;
       if (room.base === null || msg.base !== room.seq) return commitOps(ws, room, msg, null); // reject 경로
-      // D6: comment 권한(편집 권한 없음)은 자기 메모만 고치고 지운다 — 정본의 메모 목록으로 확인
+      // D6·Q2: comment 권한(편집 권한 없음)은 자기 메모(그 사람이 만든 메모 — 서버가 적은 주인)만 고치고 지운다
       const res = await room.canonical.apply(msg.entries, perm.level === 'confined'
-        ? { confine: perm.kinds, ...(perm.kinds.includes('comment') ? { memoOwner: ws.meta.name } : {}) } : {});
+        ? { confine: perm.kinds, ...(perm.kinds.includes('comment') ? { memoOwner: { owned: ownedMemos(room, ws.meta.memoKey) } } : {}) } : {});
       if (!res.ok && res.forbidden) return forbidden(ws, room, 'ops', res.reason, msg, res.detail ?? '');
       if (!res.ok) {
         log(`[${ids.room(room.name)}] invalid ${who(ws)} base=${msg.base}: ${res.reason}${res.panic ? ' (패닉 — 정본 재생성)' : ''}`);
@@ -1126,6 +1156,13 @@ export function startServer({
           send(ws, { type: 'invalid', what: 'ops', reason: '서버가 편집을 저장하지 못했습니다', ...(typeof msg.batchId === 'string' ? { batchId: msg.batchId } : {}) });
           await room.canonical.rebuild(room.base, room.log);
           return;
+        }
+      }
+      // 9단계 Q2: 이 묶음이 만든 메모의 주인을 적는다(방송 전에 — 저장소가 있으면 meta 에도). 같은 번호를 다시 쓰면 덮는다
+      if (res.memoCreated?.length && ws.meta.memoKey) {
+        for (const m of res.memoCreated) room.memoOwners.set(m.id, { key: ws.meta.memoKey, author: m.author });
+        if (store) {
+          try { await store.setMemoOwners(room.name, Object.fromEntries(room.memoOwners)); } catch (error) { log(`[${room.name}] 메모 주인을 저장하지 못함: ${error.message}`); }
         }
       }
       commitOps(ws, room, msg, res.digest);

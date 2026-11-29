@@ -10,9 +10,11 @@
 //                     rhwp 가 오류 대신 패닉(WASM trap)하면 {panic: true} — 이 인스턴스는 더 믿을 수 없다(주 스레드가 버림)
 //                     confine(5단계 D4, form·comment 연결)이 있으면 적용 뒤 checkConfined 로 결과를 판정하고, 벗어나면
 //                     되돌리고 {forbidden: true, reason: 'confined' | 'unsupported'}
-//                     memoOwner(5단계 D6, comment 연결의 이름)가 있으면 setMemoText·removeMemo 의 대상 메모가
-//                     그 이름의 것인지 정본의 메모 목록으로 본다(묶음 안에서 먼저 만든 메모도 차례대로). 아니면 되돌리고
+//                     memoOwner(comment 연결, 9단계 Q2: {owned: {메모 id: 만들 때의 작성자}} — 서버가 그 연결의 사람(sub)이
+//                     만든 메모로 정한 목록)가 있으면 setMemoText·removeMemo 의 대상 메모가 그 목록에 있고 작성자도 그대로인지
+//                     정본의 메모 목록으로 본다(묶음 안에서 먼저 만든 메모도 차례대로). 아니면 되돌리고
 //                     {forbidden: true, reason: 'author'}
+//                     9단계 Q2: 메모를 만드는 op 가 든 묶음이면 새로 생긴 메모를 {memoCreated: [{id, author}]} 로 알린다(서버가 주인을 적는다)
 //                     state 항목(6단계 S1)은 받은 바이트 C 를 그대로 두지 않고, 바뀐 부분만 모델에서 다시 쓴 바이트 S 로
 //                     바꿔 정본도 S 를 다시 읽는다 → {replaced: [{index, data}]}(묶음 안 위치와 S, base64(gzip))
 //                     범위 표시가 붙은 state(4단계 U3, `range: {section, lo, before, after}`)는 C 를 읽은 뒤 그 범위 밖이
@@ -146,17 +148,21 @@ const NEEDS_PASSWORD = /비밀번호가 필요한 암호 문서/;
 const WRONG_PASSWORD = /비밀번호가 일치하지 않/;
 
 /**
- * 5단계 D6: comment 연결은 자기 메모만 고치고 지운다. 대상 메모(id)의 작성자가 owner(그 연결의 입장 이름)인지.
+ * 5단계 D6 → 9단계 Q2: comment 연결은 자기 메모만 고치고 지운다. 자기 메모 = 서버가 그 연결의 사람(sub)이 만든 것으로 적은
+ * 메모(owned: id → 만들 때의 작성자)이고, 작성자도 그때 그대로인 것(지워진 번호를 다른 메모가 다시 쓴 경우를 거른다).
+ * 표시 이름이 같은 다른 사람의 메모는 자기 메모가 아니다.
  * 반환: 어긋난 까닭(문자열) 또는 null. 이 묶음에서 아직 없는 메모(id)는 `pending` 으로 돌려 차례대로 다시 본다.
  * (메모 모양 setMemoShape 는 구역 전체의 문서 설정이라 edit 전용이다 — 분류표·결과 판정이 막는다.)
  */
 const OWNED_MEMO_OPS = new Set(['setMemoText', 'removeMemo']);
-function memoOwnerViolation(e, owner, { allowMissing = false } = {}) {
+/** 메모를 만드는 op(서버 MEMO_CREATE 와 같다) */
+const MEMO_CREATE_OPS = new Set(['insertMemo', 'insertMemoByPath', 'insertMemoReply']);
+const memoList = () => JSON.parse(doc.getMemoList());
+function memoOwnerViolation(e, owned, { allowMissing = false } = {}) {
   if (e?.kind !== 'op' || !OWNED_MEMO_OPS.has(e.m)) return null;
-  const memos = JSON.parse(doc.getMemoList());
-  const target = memos.find((m) => m.id === e.a[0]);
+  const target = memoList().find((m) => m.id === e.a[0]);
   if (!target) return allowMissing ? 'pending' : `메모 ${e.a[0]} 없음`;
-  return target.author === owner ? null : `메모 ${e.a[0]} 의 작성자가 다름`;
+  return Object.hasOwn(owned, target.id) && owned[target.id] === target.author ? null : `메모 ${e.a[0]} 은 이 사람이 만든 메모가 아님`;
 }
 
 /**
@@ -242,14 +248,17 @@ parentPort.on('message', ({ id, op, ...p }) => {
       }
       case 'apply': {
         if (!doc) return reply({ ok: false, reason: '정본 문서가 없다' });
-        // D6: 다른 사람의 메모를 고치거나 지우려는 묶음은 형식 검사보다 먼저 거절한다(이미 있는 메모만 여기서 본다)
-        const owner = typeof p.memoOwner === 'string' ? p.memoOwner : null;
+        // D6·Q2: 다른 사람의 메모를 고치거나 지우려는 묶음은 형식 검사보다 먼저 거절한다(이미 있는 메모만 여기서 본다)
+        const owner = p.memoOwner && typeof p.memoOwner === 'object' ? { ...(p.memoOwner.owned ?? {}) } : null;
         if (owner !== null) {
           for (const e of p.entries) {
             const why = memoOwnerViolation(e, owner, { allowMissing: true });
             if (why && why !== 'pending') return reply({ ok: false, forbidden: true, reason: 'author', detail: why });
           }
         }
+        // Q2: 메모를 만드는 묶음이면 적용 뒤 새로 생긴 메모를 알린다(서버가 보낸 사람을 주인으로 적는다)
+        const creates = p.entries.some((e) => e?.kind === 'op' && MEMO_CREATE_OPS.has(e.m));
+        const memoIdsBefore = creates ? new Set(memoList().map((m) => m.id)) : null;
         const bad = validate(p.entries);
         if (bad) return reply({ ok: false, reason: bad });
         const argsBad = opArgsViolation(p.entries);
@@ -275,11 +284,13 @@ parentPort.on('message', ({ id, op, ...p }) => {
               if (out) replaced.push({ index, data: Buffer.from(out).toString('base64') });
             });
           } else if (owner !== null && p.entries.some((e) => OWNED_MEMO_OPS.has(e?.m))) {
-            // 묶음 안에서 만든 메모를 바로 고치는 경우도 보려고 하나씩 적용하며 확인한다
+            // 묶음 안에서 만든 메모를 바로 고치는 경우도 보려고 하나씩 적용하며 확인한다(이 묶음이 만든 메모는 이 사람의 것)
             for (const e of p.entries) {
               ownerWhy = memoOwnerViolation(e, owner);
               if (ownerWhy) break;
+              const ids = MEMO_CREATE_OPS.has(e?.m) ? new Set(memoList().map((m) => m.id)) : null;
               engine.replay([e]);
+              if (ids) for (const m of memoList()) if (!ids.has(m.id)) owner[m.id] = m.author;
             }
           } else {
             engine.replay(p.entries);
@@ -314,7 +325,8 @@ parentPort.on('message', ({ id, op, ...p }) => {
           }
         }
         doc.collabSnapshotDiscard(snap);
-        return reply({ ok: true, digest: doc.collabDigest(), ...(replaced.length ? { replaced } : {}) });
+        const memoCreated = memoIdsBefore ? memoList().filter((m) => !memoIdsBefore.has(m.id)).map((m) => ({ id: m.id, author: m.author })) : [];
+        return reply({ ok: true, digest: doc.collabDigest(), ...(replaced.length ? { replaced } : {}), ...(memoCreated.length ? { memoCreated } : {}) });
       }
       case 'replayAll': {
         if (!doc) return reply({ ok: false, reason: '정본 문서가 없다' });

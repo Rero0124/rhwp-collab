@@ -122,7 +122,8 @@ test('7A ⑥ 보내지 않은 범위 state 둘은 두 범위를 합친 하나로
   converged(r);
   const st = states(r);
   assert.equal(st.length, 3);
-  assert.deepEqual(st[1].range, { section: 0, lo: 2, before: 3, after: 3 }, '문단 2 와 4 를 덮는 한 범위');
+  // 8단계: B 의 묶음이 먼저 가서 새 문서 위에서 다시 만든 state 는 재료를 평행 이동으로 이었다 — 잇기 종류 "shift"
+  assert.deepEqual(st[1].range, { section: 0, lo: 2, before: 3, after: 3, relink: 'shift' }, '문단 2 와 4 를 덮는 한 범위');
   assert.deepEqual([r.a.dropped, r.b.dropped], [0, 0]);
   assert.equal(r.server.rangeRejects, 0);
   assert.equal(paragraphs(r.a.doc).at(-1), 'Bp5');

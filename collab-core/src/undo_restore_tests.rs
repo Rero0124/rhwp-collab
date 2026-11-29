@@ -585,13 +585,156 @@ fn fragment_restore_state_passes_the_server_range_check() {
         c
     };
     let (mut canon, mut client) = (open(), open());
+    let original = vposes(&open(), 0);
     let (_, frag, mark) = select_delete(&mut client, 1, 1, 3, 1);
     canon.delete_range_native(0, 1, 1, 3, 1, None).unwrap();
     assert_eq!(canon.digest(), client.digest());
-    recipe_discard(client.undo_restore_fragment(frag, &spec(0, (1, 3), (1, 1)), &mark).unwrap());
-    let hint = json!({ "section": 0, "lo": 1, "before": 1, "after": 3 });
-    assert_eq!(canonical_apply_hinted(&mut canon, &client.export_state().unwrap(), &hint), json!({ "ok": true }));
+    // 8단계: 엔진처럼 명령 직후 앞 문단 끝을 재어 넘긴다
+    let mut s = spec(0, (1, 3), (1, 1));
+    s["prevEnd"] = json!(client.flow_end(0, 0));
+    recipe_discard(client.undo_restore_fragment(frag, &s, &mark).unwrap());
+    // 되살린 문단과 뒤 문단이 원래 세로 위치로 돌아온다 — 고치기 전에는 [0, 1600, 3200, 4800, 3200] 으로 뒤 p4 가 되살린 p2 와
+    // 겹쳤다(되살린 p3 를 새 문단으로 봐서 p4 를 가짜 리셋으로 판정)
+    assert_eq!(vposes(&client, 0), original);
+    assert_flows_forward(&client, 0);
+    let state = client.export_state().unwrap();
+    // 보낸 쪽과 같은 잇기 종류("shift")면 정본이 다시 쓰지 않는다(S′ = S)
+    let hint = json!({ "section": 0, "lo": 1, "before": 1, "after": 3, "relink": "shift" });
+    assert_eq!(canonical_apply_hinted(&mut canon, &state, &hint), json!({ "ok": true }));
     assert_eq!(texts(&canon), vec!["p0", "p1", "p2", "p3", "p4"]);
+    assert_eq!(vposes(&canon, 0), original);
+    // 종류를 빼고(편집) 보내도 지나간다 — 정본은 뒤 문단을 편집 계산으로 다시 잇고 그 결과를 쓴다(다르면 S′ 로 바꾼다)
+    let mut canon2 = open();
+    canon2.delete_range_native(0, 1, 1, 3, 1, None).unwrap();
+    let edit = canonical_apply_hinted(&mut canon2, &state, &json!({ "section": 0, "lo": 1, "before": 1, "after": 3 }));
+    assert_eq!(edit["ok"], json!(true), "{edit}");
+    assert_flows_forward(&canon2, 0);
+}
+
+/// 구역 `sec` 의 본문 문단 첫 줄 세로 위치
+fn vposes(c: &CollabCore, sec: usize) -> Vec<Option<i32>> {
+    c.document.sections[sec].paragraphs.iter().map(|p| p.line_segs.first().map(|l| l.vertical_pos)).collect()
+}
+
+/// 쪽·단 리셋이 없는 짧은 문서: 문단마다 첫 줄이 앞 문단 끝 이상(겹치지 않음)
+fn assert_flows_forward(c: &CollabCore, sec: usize) {
+    let ps = &c.document.sections[sec].paragraphs;
+    for i in 1..ps.len() {
+        let (Some(end), Some(first)) = (crate::renderer::composer::paragraph_flow_end(&ps[i - 1]), ps[i].line_segs.first()) else { continue };
+        assert!(first.vertical_pos >= end, "문단 {i} 첫 줄 {} 이 앞 문단 끝 {end} 보다 앞(겹침): {:?}", first.vertical_pos, vposes(c, sec));
+    }
+}
+
+// ── 8단계: 되돌리기 복원의 줄 세로 위치(평행 이동) ─────────────────────────────
+
+fn seg_at(vpos: i32) -> crate::model::paragraph::LineSeg {
+    crate::model::paragraph::LineSeg { vertical_pos: vpos, line_height: 1000, text_height: 1000, baseline_distance: 850, line_spacing: 600, segment_width: 42520, ..Default::default() }
+}
+fn para_lines(vs: &[i32]) -> Paragraph {
+    Paragraph { line_segs: vs.iter().map(|&v| seg_at(v)).collect(), ..Default::default() }
+}
+fn firsts_of(ps: &[Paragraph]) -> Vec<Vec<i32>> {
+    ps.iter().map(|p| p.line_segs.iter().map(|l| l.vertical_pos).collect()).collect()
+}
+
+#[test]
+fn shift_range_vpos_is_identity_in_place_and_moves_only_up_to_a_reset() {
+    use crate::collab::range_adopt::shift_range_vpos;
+    // p0 [0,1600) p1 [1600,3200) p2 [3200,4800) | p3 는 쪽 첫머리(리셋, 0) p4 [1600,3200)
+    let flow = || vec![para_lines(&[0]), para_lines(&[1600]), para_lines(&[3200]), para_lines(&[0]), para_lines(&[1600])];
+    // ① 제자리(편집 없음): 항등
+    let mut ps = flow();
+    shift_range_vpos(&mut ps, 1, 1, Some(1600), Some(3200));
+    assert_eq!(firsts_of(&ps), firsts_of(&flow()));
+    // ② 다른 흐름에서 온 두 줄 문단(그 흐름의 앞 끝 5000)을 p1 자리에: 범위는 앞 끝(1600)으로 −3400, 뒤는 범위가 자란 1600 만큼.
+    //    p3 는 저장 첫 줄(0)이 앞 문단 저장 끝(4800)보다 앞이라 리셋 — 거기서 멈춘다(p3·p4 그대로)
+    let mut ps = flow();
+    ps[1] = para_lines(&[5000, 6600]);
+    shift_range_vpos(&mut ps, 1, 1, Some(5000), Some(3200));
+    assert_eq!(firsts_of(&ps), vec![vec![0], vec![1600, 3200], vec![4800], vec![0], vec![1600]]);
+    // ③ 앞 끝을 모르면(None) 범위는 그 자리, 뒤는 범위 끝이 움직인 만큼
+    let mut ps = flow();
+    ps[1] = para_lines(&[1600, 3200]);
+    shift_range_vpos(&mut ps, 1, 1, None, Some(3200));
+    assert_eq!(firsts_of(&ps), vec![vec![0], vec![1600, 3200], vec![4800], vec![0], vec![1600]]);
+}
+
+/// 위아래 배치 표가 있는 실제 문서(업스트림 샘플): 표 문단 바로 앞 문단을 되살려도 배치가 그대로다. 고치기 전에는 제자리 복원만으로
+/// 표 문단 첫 줄이 6,823 HU 올라가고 첫 쪽 그림이 바뀌었다(편집 없는 제자리 복원 123 사례 중 쪽 수 8·그림 53, docs/collab-stage8.md).
+#[test]
+fn restoring_the_paragraph_before_a_topbottom_table_keeps_the_layout() {
+    use crate::model::control::Control;
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/samples/hwp-multi-001.hwp");
+    let open = || CollabCore::new(DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap());
+    let (sec, host) = (0, 14);
+    let orig = open();
+    let table = orig.document.sections[sec].paragraphs[host].controls.iter().find_map(|c| match c {
+        Control::Table(t) => Some(t),
+        _ => None,
+    });
+    assert!(table.is_some_and(|t| crate::renderer::float_placement::is_para_topbottom_float(&t.common)), "문단 {host} 는 위아래 배치 표를 가진다");
+    let (v0, pages0, svg0) = (vposes(&orig, sec), orig.page_count(), orig.render_page_svg_native(0).unwrap());
+    let same = |c: &CollabCore, what: &str| {
+        assert_eq!(vposes(c, sec), v0, "{what}: 줄 세로 위치");
+        assert_eq!(c.page_count(), pages0, "{what}: 쪽 수");
+        assert!(c.render_page_svg_native(0).unwrap() == svg0, "{what}: 첫 쪽 그림");
+    };
+    // ① U3 제자리 복원(편집 없이 같은 문단을 같은 자리에)
+    let mut c = open();
+    let snap = c.save_snapshot_native();
+    recipe_discard(c.undo_restore_range(snap, &spec(sec, (host - 1, 1), (host - 1, 1))).unwrap());
+    same(&c, "U3 제자리");
+    // ② U3: 앞 문단 끝에 글자를 넣은 뒤 그 문단을 되살림
+    let mut c = open();
+    let snap = c.save_snapshot_native();
+    let n = c.document.sections[sec].paragraphs[host - 1].text.chars().count();
+    c.insert_text_native(sec, host - 1, n, "가").unwrap();
+    recipe_discard(c.undo_restore_range(snap, &spec(sec, (host - 1, 1), (host - 1, 1))).unwrap());
+    same(&c, "U3 글자 넣은 뒤");
+    // ③ U3-b: 앞 문단 글자 둘을 지우고 조각으로 되살림 — 업스트림 조각 복원(일지)과 같다
+    let mut f = open();
+    let prev_end = f.flow_end(sec, host - 2);
+    let frag = f.capture_delete_range_native(sec, host - 1, host - 1).unwrap();
+    f.delete_range_native(sec, host - 1, 0, host - 1, 2, None).unwrap();
+    let mark = f.docinfo_mark();
+    let mut s = spec(sec, (host - 1, 1), (host - 1, 1));
+    s["prevEnd"] = json!(prev_end);
+    recipe_discard(f.undo_restore_fragment(frag, &s, &mark).unwrap());
+    same(&f, "U3-b");
+    let mut u = open();
+    let frag = u.capture_delete_range_native(sec, host - 1, host - 1).unwrap();
+    u.delete_range_native(sec, host - 1, 0, host - 1, 2, None).unwrap();
+    u.restore_delete_fragment_native(frag).unwrap();
+    assert_eq!(vposes(&u, sec), vposes(&f, sec), "업스트림 조각 복원과 같은 세로 위치");
+    // ④ U3-b 여러 문단: 빈 문단 12 첫머리부터 표 제목 문단 13 의 두 글자까지 지우고 되살림(브라우저 시험 s8-8440 과 같은 편집).
+    //    지우기 자체가 표 문단 간격을 틀리게 남기던 업스트림 버그는 패치 0001 이 고친다(다음 시험)
+    let mut f = open();
+    let prev_end = f.flow_end(sec, host - 3);
+    let frag = f.capture_delete_range_native(sec, host - 2, host - 1).unwrap();
+    f.delete_range_native(sec, host - 2, 0, host - 1, 2, None).unwrap();
+    let mark = f.docinfo_mark();
+    let mut s = spec(sec, (host - 2, 2), (host - 2, 1));
+    s["prevEnd"] = json!(prev_end);
+    recipe_discard(f.undo_restore_fragment(frag, &s, &mark).unwrap());
+    same(&f, "U3-b 여러 문단");
+}
+
+/// 패치 0001 이 지키는 업스트림 고침: 여러 문단을 지우면 뒤 문단(위아래 배치 표를 가진 문단)이 지운 높이만큼 올라와, 지우기 전
+/// 간격(끝 문단 끝 → 표 문단 첫 줄)이 그대로다. 업스트림(981ce66b·devel 274ae9d4)은 병합 문단의 reflow 전 end(= 시작 문단의
+/// 것)로 #8440 점유를 재어 지운 문단 높이가 간격에 더해졌다(hwp-multi-001: 6,823 → 8,023 HU, 표가 올라오지 않음). 그 상태에서 U3-b 로
+/// 되살리면 쪽이 하나 늘었다(9 → 10). 업스트림이 고치면 패치의 그 줄을 빼고 이 시험은 그대로 둔다.
+#[test]
+fn multi_paragraph_delete_moves_the_following_table_paragraph_up() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/samples/hwp-multi-001.hwp");
+    let mut c = CollabCore::new(DocumentCore::from_bytes(&std::fs::read(path).unwrap()).unwrap());
+    let (sec, host) = (0, 14);
+    let end = |c: &CollabCore, p: usize| crate::renderer::composer::paragraph_flow_end(&c.document.sections[sec].paragraphs[p]).unwrap();
+    let first = |c: &CollabCore, p: usize| c.document.sections[sec].paragraphs[p].line_segs[0].vertical_pos;
+    let gap = first(&c, host) - end(&c, host - 1);
+    assert!(gap > 0, "표 문단은 앞 문단 끝에서 떨어져 있다(위아래 배치 점유)");
+    // 문단 12 첫머리 ~ 문단 13 의 두 글자 지우기: 13 이 12 에 합쳐지고 표 문단은 13 이 된다
+    c.delete_range_native(sec, host - 2, 0, host - 1, 2, None).unwrap();
+    assert_eq!(first(&c, host - 1) - end(&c, host - 2), gap, "지운 뒤에도 끝 문단 끝 → 표 문단 첫 줄 간격이 그대로");
 }
 
 // ── 7단계 A: 결과 전송에 자동 범위 표시 ─────────────────────────────────────

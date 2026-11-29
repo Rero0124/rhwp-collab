@@ -43,10 +43,18 @@ export interface StateRange {
   lo: number;
   before: number;
   after: number;
+  /**
+   * 8단계: 보낸 쪽이 범위 뒤 문단의 줄 세로 위치를 이은 방식. 없으면 편집(업스트림 계산), `"shift"` 는 되돌리기 복원(U3·U3-b·재료
+   * 다시 만들기)의 평행 이동 — 정본은 범위 뒤 문단을 받으면 같은 방식으로 잇는다(docs/collab-protocol.md).
+   */
+  relink?: 'shift';
 }
 
-/** 4단계 U3: 범위 복원의 원본 — studio 스냅샷(U3) 또는 삭제 조각(U3-b, 실행 직후 뜬 DocInfo 표시와 함께). */
-export type RangeRestoreSource = { snapshot: number } | { fragment: number; mark: string };
+/**
+ * 4단계 U3: 범위 복원의 원본 — studio 스냅샷(U3), 또는 삭제 조각(U3-b)과 실행 직후 뜬 DocInfo 표시. 8단계: `prevEnd` 는 명령 직후 잰 범위 앞 문단까지의 흐름
+ * end(`flowEnd`) — 조각은 그 값을 들고 있지 않은데, 되살린 문단을 지금 앞 문단 끝에 평행 이동으로 이을 때 쓴다(없으면 그 자리에 둔다).
+ */
+export type RangeRestoreSource = { snapshot: number } | { fragment: number; mark: string; prevEnd?: number | null };
 
 /** 4단계 U3: 범위 복원 지정 — 원본(스냅샷·조각)의 `src` 문단을 지금 문서의 `dst` 와 바꾼다. */
 export interface RangeRestoreSpec {
@@ -100,6 +108,8 @@ export interface EngineDoc {
   collabStateRecipe?(section: number, lo: number, n: number, baseSnapshotId?: number): number;
   /** 7단계 A 시험용: 살아 있는 자체 스냅샷 수 */
   collabSnapshotCount?(): number;
+  /** 8단계: 구역의 문단까지의 흐름 end(HWPUNIT — 줄 있는 마지막 문단의 끝). 없으면 undefined */
+  collabFlowEnd?(section: number, para: number): number | undefined;
   /** 8단계 E7: 번호·개요 문단의 번호 문자열을 다시 정한다(쪽 나누기 없이 — 배치 안에서 하나씩 적용할 때와 맞추려고) */
   collabAssignNumbering?(): void;
   /** 8단계 E7: 번호·개요 머리를 쓰는 문단이 있는가 */
@@ -607,10 +617,12 @@ export class CollabEngine {
   private mergeStates(a: Extract<Entry, { kind: 'state' }>, b: Extract<Entry, { kind: 'state' }>): Entry | null {
     if (!a.range && !b.range) return b;
     if (!a.range || !b.range || a.range.section !== b.range.section || !this.doc?.collabStateRecipe) return null;
+    // 8단계: 잇기 종류가 다르면 합치지 않는다(따로 보낸다) — 합친 state 의 뒤 문단 세로 위치를 정본이 한 계산으로 맞출 수 없다
+    if ((a.range.relink ?? 'edit') !== (b.range.relink ?? 'edit')) return null;
     const { section } = a.range;
     const lo = Math.min(a.range.lo, b.range.lo);
     const end = Math.max(a.range.lo + a.range.after, b.range.lo + b.range.before);
-    const range: StateRange = { section, lo, before: end + a.range.before - a.range.after - lo, after: end + b.range.after - b.range.before - lo };
+    const range: StateRange = { section, lo, before: end + a.range.before - a.range.after - lo, after: end + b.range.after - b.range.before - lo, ...(b.range.relink ? { relink: b.range.relink } : {}) };
     let recipe: number;
     try {
       recipe = this.doc.collabStateRecipe(section, lo, range.after, this.snapshot ?? undefined);
@@ -663,7 +675,9 @@ export class CollabEngine {
   recordRangeRestore(source: RangeRestoreSource, spec: RangeRestoreSpec): void {
     const doc = this.doc;
     // 8단계 E1: 확정 스냅샷(base)을 함께 넘긴다 — 재료가 내 미확정이 덧붙인 서식 항목을 담는다(부를 때의 값, 아래에서 뜬다)
-    const specJson = () => JSON.stringify(this.snapshot !== null ? { ...spec, base: this.snapshot } : spec);
+    // 8단계: 조각 복원은 명령 직후 잰 앞 문단 끝(prevEnd)을 함께 넘긴다(스냅샷 복원은 스냅샷에서 잰다)
+    const prevEnd = 'fragment' in source && typeof source.prevEnd === 'number' ? { prevEnd: source.prevEnd } : {};
+    const specJson = () => JSON.stringify(this.snapshot !== null ? { ...spec, ...prevEnd, base: this.snapshot } : { ...spec, ...prevEnd });
     const restore = 'snapshot' in source
       ? doc?.collabUndoRestoreRange && ((d: EngineDoc) => d.collabUndoRestoreRange!(source.snapshot, specJson()))
       : doc?.collabUndoRestoreFragment && ((d: EngineDoc) => d.collabUndoRestoreFragment!(source.fragment, specJson(), source.mark));
@@ -683,7 +697,8 @@ export class CollabEngine {
       throw error;
     }
     const entry = this.stateEntry(doc) as Extract<Entry, { kind: 'state' }>;
-    entry.range = { section: spec.section, lo: spec.dst.lo, before: spec.dst.n, after: spec.src.n };
+    // 8단계: 되살린 문단과 뒤 문단은 평행 이동으로 이었다 — 정본이 같은 계산으로 받도록 잇기 종류를 단다
+    entry.range = { section: spec.section, lo: spec.dst.lo, before: spec.dst.n, after: spec.src.n, relink: 'shift' };
     entry.recipe = recipe;
     this.push(entry);
   }
@@ -696,6 +711,8 @@ export class CollabEngine {
     const bytes = doc.collabExportState();
     doc.collabLoadState(bytes);
     entry.data = bytesToBase64(bytes);
+    // 8단계: 재료를 새 문서에 끼우고 평행 이동으로 이었다 — 처음에 편집이던 state 도 이제 잇기 종류가 "shift" 다
+    range.relink = 'shift';
   }
 
   /** 4단계 U3: 기록들의 복원 재료를 푼다(확정·버림·리셋). */
@@ -1153,6 +1170,12 @@ export class CollabEngine {
   /** 4단계 U3-b: 지금 DocInfo 의 표시(조각 명령의 되돌리기 전제). WASM 이 모르면 `null`. */
   docInfoMark(): string | null {
     return this.doc?.collabDocInfoMark?.() ?? null;
+  }
+
+  /** 8단계: 구역 `section` 의 문단 `para` 까지의 흐름 end(보조가 없거나 줄 있는 문단이 없으면 `null`). */
+  flowEnd(section: number, para: number): number | null {
+    const v = this.doc?.collabFlowEnd?.(section, para);
+    return typeof v === 'number' ? v : null;
   }
 
   /** 4단계 U3-b: 조각 복원을 범위로 할 수 있는가. */

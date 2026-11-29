@@ -26,7 +26,9 @@
 //   decrypt {data, password}  암호 문서(원본 바이트, base64)를 암호로 열어 결과 전송 형식(암호 없음, gzip)으로 → {data}.
 //                     정본은 건드리지 않는다(5단계 D5, COLLAB_ALLOW_ENCRYPTED 일 때만 부른다). 틀리면 {wrongPassword: true}
 //   replayAll {log}   기록 여러 묶음을 한 번에(복원·재생성 — 이미 받아 둔 기록이라 되돌림 없음, 쪽 배치는 끝에 한 번) → {digest}
-//   export {}         정본을 결과 전송 형식으로 → {data}
+//   export {report?}  정본을 결과 전송 형식으로 → {data}. report(9단계 P2)면 rhwp 의 내용 손실 보고도 → {data, report:
+//                     {count, losses, known} | null(보고가 없는 빌드)}
+//   exportReport {}   9단계 P2: 손실 보고만(바이트는 돌려주지 않는다) → {report}
 //   digest {}         → {digest}
 import { parentPort, workerData } from 'node:worker_threads';
 import { readFileSync } from 'node:fs';
@@ -190,6 +192,9 @@ function opArgsViolation(entries) {
   return null;
 }
 
+/** 9단계 P2: 바로 앞 보고 붙은 내보내기의 손실 보고 */
+const takeReport = () => { const r = doc.collabTakeExportReport?.(); return r ? JSON.parse(r) : null; };
+
 /** 9단계 P1: 점검 워커가 연 원본 바이트(load 의 keepSource) — roundtrip 의 원본 대조에 쓴다 */
 let source = null;
 
@@ -320,14 +325,31 @@ parentPort.on('message', ({ id, op, ...p }) => {
         engine.replayAll(p.log);
         return reply({ ok: true, digest: doc.collabDigest() });
       }
-      case 'export':
-        return reply({ ok: true, data: Buffer.from(doc.collabExportState()).toString('base64') });
+      case 'export': {
+        // 9단계 P2: 보고를 바라면 같은 바이트를 보고 붙은 길로(collab-core export_state_with_report — 바이트는 같다)
+        if (p.report && typeof doc.collabExportStateWithReport === 'function') {
+          const data = Buffer.from(doc.collabExportStateWithReport()).toString('base64');
+          return reply({ ok: true, data, report: takeReport() });
+        }
+        return reply({ ok: true, data: Buffer.from(doc.collabExportState()).toString('base64'), ...(p.report ? { report: null } : {}) });
+      }
+      case 'exportReport': {
+        if (!doc) return reply({ ok: false, reason: '정본 문서가 없다' });
+        if (typeof doc.collabExportStateWithReport !== 'function') return reply({ ok: true, report: null });
+        doc.collabExportStateWithReport();
+        return reply({ ok: true, report: takeReport() });
+      }
       case 'exportEncrypted': {
         // 7단계 C: 정본을 원본 형식 계열로 암호를 걸어 내보낸다(파일 바이트 그대로, gzip 아님). 암호는 기록하지 않는다.
+        // 9단계 P2: report 면 손실 보고도(같은 저장 길의 보고판)
         if (!doc) return reply({ ok: false, reason: '정본 문서가 없다' });
         const password = String(p.password ?? '');
+        if (p.report && typeof doc.collabExportEncryptedWithReport === 'function') {
+          const bytes = doc.collabExportEncryptedWithReport(password);
+          return reply({ ok: true, data: Buffer.from(bytes).toString('base64'), format: docFormat, report: takeReport() });
+        }
         const bytes = docFormat === 'hwpx' ? doc.exportHwpxWithPassword(password) : doc.exportHwpWithPassword(password);
-        return reply({ ok: true, data: Buffer.from(bytes).toString('base64'), format: docFormat });
+        return reply({ ok: true, data: Buffer.from(bytes).toString('base64'), format: docFormat, ...(p.report ? { report: null } : {}) });
       }
       case 'digest':
         return reply({ ok: true, digest: doc.collabDigest() });

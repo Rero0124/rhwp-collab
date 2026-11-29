@@ -148,6 +148,20 @@ function summarizeRoundtrip(r) {
   };
   return { ok: r?.ok === true && lost.length === 0, lost, irDiff, ...source };
 }
+/**
+ * 9단계 P2: 워커의 손실 보고를 응답·meta 에 실을 모양으로 — {count, losses: [{code, subject, path, reason, resourceId?, text}], known}.
+ * 보고가 없는 빌드면 null. 목록은 32개까지, 글은 짧게.
+ */
+function summarizeContentLoss(r) {
+  if (!r || typeof r !== 'object' || !Array.isArray(r.losses)) return null;
+  const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : undefined);
+  const losses = r.losses.slice(0, 32).map((l) => ({
+    code: str(l?.code, 40) ?? '?', subject: str(l?.subject, 40) ?? '?', path: str(l?.path, 200) ?? '', reason: str(l?.reason, 60) ?? '?',
+    ...(Number.isInteger(l?.resourceId) ? { resourceId: l.resourceId } : {}), ...(str(l?.text, 300) ? { text: str(l.text, 300) } : {}),
+  }));
+  return { count: Number.isInteger(r.count) ? r.count : losses.length, losses, known: Number.isInteger(r.known) ? r.known : 0 };
+}
+
 /** 6단계 S2: 점검을 끝내지 못했다(시간 초과·워커 오류) — 결과를 모르므로 통과가 아니다 */
 const roundtripUnknown = (reason) => ({ ok: null, reason, lost: [], irDiff: 0 });
 
@@ -245,6 +259,12 @@ export function startServer({
   // 9단계 P1: 배포용(복사·인쇄 제한) HWP 를 받을지. 기본은 막는다(POST /rooms 422 distribution) — rhwp 는 저장할 때 이 보호를
   // 풀어 일반 문서로 쓴다(문서 주인이 건 제한이 사라진다)
   allowDistribution = process.env.COLLAB_ALLOW_DISTRIBUTION === '1',
+  /**
+   * 9단계 P2: 정본이 사용자 저장본(doc.*)을 쓸 때와 GET …/document 때 rhwp 의 내용 손실 보고를 본다 — warn(기본: 쓰고 알린다 —
+   * 응답 머리 X-Collab-Content-Loss, GET …/document/content-loss, meta.docLoss) | block(잃음이 있으면 doc.* 를 쓰지 않고
+   * 내려받기는 422 content-loss). rhwp 가 곁 자료로 왕복 보존하는 보고는 잃음이 아니다(collab-core content_loss_summary)
+   */
+  contentLossMode = process.env.COLLAB_CONTENT_LOSS || 'warn',
   // 6단계 S2: 파일로 방을 만들 때 왕복 점검 — warn(결과를 알림) | block(통과하지 못하면 422) | off
   roundtripMode = process.env.COLLAB_ROUNDTRIP || 'warn',
   /** 7단계 C: 원래 암호 문서였던 방(encryptedSource)의 내려받기 — require(암호를 걸어서만) | optional */
@@ -288,6 +308,7 @@ export function startServer({
       if (!u || !/^https?:$/.test(u.protocol) || u.origin !== o) throw new Error(`COLLAB_EMBED_ORIGINS 의 값이 출처(scheme://host[:port])가 아니다: ${o}`);
     }
   }
+  if (!['warn', 'block'].includes(contentLossMode)) throw new Error(`COLLAB_CONTENT_LOSS 는 warn | block 중 하나다 (지금 ${contentLossMode})`);
   if (!['warn', 'block', 'off'].includes(roundtripMode)) throw new Error(`COLLAB_ROUNDTRIP 은 warn | block | off 중 하나다 (지금 ${roundtripMode})`);
   if (!(Number.isFinite(roundtripTimeoutMs) && roundtripTimeoutMs > 0)) throw new Error(`COLLAB_ROUNDTRIP_TIMEOUT_MS 는 양수(ms)다 (지금 ${roundtripTimeoutMs})`);
   if (!['on', 'off'].includes(roundtripLayout)) throw new Error(`COLLAB_ROUNDTRIP_LAYOUT 은 on | off 중 하나다 (지금 ${roundtripLayout})`);
@@ -703,17 +724,34 @@ export function startServer({
     log(`[${room.name}] 복원: 세대 ${room.generation} 기준점 seq ${saved.meta.baseSeq} + 기록 ${saved.log.length} → seq ${room.seq} 정본 ${res.digest.slice(0, 12)}`);
   };
 
-  /** S3-3 사용자 저장본: 정본을 내보내 doc.<ext> 로(재생 기준이 아니다). */
+  /**
+   * S3-3 사용자 저장본: 정본을 내보내 doc.<ext> 로(재생 기준이 아니다). 9단계 P2: rhwp 의 손실 보고를 같이 받아 meta.docLoss 에
+   * 남기고(warn), block 이면 잃음이 있는 저장본은 쓰지 않는다(옛 doc.* 는 그대로, meta.docLoss 에 그 seq 의 보고).
+   */
   const saveDoc = async (room, why) => {
-    if (!store || !room.canonical || room.base === null || room.broken || room.docSeq === room.seq) return;
+    if (!store || !room.canonical || room.base === null || room.broken || room.docSeq === room.seq || room.docLossSeq === room.seq) return;
     clearTimeout(room.docTimer);
     room.docTimer = null;
-    const ex = await room.canonical.export();
+    const ex = await room.canonical.export({ report: true });
     if (!ex.ok) { log(`[${room.name}] 저장본 실패(내보내기): ${ex.reason}`); return; }
+    const loss = keepContentLoss(room, ex.report);
+    if (loss?.count && contentLossMode === 'block') {
+      room.docLossSeq = room.seq;
+      await store.setDocLoss(room.name, { seq: room.seq, ...loss });
+      log(`[${room.name}] 저장본 쓰지 않음 seq ${room.seq} (${why}): rhwp 가 저장하며 ${loss.count}건을 잃는다고 알림(COLLAB_CONTENT_LOSS=block)`);
+      return;
+    }
     const raw = gunzipSync(Buffer.from(ex.data, 'base64'));
-    await store.saveDoc(room.name, { seq: room.seq, data: raw });
+    await store.saveDoc(room.name, { seq: room.seq, data: raw, loss: loss?.count ? loss : null });
     room.docSeq = room.seq;
-    log(`[${room.name}] 저장본 seq ${room.seq} (${why}, ${raw.length}B)`);
+    log(`[${room.name}] 저장본 seq ${room.seq} (${why}, ${raw.length}B)${loss?.count ? ` — 경고: rhwp 가 저장하며 ${loss.count}건을 잃음` : ''}`);
+  };
+
+  /** 9단계 P2: 내보내기의 손실 보고를 방에 남긴다(GET …/document/content-loss 가 같은 seq 면 다시 내보내지 않는다) */
+  const keepContentLoss = (room, report) => {
+    const loss = summarizeContentLoss(report);
+    room.contentLoss = loss ? { seq: room.seq, ...loss } : null;
+    return loss;
   };
 
   /** 편집 뒤 5초 잠잠하면 저장본을 쓴다. */
@@ -1268,21 +1306,60 @@ export function startServer({
         out = new HttpError(403, 'password-required', '원래 암호 문서였던 방이라 암호를 걸어서만 내려받는다 — X-Collab-Document-Password 로 걸 암호를 준다(COLLAB_ENCRYPTED_DOWNLOAD=require)', { reason: 'password-required' });
         return;
       }
+      // 9단계 P2: 손실 보고를 같이 받는다 — block 은 잃음이 있으면 422, warn 은 머리(X-Collab-Content-Loss)로 알린다
+      const lossOut = (report) => {
+        const loss = keepContentLoss(room, report);
+        if (loss?.count && contentLossMode === 'block') {
+          return new HttpError(422, 'content-loss', `rhwp 가 이 문서를 저장하며 ${loss.count}건을 잃어 내주지 않는다(COLLAB_CONTENT_LOSS=block)`, { reason: 'content-loss', contentLoss: { seq: room.seq, ...loss } });
+        }
+        return loss;
+      };
       if (password !== null) {
-        const ex = await room.canonical.exportEncrypted(password);
+        const ex = await room.canonical.exportEncrypted(password, { report: true });
         if (!ex.ok) { out = new HttpError(500, 'export-failed', `암호를 걸어 내보내지 못했다: ${ex.reason}`); return; }
-        out = { raw: Buffer.from(ex.data, 'base64'), seq: room.seq, format: ex.format, encrypted: true };
+        const loss = lossOut(ex.report);
+        if (loss instanceof HttpError) { out = loss; return; }
+        out = { raw: Buffer.from(ex.data, 'base64'), seq: room.seq, format: ex.format, encrypted: true, ...(loss ? { contentLoss: loss.count } : {}) };
         return;
       }
-      const ex = await room.canonical.export();
+      const ex = await room.canonical.export({ report: true });
       if (!ex.ok) { out = new HttpError(500, 'export-failed', `내보내지 못했다: ${ex.reason}`); return; }
-      out = { raw: gunzipSync(Buffer.from(ex.data, 'base64')), seq: room.seq };
+      const loss = lossOut(ex.report);
+      if (loss instanceof HttpError) { out = loss; return; }
+      out = { raw: gunzipSync(Buffer.from(ex.data, 'base64')), seq: room.seq, ...(loss ? { contentLoss: loss.count } : {}) };
     });
     if (room.clients.size === 0 && room.waiting.length === 0) scheduleUnload(room);
     if (out === null) throw new HttpError(500, 'export-failed', '내보내지 못했다');
     if (out instanceof HttpError) throw out;
-    log(`[${name}] 문서 내려받기 seq ${out.seq} (${out.raw.length}B${out.encrypted ? ', 암호를 걸어' : ''})`);
+    log(`[${name}] 문서 내려받기 seq ${out.seq} (${out.raw.length}B${out.encrypted ? ', 암호를 걸어' : ''}${out.contentLoss ? `, 경고: rhwp 가 저장하며 ${out.contentLoss}건을 잃음` : ''})`);
     return { ...out, format: out.format ?? formatOf(out.raw) };
+  };
+
+  /**
+   * 9단계 P2 GET /rooms/{room}/document/content-loss: 지금 정본을 저장할 때 rhwp 가 알리는 내용 손실 — {seq, count, losses,
+   * known}. 같은 seq 의 보고가 있으면(저장본·내려받기) 다시 내보내지 않는다. 권한은 내려받기와 같다.
+   */
+  const documentContentLoss = async (req, name) => {
+    await authorizeHttp(req, name, JOIN_SCOPES);
+    let room = rooms.get(name);
+    if (!room) {
+      if (!(await storeHas(name))) throw new HttpError(404, 'no-room', '없는 방');
+      room = rooms.get(name) ?? openRoom(name);
+    }
+    if (!room.canonical) throw new HttpError(501, 'no-canonical', '정본(COLLAB_CANONICAL)이 꺼져 있어 내보낼 수 없다');
+    let out = null;
+    await enqueue(room, async () => {
+      if (room.broken) { out = new HttpError(409, 'broken', `이 방을 열 수 없다: ${room.broken}`); return; }
+      if (room.base === null) { out = new HttpError(404, 'no-document', '아직 문서가 없다'); return; }
+      if (room.contentLoss?.seq === room.seq) { out = room.contentLoss; return; }
+      const ex = await room.canonical.exportReport();
+      if (!ex.ok) { out = new HttpError(500, 'export-failed', `내보내지 못했다: ${ex.reason}`); return; }
+      const loss = keepContentLoss(room, ex.report);
+      out = loss ? room.contentLoss : new HttpError(501, 'no-report', '이 서버 빌드는 손실 보고를 내지 않는다');
+    });
+    if (room.clients.size === 0 && room.waiting.length === 0) scheduleUnload(room);
+    if (out instanceof HttpError) throw out;
+    return out;
   };
 
   /** Origin 확인: 목록이 없으면 통과. 같은 출처(Origin 의 호스트 = Host 헤더)와 Origin 이 없는 요청(브라우저 밖)도 통과. */
@@ -1295,7 +1372,7 @@ export function startServer({
 
   const onRequest = createHttpHandler({
     api: {
-      beforeCreate: beforeCreateRoom, createRoom: createRoomFromFile, download: downloadDocument,
+      beforeCreate: beforeCreateRoom, createRoom: createRoomFromFile, download: downloadDocument, contentLoss: documentContentLoss,
       // 9단계 P3: 관리 API — 본문을 읽기 전에 관리 키를 본다
       beforeAdmin: (req) => authorizeManage(req, null), disconnect: adminDisconnect,
     },

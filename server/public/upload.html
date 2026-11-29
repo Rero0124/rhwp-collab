@@ -92,7 +92,7 @@
   const STORE_KEY = 'collab-create-token';
   // 6단계 S2 왕복 점검 문구 — collab-client/src/session/roundtrip.ts 와 같은 규칙(바꾸면 함께 바꾼다)
   // kind: collab-core roundtrip_check 가 알려 주는 종류. ir 의 count 는 차이 수(곳)
-  const KIND_LABELS = { ir: '내용 차이', record: 'rhwp 가 모르는 레코드', bindata: '그림·첨부 데이터', 'ole-clsid': 'OLE 개체', cfb: '파일 구조', package: '파일 구조', layout: '조판(쪽·위치)', source: '저장하면 사라지는 부분' };
+  const KIND_LABELS = { ir: '내용 차이', record: 'rhwp 가 모르는 레코드', bindata: '그림·첨부 데이터', 'ole-clsid': 'OLE 개체', cfb: '파일 구조', package: '파일 구조', layout: '조판(쪽·위치)', source: '저장하면 사라지는 부분', export: '저장하면 빈 내용이 되는 부분' };
   const UNIT = { ir: '곳', layout: '쪽' };
   const lostText = (rt) => {
     const parts = (rt?.lost ?? []).map((l) => `${KIND_LABELS[l.kind] ?? l.kind} ${l.count}${UNIT[l.kind] ?? '개'}`);
@@ -106,16 +106,18 @@
   const layoutText = (l) => `rhwp 가 이 문서를 다시 쓰면 일부 쪽의 배치(줄 높이·위치)가 달라질 수 있습니다(${l.pages && l.pages[0] !== l.pages[1] ? `쪽 수 ${l.pages[0]} → ${l.pages[1]}` : l.worstPage ? `${l.worstPage}쪽${l.count > 1 ? ' 등' : ''}` : `${l.count}쪽`})`;
   const layoutUnknownNote = (rt) => (rt.layoutUnknown ? ` (조판 점검 못 함: ${UNKNOWN_REASON[rt.layoutUnknown] ?? rt.layoutUnknown})` : '');
   // 9단계 P1: 원본 대조(source)는 편집하지 않아도 저장하면 사라지는 것 — 문장을 따로. 못 했거나 일부만 했으면 덧붙인다(format 은 알리지 않음)
-  const sourceText = (l) => `rhwp 로 저장하면 편집하지 않아도 이 문서의 일부가 사라집니다(${l.detail ? `${l.detail}${l.count > 1 ? ` — ${l.count}곳` : ''}` : `${l.count}곳`})`;
+  // 9단계 P2: rhwp 의 손실 보고(export)도 같은 문장 — 여럿이면 detail 을 잇는다
+  const SAVE_KINDS = new Set(['source', 'export']);
+  const sourceText = (all) => { const n = all.reduce((a, l) => a + (l.count ?? 0), 0); const d = all.map((l) => l.detail).filter(Boolean).join('; '); return `rhwp 로 저장하면 편집하지 않아도 이 문서의 일부가 사라집니다(${d ? `${d}${n > 1 ? ` — ${n}곳` : ''}` : `${n}곳`})`; };
   const SOURCE_NOTE = { encrypted: '원래 암호 문서라 올린 원본과는 견주지 못함', unreadable: '올린 원본의 파일 구조를 읽지 못해 견주지 못함', unsupported: '이 서버는 올린 원본과 견주지 않음', 'lenient-cfb': '올린 원본의 파일 구조가 망가져 일부만 견줌' };
   const sourceNote = (rt) => { const why = rt.sourceSkipped && rt.sourceSkipped !== 'format' ? rt.sourceSkipped : rt.sourceWeak; return why ? ` (${SOURCE_NOTE[why] ?? why})` : ''; };
   const warnText = (rt) => {
     const layout = (rt.lost ?? []).find((l) => l.kind === 'layout');
-    const source = (rt.lost ?? []).find((l) => l.kind === 'source');
-    const lost = lostText({ ...rt, lost: (rt.lost ?? []).filter((l) => l.kind !== 'layout' && l.kind !== 'source') });
+    const saved = (rt.lost ?? []).filter((l) => SAVE_KINDS.has(l.kind));
+    const lost = lostText({ ...rt, lost: (rt.lost ?? []).filter((l) => l.kind !== 'layout' && !SAVE_KINDS.has(l.kind)) });
     const sentences = [];
-    if (source) sentences.push(sourceText(source));
-    if (lost || (!layout && !source)) sentences.push(`이 문서에는 rhwp 가 다 다루지 못하는 부분이 있습니다${lost ? `: ${lost}` : ''}. 이 부분이 있는 쪽을 편집하면 사라질 수 있습니다`);
+    if (saved.length) sentences.push(sourceText(saved));
+    if (lost || (!layout && !saved.length)) sentences.push(`이 문서에는 rhwp 가 다 다루지 못하는 부분이 있습니다${lost ? `: ${lost}` : ''}. 이 부분이 있는 쪽을 편집하면 사라질 수 있습니다`);
     if (layout) sentences.push(layoutText(layout));
     return sentences.join('. ');
   };
@@ -284,6 +286,11 @@
           status($('dl-status'), '원래 암호가 걸린 문서였던 방이라 내려받을 파일에 암호를 걸어야 합니다. 암호를 넣고 다시 내려받으세요', 'err');
           return;
         }
+        // 9단계 P2: COLLAB_CONTENT_LOSS=block — rhwp 가 저장하며 잃는 것이 있어 내주지 않았다
+        if (body.error === 'content-loss') {
+          status($('dl-status'), `rhwp 가 이 문서를 저장하며 ${body.contentLoss?.count ?? '일부'}곳을 잃어 서버가 내주지 않았습니다${body.contentLoss?.losses?.[0]?.text ? `: ${body.contentLoss.losses[0].text}` : ''}`, 'err');
+          return;
+        }
         throw new Error(`${res.status} ${body.reason ?? body.error ?? res.statusText}`);
       }
       const blob = await res.blob();
@@ -294,7 +301,9 @@
       a.click();
       setTimeout(() => URL.revokeObjectURL(a.href), 10_000);
       const encrypted = res.headers.get('x-collab-encrypted') === '1';
-      status($('dl-status'), `${encrypted ? '암호를 걸어 ' : ''}내려받았습니다 (seq ${res.headers.get('x-collab-seq') ?? '?'})`, 'ok');
+      // 9단계 P2: rhwp 가 저장하며 잃은 것이 있으면(warn) 알린다
+      const lossCount = Number(res.headers.get('x-collab-content-loss') ?? 0);
+      status($('dl-status'), `${encrypted ? '암호를 걸어 ' : ''}내려받았습니다 (seq ${res.headers.get('x-collab-seq') ?? '?'})${lossCount > 0 ? ` — rhwp 가 저장하며 ${lossCount}곳을 빈 내용으로 썼습니다` : ''}`, lossCount > 0 ? 'err' : 'ok');
     } catch (error) {
       status($('dl-status'), `내려받지 못했습니다: ${error.message}`, 'err');
     }

@@ -9,7 +9,8 @@
 //                         다시 읽으므로 결과가 같다. welcome 의 기준점은 메모리에서 고른다.)
 //   doc.hwp | doc.hwpx    사용자 저장본("원본 파일에 저장"). 정본을 내보낸 것. 재생 기준으로 쓰지 않는다
 //                         (엔진 업그레이드 때 마지막 seq 까지 덮고 있으면 새 기준점으로만).
-//   meta.json             {room, generation, baseSeq, engine, baseFormat, docSeq, docFormat, encryptedSource?, savedAt}
+//   meta.json             {room, generation, baseSeq, engine, baseFormat, docSeq, docFormat, encryptedSource?, roundtrip?,
+//                         docLoss?(9단계 P2: 저장본을 쓸 때 rhwp 가 알린 잃음 {seq, count, losses, known}), savedAt}
 //
 // 쓰기 규칙: 기록은 매 묶음 덧붙이고 fsync 한 뒤에 돌아온다(방송은 그다음). 파일은 임시 파일에 쓰고 fsync →
 // rename(원자적) → 디렉터리 fsync. 세대 전환은 base → meta → 기록 비우기 순서라, 어느 단계에서 죽어도 다시 열면
@@ -28,7 +29,8 @@ import path from 'node:path';
  * @property {(room: string) => Promise<Saved|null>} load
  * @property {(room: string, item: LogItem) => Promise<void>} append
  * @property {(room: string, b: { baseSeq: number, data: Buffer, engine: string, generation: number }) => Promise<Meta>} setBase
- * @property {(room: string, d: { seq: number, data: Buffer }) => Promise<Meta>} saveDoc
+ * @property {(room: string, d: { seq: number, data: Buffer, loss?: object|null }) => Promise<Meta>} saveDoc
+ * @property {(room: string, docLoss: object) => Promise<Meta>} setDocLoss
  * @property {() => Promise<string[]>} rooms
  */
 
@@ -161,14 +163,25 @@ export class LocalDocStore {
     return meta;
   }
 
-  /** 사용자 저장본: 정본을 내보낸 바이트를 doc.<ext> 로, 덮은 seq 를 meta 에. */
-  async saveDoc(room, { seq, data }) {
+  /**
+   * 사용자 저장본: 정본을 내보낸 바이트를 doc.<ext> 로, 덮은 seq 를 meta 에. 9단계 P2: loss(rhwp 의 손실 보고 — 잃음이 있을
+   * 때만)를 meta.docLoss 에 {seq, count, losses, known} 로, 없으면 지운다.
+   */
+  async saveDoc(room, { seq, data, loss = null }) {
     const dir = this.dir(room);
     const docFormat = formatOf(data);
     await writeAtomic(path.join(dir, `doc.${docFormat}`), data);
     await fs.rm(path.join(dir, `doc.${docFormat === 'hwp' ? 'hwpx' : 'hwp'}`), { force: true });
-    const meta = { ...(await this.readMeta(room)), docSeq: seq, docFormat, savedAt: new Date().toISOString() };
+    const { docLoss: _old, ...prev } = await this.readMeta(room);
+    const meta = { ...prev, docSeq: seq, docFormat, ...(loss ? { docLoss: { seq, ...loss } } : {}), savedAt: new Date().toISOString() };
     await writeAtomic(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 1));
+    return meta;
+  }
+
+  /** 9단계 P2(COLLAB_CONTENT_LOSS=block): 잃음 때문에 쓰지 않은 저장본의 보고만 meta.docLoss 에(doc.* 와 docSeq 는 그대로) */
+  async setDocLoss(room, docLoss) {
+    const meta = { ...(await this.readMeta(room)), docLoss, savedAt: new Date().toISOString() };
+    await writeAtomic(path.join(this.dir(room), 'meta.json'), JSON.stringify(meta, null, 1));
     return meta;
   }
 }

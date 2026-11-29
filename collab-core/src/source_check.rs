@@ -47,7 +47,8 @@ use std::io::{Cursor, Read};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shrink {
     /// `part`(조각·스트림이 없음) · `element`(요소 수) · `text`(`hp:t` 글자 합) · `record`(레코드 태그 수) · `header`(머리 비트) ·
-    /// `outline`(개요 8~10 수준을 쓰는 문단의 개요 번호) · `unreadable`(원본은 읽히는 XML·레코드 조각을 저장본에서 읽지 못함)
+    /// `outline`(개요 8~10 수준을 쓰는 문단의 개요 번호) · `unreadable`(원본은 읽히는 XML·레코드 조각을 저장본에서 읽지 못함) ·
+    /// `emptied`(XML 이 아닌 조각·스트림 — 그림 등 — 이 원본에는 내용이 있는데 저장본에서 비었음, 9단계 P2 "BinData 도 원본 기준")
     pub what: &'static str,
     /// 조각 이름·스트림 경로(`header` 는 `FileHeader`)
     pub part: String,
@@ -72,6 +73,7 @@ impl Shrink {
             "part" if s.part.starts_with('/') => format!("스트림 {}", s.part),
             "part" => format!("조각 {}", s.part),
             "unreadable" => format!("{} 를 읽지 못함", s.part),
+            "emptied" => format!("{} 의 내용이 비었음({}바이트 → 0)", s.part, s.before),
             "header" => format!("머리 비트 {}", s.name),
             "outline" => format!("개요 번호 사라짐(문단 모양 {}개)", s.before),
             "text" => format!("{} 의 글자 {}→{}", s.part, s.before, s.after),
@@ -92,7 +94,7 @@ pub(crate) struct Compared {
 /// 줄어든 것은 안내에서 무거운 것부터 — 머리 비트(배포용 등), 없어진 조각·스트림, 개요, 글자, 그다음 요소·레코드 수.
 pub(crate) fn compare(orig: &[u8], out: &[u8], hwpx: bool) -> Result<Compared, String> {
     let mut c = if hwpx { Compared { shrinks: hwpx_shrinks(orig, out)?, lenient: false } } else { hwp_shrinks(orig, out)? };
-    let rank = |s: &Shrink| ["header", "part", "unreadable", "outline", "text"].iter().position(|w| *w == s.what).unwrap_or(5);
+    let rank = |s: &Shrink| ["header", "part", "emptied", "unreadable", "outline", "text"].iter().position(|w| *w == s.what).unwrap_or(6);
     c.shrinks.sort_by_key(rank);
     Ok(c)
 }
@@ -245,6 +247,9 @@ fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Vec<Shrink>, String> {
             continue;
         };
         if !is_xml_part(name) {
+            if !data.is_empty() && saved.is_empty() {
+                found.push(Shrink::new("emptied", name, "", data.len(), 0));
+            }
             continue;
         }
         let Some(before) = parse_xml(data).map(|d| element_counts(&d)) else { continue };
@@ -338,6 +343,14 @@ impl Cfb {
         m
     }
 
+    /// 스트림 경로 → 크기(엄격한 읽기만 — 관대한 읽기는 경로를 믿지 않는다)
+    fn sizes(&self) -> BTreeMap<String, u64> {
+        match self {
+            Self::Strict(r) => r.list_all_entries().into_iter().filter(|e| e.2).map(|(p, n, _)| (p, n)).collect(),
+            Self::Lenient(_) => BTreeMap::new(),
+        }
+    }
+
     fn read(&mut self, path: &str) -> Option<Vec<u8>> {
         match self {
             Self::Strict(r) => r.read_stream_raw(path).ok(),
@@ -396,6 +409,7 @@ fn hwp_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
         }
     }
     let streams_b = b.streams().unwrap_or_default();
+    let (sizes_a, sizes_b) = (a.sizes(), b.sizes());
     // 원본을 관대한 읽기로 열었으면 경로를 믿을 수 없어 스트림 이름의 수로 견주고, 레코드는 저장본의 경로로 원본에서 찾아 본다
     let paths: Vec<String> = match a.streams() {
         Some(paths) => paths.into_iter().collect(),
@@ -419,6 +433,11 @@ fn hwp_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
             continue;
         }
         if !is_record_stream(&path) {
+            if let (Some(&n), Some(0)) = (sizes_a.get(&path), sizes_b.get(&path)) {
+                if n > 0 {
+                    found.push(Shrink::new("emptied", &path, "", n as usize, 0));
+                }
+            }
             continue;
         }
         let Some(before) = a.record_counts(&path, flags_a & 1 != 0) else { continue };

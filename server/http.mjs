@@ -213,15 +213,25 @@ export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originA
         const out = await api.createRoom(req, body, user);
         return sendJson(res, 201, out);
       }
+      // 9단계 P2: 지금 정본을 저장할 때 rhwp 가 알리는 내용 손실
+      const loss = /^\/rooms\/([^/]+)\/document\/content-loss$/.exec(pathname);
+      if (loss && api.contentLoss) {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'method' }, { allow: 'GET' });
+        let room;
+        try { room = decodeURIComponent(loss[1]); } catch { return sendJson(res, 400, { error: 'bad-url' }); }
+        return sendJson(res, 200, await api.contentLoss(req, room), { 'cache-control': 'no-store' });
+      }
       const doc = /^\/rooms\/([^/]+)\/document$/.exec(pathname);
       if (doc) {
         if (req.method !== 'GET' && req.method !== 'HEAD') return sendJson(res, 405, { error: 'method' }, { allow: 'GET' });
         let room;
         try { room = decodeURIComponent(doc[1]); } catch { return sendJson(res, 400, { error: 'bad-url' }); }
-        const { raw, format, seq, encrypted } = await api.download(req, room);
+        const { raw, format, seq, encrypted, contentLoss } = await api.download(req, room);
         res.writeHead(200, {
           // 7단계 C: 요청 머리의 암호를 걸어 내보낸 파일
           ...(encrypted ? { 'x-collab-encrypted': '1' } : {}),
+          // 9단계 P2: rhwp 가 이 파일을 저장하며 알린 잃음의 수(자세히는 …/document/content-loss). 보고가 없는 빌드면 싣지 않는다
+          ...(Number.isInteger(contentLoss) ? { 'x-collab-content-loss': String(contentLoss) } : {}),
           'content-type': 'application/octet-stream',
           'content-length': raw.length,
           'content-disposition': `attachment; filename="document.${format}"`,

@@ -125,5 +125,11 @@ test('왕복 점검 문구(9단계 P1 원본 대조): source 는 "저장하면 �
   // 견주지 못함·일부만: 형식이 다른 것(HWP3·HWPML)은 알리지 않는다
   assert.equal(roundtripText({ ok: true, lost: [], irDiff: 0, sourceSkipped: 'format' }), ROUNDTRIP_OK_TEXT);
   assert.equal(roundtripText({ ok: true, lost: [], irDiff: 0, sourceSkipped: 'encrypted' }), `${ROUNDTRIP_OK_TEXT} (원래 암호 문서라 올린 원본과는 견주지 못함)`);
+  // 9단계 P2: rhwp 가 첫 저장에서 알린 잃음(export)도 같은 문장 — 원본 대조와 함께면 detail 을 잇는다
+  const exported = { kind: 'export', count: 1, detail: 'BinData/image1.png (BinData ID 1) 내용을 읽을 수 없어 빈 내용으로 저장했습니다' };
+  assert.equal(roundtripText({ ok: false, lost: [exported], irDiff: 0 }), `${ROUNDTRIP_SOURCE_WARNING}(${exported.detail})`);
+  assert.equal(roundtripText({ ok: false, lost: [{ ...source, count: 1, detail: '조각 Contents/extra.xml' }, exported], irDiff: 0 }),
+    `${ROUNDTRIP_SOURCE_WARNING}(조각 Contents/extra.xml; ${exported.detail} — 2곳)`);
+  assert.equal(roundtripBlockedText({ ok: false, lost: [exported], irDiff: 0 }), 'rhwp 가 이 문서의 일부를 다루지 못해 방을 만들지 않았습니다: 저장하면 빈 내용이 되는 부분 1개');
   assert.equal(roundtripText({ ok: false, lost: [source], irDiff: 0, sourceWeak: 'lenient-cfb' }), `${ROUNDTRIP_SOURCE_WARNING}(조각 Contents/extra.xml; Contents/header.xml 의 hh:trackChange 2→0 — 2곳) (올린 원본의 파일 구조가 망가져 일부만 견줌)`);
 });

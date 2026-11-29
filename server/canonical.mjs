@@ -78,9 +78,12 @@ export class Canonical {
   /** 5단계 D5: 암호 문서(원본 바이트)를 암호로 열어 결과 전송 형식(암호 없음, gzip base64)으로. 정본은 그대로. */
   decrypt(raw, password) { return this.call('decrypt', { data: Buffer.from(raw).toString('base64'), password }); }
   digest() { return this.call('digest'); }
-  export() { return this.call('export'); }
+  /** report(9단계 P2): rhwp 의 내용 손실 보고도 — {data, report: {count, losses, known} | null} */
+  export({ report = false } = {}) { return this.call('export', report ? { report: true } : {}); }
+  /** 9단계 P2: 손실 보고만 — {report} */
+  exportReport() { return this.call('exportReport'); }
   /** 7단계 C: 원본 형식 계열로 암호를 걸어 내보낸다 — {data: 파일 바이트 base64, format} */
-  exportEncrypted(password) { return this.call('exportEncrypted', { password }); }
+  exportEncrypted(password, { report = false } = {}) { return this.call('exportEncrypted', { password, ...(report ? { report: true } : {}) }); }
 
   /** 워커를 버리고 기준점 + 기록으로 새로 만든다(기록은 한 번에 — 쪽 배치는 끝에 한 번). 반환: 마지막 digest 또는 실패 사유. */
   async rebuild(base, log) {

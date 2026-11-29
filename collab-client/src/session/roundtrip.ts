@@ -38,6 +38,7 @@ const unknownReason = (rt: RoundtripResult) => UNKNOWN_REASON[rt.reason ?? ''] ?
  * - bindata: 그림·첨부 데이터 · ole-clsid(HWP): OLE 개체의 정체(CLSID) · cfb(HWP)·package(HWPX): 파일 구조
  * - layout(7단계 B): 모델에서 다시 쓴 뒤 쪽 수·문단·개체 위치가 달라지는 쪽(count 는 쪽 수)
  * - source(9단계 P1): 올린 원본에 있고 rhwp 의 첫 저장에 없는 것(조각·요소·글자, 스트림·레코드·머리 비트). detail 이 무엇인지
+ * - export(9단계 P2): rhwp 가 첫 저장에서 스스로 알린 잃음(그림을 읽지 못해 빈 내용으로 저장 등). detail 은 rhwp 의 말
  */
 const KIND_LABELS: Record<string, string> = {
   ir: '내용 차이',
@@ -48,7 +49,10 @@ const KIND_LABELS: Record<string, string> = {
   package: '파일 구조',
   layout: '조판(쪽·위치)',
   source: '저장하면 사라지는 부분',
+  export: '저장하면 빈 내용이 되는 부분',
 };
+/** 편집하지 않아도 저장하면 사라지는 종류(원본 대조·rhwp 의 손실 보고) — 문장을 따로 쓴다 */
+const SAVE_KINDS = new Set(['source', 'export']);
 /** 원본 대조를 못 했거나 일부만 했을 때 덧붙이는 말. format(HWP3·HWPML — 저장 형식이 다름)은 알리지 않는다 */
 const SOURCE_NOTE: Record<string, string> = {
   encrypted: '원래 암호 문서라 올린 원본과는 견주지 못함',
@@ -72,9 +76,12 @@ export function roundtripLostText(rt: RoundtripResult): string {
 /** 배치 점검만 끝내지 못했을 때 덧붙이는 말 */
 const layoutUnknownNote = (rt: RoundtripResult) => (rt.layoutUnknown ? ` (조판 점검 못 함: ${UNKNOWN_REASON[rt.layoutUnknown] ?? rt.layoutUnknown})` : '');
 
-/** 원본 대조 경고 한 문장: "rhwp 로 저장하면 …사라집니다(조각 Contents/extra.xml 등 2곳)" */
-export function roundtripSourceText(l: RoundtripLost): string {
-  return `${ROUNDTRIP_SOURCE_WARNING}(${l.detail ? `${l.detail}${l.count > 1 ? ` — ${l.count}곳` : ''}` : `${l.count}곳`})`;
+/** 원본 대조·손실 보고 경고 한 문장: "rhwp 로 저장하면 …사라집니다(조각 Contents/extra.xml; … — 2곳)". 여럿이면 detail 을 잇는다 */
+export function roundtripSourceText(l: RoundtripLost | RoundtripLost[]): string {
+  const all = Array.isArray(l) ? l : [l];
+  const count = all.reduce((n, x) => n + (x.count ?? 0), 0);
+  const detail = all.map((x) => x.detail).filter(Boolean).join('; ');
+  return `${ROUNDTRIP_SOURCE_WARNING}(${detail ? `${detail}${count > 1 ? ` — ${count}곳` : ''}` : `${count}곳`})`;
 }
 
 /** 배치 경고 한 문장: "…달라질 수 있습니다(5쪽 등)", 쪽 수가 달라지면 "(쪽 수 12 → 13)" */
@@ -92,11 +99,11 @@ export function roundtripText(rt: RoundtripResult): string {
   if (rt.ok) return `${ROUNDTRIP_OK_TEXT}${layoutUnknownNote(rt)}${sourceNote(rt)}`;
   if (rt.ok === null) return `왕복 점검 못 함(${unknownReason(rt)}) — rhwp 가 이 문서의 모든 부분을 다룰 수 있는지 확인하지 못했습니다. ${ROUNDTRIP_EDIT_WARNING}`;
   const layout = (rt.lost ?? []).find((l) => l.kind === 'layout');
-  const source = (rt.lost ?? []).find((l) => l.kind === 'source');
-  const lost = roundtripLostText({ ...rt, lost: (rt.lost ?? []).filter((l) => l.kind !== 'layout' && l.kind !== 'source') });
+  const saved = (rt.lost ?? []).filter((l) => SAVE_KINDS.has(l.kind));
+  const lost = roundtripLostText({ ...rt, lost: (rt.lost ?? []).filter((l) => l.kind !== 'layout' && !SAVE_KINDS.has(l.kind)) });
   const sentences: string[] = [];
-  if (source) sentences.push(roundtripSourceText(source));
-  if (lost || (!layout && !source)) sentences.push(`이 문서에는 rhwp 가 다 다루지 못하는 부분이 있습니다${lost ? `: ${lost}` : ''}. ${ROUNDTRIP_EDIT_WARNING}`);
+  if (saved.length) sentences.push(roundtripSourceText(saved));
+  if (lost || (!layout && !saved.length)) sentences.push(`이 문서에는 rhwp 가 다 다루지 못하는 부분이 있습니다${lost ? `: ${lost}` : ''}. ${ROUNDTRIP_EDIT_WARNING}`);
   if (layout) sentences.push(roundtripLayoutText(layout));
   return `${sentences.join('. ')}${layoutUnknownNote(rt)}${sourceNote(rt)}`;
 }

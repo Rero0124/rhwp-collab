@@ -237,3 +237,69 @@ fn source_check_ignores_rhwp_own_sidecars_and_still_reports_others() {
     assert_eq!(source_entry(&check(&x)).expect("모르는 조각")["detail"], "조각 Contents/extra.xml");
     let _ = cfb.read("/FileHeader");
 }
+
+// ── 9단계 P2: 저장할 때의 손실 보고 ─────────────────────────────────────────────────────
+
+#[test]
+fn export_with_report_writes_the_same_bytes_as_export_state() {
+    // 손실 보고를 받는 저장(studio 명시 저장과 같은 길)과 결과 전송 형식의 저장은 같은 바이트다 — 서버가 doc.* 와
+    // 내려받기를 보고 붙은 길로 바꿔도 파일은 그대로다(업스트림 samples HWP 293·HWPX 168 모두 같음, 저장소 밖 측정)
+    for name in [
+        "samples/hwpers_test4_complex_table.hwp",
+        "samples/chart/가로막대형/묶은가로막대형.hwp",
+        "samples/hwpx/blank_hwpx.hwpx",
+        "samples/issue5595_rotated_picture_topbottom.hwpx",
+    ] {
+        let c = CollabCore::new(DocumentCore::from_bytes(&sample(name)).unwrap());
+        let (packed, report) = c.export_state_with_report().unwrap();
+        assert!(packed == c.export_state().unwrap(), "{name}: 보고 붙은 저장의 바이트가 다르다");
+        assert_eq!(report, serde_json::json!({ "count": 0, "losses": [], "known": 0 }), "{name}");
+    }
+}
+
+#[test]
+fn missing_image_part_is_reported_by_rhwp_on_save_and_at_room_open() {
+    // 검토 쪽 견본 2a 꼴: 목차(content.hpf)의 그림 항목은 두고 zip 에서 그림 조각만 뺀다 — rhwp 는 빈 내용으로 저장하고
+    // binaryContentEmptied 를 낸다. 원본 대조로는 보이지 않는다(원본에도 조각이 없다)
+    let orig = sample("samples/issue5595_rotated_picture_topbottom.hwpx");
+    let parts: Vec<(String, Vec<u8>)> = unzip(&orig).into_iter().filter(|(n, _)| n != "BinData/image1.png").collect();
+    assert!(parts.len() + 1 == unzip(&orig).len(), "시험의 전제: 그림 조각이 있었다");
+    let bytes = rezip(&parts);
+    let c = CollabCore::new(DocumentCore::from_bytes(&bytes).unwrap());
+    let (_, report) = c.export_state_with_report().unwrap();
+    assert_eq!(report["count"], 1, "{report}");
+    assert_eq!(report["losses"][0]["code"], "binaryContentEmptied");
+    assert!(report["losses"][0]["path"].as_str().unwrap().contains("BinData/image1"), "{report}");
+    assert!(report["losses"][0]["text"].as_str().unwrap().contains("빈 내용"), "{report}");
+    let v = c.roundtrip_check_with_source(Some(&bytes)).unwrap();
+    let export = v["lost"].as_array().unwrap().iter().find(|l| l["kind"] == "export").cloned().expect("export 잃음");
+    assert_eq!(export["count"], 1);
+    assert!(export["detail"].as_str().unwrap().contains("BinData/image1"), "{export}");
+    assert_eq!(v["ok"], false);
+    // 원본 그대로면 보고 없음
+    let whole = CollabCore::new(DocumentCore::from_bytes(&orig).unwrap());
+    assert!(whole.roundtrip_check_with_source(Some(&orig)).unwrap()["lost"].as_array().unwrap().iter().all(|l| l["kind"] != "export"));
+}
+
+#[test]
+fn content_loss_summary_skips_reports_of_what_rhwp_keeps_in_its_sidecars() {
+    use crate::serializer::content_loss::{ContentLoss, ContentLossReason, ContentLossReport, SerializedFormat};
+    let mut r = ContentLossReport::new(SerializedFormat::Hwpx);
+    // rhwp 가 곁 자료로 왕복 보존하는 것(표 행 격자·글상자 텍스트 클립)은 잃음이 아니다
+    r.record(crate::model::table_row_grid::native_grid_loss_with_storage(&crate::storage::Unbounded).unwrap());
+    r.record(crate::model::text_clip::native_visibility_loss());
+    r.record(ContentLoss::binary_content_emptied(3, "BinData/image3.png", ContentLossReason::ResourceReadFailedOrLimitExceeded));
+    let v = crate::collab::content_loss_summary(&r);
+    assert_eq!(v["count"], 1, "{v}");
+    assert_eq!(v["known"], 2, "업스트림이 \"rhwp 왕복 보존\" 낱말을 바꿨으면 rhwp_preserved 를 고친다 — {v}");
+    assert_eq!(v["losses"][0]["code"], "binaryContentEmptied");
+    assert_eq!(v["losses"][0]["resourceId"], 3);
+}
+
+#[test]
+fn source_check_reports_binary_parts_that_come_out_empty() {
+    // 9단계 P2 "방 열 때 BinData 검사도 원본 기준": 원본에는 내용이 있는 그림 조각이 저장본에서 비면 잃음
+    let with = |png: &[u8]| rezip(&[("mimetype".to_string(), b"application/hwp+zip".to_vec()), ("BinData/image1.png".to_string(), png.to_vec())]);
+    assert_eq!(labels(&with(b"\x89PNG-data"), &with(b"")), vec!["BinData/image1.png 의 내용이 비었음(9바이트 → 0)"]);
+    assert_eq!(labels(&with(b""), &with(b"")), Vec::<String>::new());
+}

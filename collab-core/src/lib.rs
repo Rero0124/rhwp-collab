@@ -302,6 +302,39 @@ fn lost_records(before: &Document, after: &Document) -> (usize, String) {
     (total, summarize(by_tag.iter().map(|(t, n)| format!("{}×{n}", name(*t))), 6))
 }
 
+/// 9단계 P2: rhwp 가 곁 자료(`META-INF/rhwp-*`·`/Rhwp*`)로 왕복 보존하는 것을 알리는 보고인가 — 잃음이 아니다. 업스트림은
+/// 표의 잠재 행 격자·글상자 텍스트 클립·정밀 문자 획·셀 테두리 그림 소유를 `metadataReduced`·`unsupportedByOutputFormat`
+/// 으로, 설명에 "rhwp 왕복 보존"(한컴에는 그 표현이 없다는 뜻)을 달아 낸다. 업스트림이 낱말을 바꾸면 시험
+/// `content_loss_summary_skips_reports_of_what_rhwp_keeps_in_its_sidecars` 가 알린다.
+fn rhwp_preserved(loss: &crate::serializer::content_loss::ContentLoss) -> bool {
+    use crate::serializer::content_loss::{ContentLossCode, ContentLossReason};
+    matches!(loss.code, ContentLossCode::MetadataReduced)
+        && matches!(loss.reason, ContentLossReason::UnsupportedByOutputFormat)
+        && loss.path.contains("rhwp 왕복 보존")
+}
+
+/// 9단계 P2: 손실 보고를 서버에 실을 모양으로 — `{count, losses: [{code, subject, path, reason, resourceId?, text}], known}`.
+/// `known` 은 뺀 rhwp 왕복 보존 보고의 수, `text` 는 업스트림의 사람 말.
+pub(crate) fn content_loss_summary(report: &crate::serializer::content_loss::ContentLossReport) -> Value {
+    let (known, lost): (Vec<_>, Vec<_>) = report.losses().iter().partition(|l| rhwp_preserved(l));
+    let losses: Vec<Value> = lost
+        .iter()
+        .map(|l| {
+            let mut v = serde_json::to_value(l).unwrap_or(Value::Null);
+            v["text"] = json!(l.to_string());
+            v
+        })
+        .collect();
+    json!({ "count": losses.len(), "losses": losses, "known": known.len() })
+}
+
+/// 손실 보고 → 왕복 점검 `lost` 항목 `{kind: "export", count, detail}`(잃음이 없으면 None)
+fn content_loss_entry(summary: &Value) -> Option<Value> {
+    let losses = summary["losses"].as_array().filter(|l| !l.is_empty())?;
+    let detail = summarize(losses.iter().map(|l| l["text"].as_str().unwrap_or("").to_string()), 3);
+    Some(json!({ "kind": "export", "count": losses.len(), "detail": detail }))
+}
+
 /// 앞의 `max` 개를 "; " 로 잇고, 남으면 "외 N" 을 붙인다.
 fn summarize(items: impl Iterator<Item = String>, max: usize) -> String {
     let all: Vec<String> = items.collect();
@@ -437,6 +470,8 @@ pub struct CollabCore {
     /// 범위 표시 state 확인이 범위 밖 문단을 E 에서 받아 만든 S′ 의 바이트([`Self::adopt_hinted`]). 서버가
     /// [`Self::take_adopted_state`] 로 꺼내 S 대신 기록·방송한다. 다음 범위 확인이 비운다.
     adopted_state: Option<Vec<u8>>,
+    /// 9단계 P2: 마지막 손실 보고 붙은 내보내기의 보고([`Self::take_export_report`] — WASM 이 바이트와 따로 꺼낸다)
+    export_report: Option<Value>,
 }
 
 /// S3-0 BinData 내용 해시 캐시 (docs/collab-stage3.md S3-0).
@@ -553,7 +588,7 @@ fn bad_args(method: &str, detail: impl std::fmt::Display) -> HwpError {
 
 impl CollabCore {
     pub fn new(inner: DocumentCore) -> Self {
-        Self { inner, snapshots: Vec::new(), next_snapshot_id: 1, clipboard_stash: Vec::new(), bin_digest: Default::default(), state_loads: 0, raw_seen: None, roundtrip_docs: Default::default(), adopted_state: None }
+        Self { inner, snapshots: Vec::new(), next_snapshot_id: 1, clipboard_stash: Vec::new(), bin_digest: Default::default(), state_loads: 0, raw_seen: None, roundtrip_docs: Default::default(), adopted_state: None, export_report: None }
     }
 
     // ── 자체 스냅샷 (§5) ────────────────────────────────────────────────
@@ -676,6 +711,44 @@ impl CollabCore {
             _ => self.inner.export_hwp_native()?,
         };
         pack_state(&raw)
+    }
+
+    /// 9단계 P2(docs/collab-stage9.md): 원본 형식 계열로 저장한 파일 바이트와, rhwp 가 그 저장에서 낸 내용 손실 보고
+    /// ([`content_loss_summary`] — rhwp 가 곁 자료로 왕복 보존하는 보고는 뺀다). 저장은 studio 의 명시 저장과 같은 길이다:
+    /// HWPX 는 `export_hwpx_native` 와 같은 문서를 쓰고, HWP 는 `export_hwp_with_adapter_snapshot`(HWP 출처는 어댑터가 하는 일이
+    /// 없다). 둘 다 바이트는 [`Self::export_state`] 를 푼 것과 같다(업스트림 samples HWP 293·HWPX 168 모두 같음, 시험
+    /// `export_with_report_writes_the_same_bytes_as_export_state`).
+    fn export_with_report(&self, core: &DocumentCore) -> Result<(Vec<u8>, Value), HwpError> {
+        let doc = if self.roundtrip_hwpx() { core.export_hwpx_native_with_report()? } else { core.export_hwp_with_adapter_snapshot_with_report()? };
+        let summary = content_loss_summary(doc.content_loss());
+        Ok((doc.into_bytes(), summary))
+    }
+
+    /// [`Self::export_state`] 와 같은 결과 전송 형식(gzip) + 손실 보고(P2, `{count, losses, known}`).
+    pub fn export_state_with_report(&self) -> Result<(Vec<u8>, Value), HwpError> {
+        let (raw, report) = self.export_with_report(&self.inner)?;
+        Ok((pack_state(&raw)?, report))
+    }
+
+    /// P2: 암호를 건 파일 바이트(원본 형식 계열, gzip 아님) + 손실 보고. 7단계 C 의 내려받기와 같은 저장 길의 보고판.
+    pub fn export_encrypted_with_report(&self, password: &str) -> Result<(Vec<u8>, Value), HwpError> {
+        let pw = password.as_bytes();
+        let doc = if self.roundtrip_hwpx() {
+            self.inner.export_hwpx_native_with_password_and_report(pw)?
+        } else {
+            self.inner.export_hwp_with_adapter_snapshot_with_password_and_report(pw)?
+        };
+        let summary = content_loss_summary(doc.content_loss());
+        Ok((doc.into_bytes(), summary))
+    }
+
+    /// WASM 이 바이트를 돌려준 뒤 보고를 따로 꺼낸다(한 번 꺼내면 비운다).
+    pub fn set_export_report(&mut self, report: Value) {
+        self.export_report = Some(report);
+    }
+
+    pub fn take_export_report(&mut self) -> Option<Value> {
+        self.export_report.take()
     }
 
     fn measure_cell(&self, phase: &str, method: &str, args: &[Value], before: &Value, space: &ot::Space, cp: usize) -> Value {
@@ -1461,7 +1534,8 @@ impl CollabCore {
     pub fn roundtrip_check_with_source(&self, source: Option<&[u8]>) -> Result<Value, HwpError> {
         use crate::diagnostics::hwp5_roundtrip_batch::{bindata_fingerprint, cfb_structure_ok, multiset_lost, nested_ole_clsid_fingerprint};
         let hwpx = self.roundtrip_hwpx();
-        let orig = self.roundtrip_export(&self.inner)?;
+        // 첫 저장(P2: 손실 보고와 함께 — 바이트는 roundtrip_export 와 같다)
+        let (orig, export_report) = self.export_with_report(&self.inner)?;
         let source_result = source.map(|s| self.source_compare(s, &orig));
         let mut tmp = DocumentCore::from_bytes(&orig)?;
         let before = tmp.document.clone();
@@ -1515,6 +1589,10 @@ impl CollabCore {
             }
         }
         let mut extra = serde_json::Map::new();
+        // 9단계 P2: rhwp 가 첫 저장에서 스스로 알린 잃음(그림을 읽지 못해 빈 내용으로 저장 등) — 원본 대조 다음 자리
+        if let Some(entry) = content_loss_entry(&export_report) {
+            lost.insert(0, entry);
+        }
         if let Some(src) = &source_result {
             if !src["entry"].is_null() {
                 lost.insert(0, src["entry"].clone());

@@ -74,6 +74,30 @@ impl HwpDocument {
         self.export_state().map_err(js_err)
     }
 
+    /// 9단계 P2: `collabExportState` 와 같은 바이트 + rhwp 의 내용 손실 보고. 보고는 `collabTakeExportReport` 로 꺼낸다(JSON
+    /// 문자열 `{count, losses: [{code, subject, path, reason, resourceId?, text}], known}` — rhwp 가 곁 자료로 왕복 보존하는
+    /// 보고는 `known` 으로만 센다).
+    #[wasm_bindgen(js_name = collabExportStateWithReport)]
+    pub fn collab_export_state_with_report(&mut self) -> Result<Vec<u8>, JsValue> {
+        let (bytes, report) = self.export_state_with_report().map_err(js_err)?;
+        self.set_export_report(report);
+        Ok(bytes)
+    }
+
+    /// P2: 암호를 건 파일 바이트(원본 형식 계열) + 손실 보고(`collabTakeExportReport`).
+    #[wasm_bindgen(js_name = collabExportEncryptedWithReport)]
+    pub fn collab_export_encrypted_with_report(&mut self, password: &str) -> Result<Vec<u8>, JsValue> {
+        let (bytes, report) = self.export_encrypted_with_report(password).map_err(js_err)?;
+        self.set_export_report(report);
+        Ok(bytes)
+    }
+
+    /// P2: 바로 앞 `collabExportStateWithReport`·`collabExportEncryptedWithReport` 의 손실 보고(JSON 문자열). 한 번 꺼내면 비운다.
+    #[wasm_bindgen(js_name = collabTakeExportReport)]
+    pub fn collab_take_export_report(&mut self) -> Option<String> {
+        self.take_export_report().map(|v| v.to_string())
+    }
+
     /// 8단계 E2-b (2′) 시험·진단: rhwp 관리 구역(게으른 칸 줄 다시 재기를 하는 구역) 수. 공동편집 빌드에서는 언제나 0 이다.
     #[wasm_bindgen(js_name = collabManagedSectionCount)]
     pub fn collab_managed_section_count(&self) -> u32 {

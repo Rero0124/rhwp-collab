@@ -200,6 +200,7 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_ROUNDTRIP_TIMEOUT_MS` | `15000` | 왕복 점검 시간 상한(ms). 점검은 따로 둔 작업자에서 돌고, 넘으면 "점검 못 함(시간 초과)"으로 둡니다 |
 | `COLLAB_ROUNDTRIP_LAYOUT` | `on` | 왕복 점검 다음에 배치(쪽 수·문단·개체 위치)도 같은지 봅니다. 같은 시간 상한 안에서 돌고, 시간이 모자라면 배치만 "점검 못 함"으로 둡니다. `off` 는 배치를 보지 않습니다 |
 | `COLLAB_RANGE_CHECK` | `live` | 되돌리기 등이 보낸 "이 범위만 바꿈" 표시를 서버가 확인하는 방식. `live` 는 결과를 읽기 전에 지금 문서에서 비교 기준을 만들어 큰 문서에서 빠르고, `reload` 는 예전 방식(기준을 다시 읽어 만듦)입니다. 판정은 같습니다. 문제가 보일 때 `reload` 로 되돌리세요 |
+| `COLLAB_CONTENT_LOSS` | `warn` | 서버가 문서를 저장할 때(내려받기, 서버에 남기는 사용자 저장본) rhwp 가 "이 저장에서 일부를 담지 못했다"(그림을 읽지 못해 빈 내용으로 저장 등)고 알리면 어떻게 할지. `warn` 은 파일을 주고 응답 머리 `X-Collab-Content-Loss` 와 `GET /rooms/{room}/document/content-loss` 로 알리고, `block` 은 내주지도 저장하지도 않습니다 |
 | `COLLAB_ALLOW_DISTRIBUTION` | 없음 | `1` 이면 배포용 문서(복사·인쇄 제한)로도 방을 엽니다. rhwp 는 저장할 때 이 제한을 풀어 일반 문서로 쓰므로, 방의 문서와 내려받은 파일에는 제한이 없습니다(기본은 거절) |
 | `COLLAB_ALLOW_ENCRYPTED` | 없음 | `1` 이면 암호 문서로도 방을 엽니다. 문서 암호는 방을 만들 때 요청 머리 `X-Collab-Document-Password` 로 한 번 받고 저장하지 않습니다. 역방향 프록시가 요청 머리를 기록하지 않게 설정하세요. 그 방의 문서는 암호가 풀린 상태로 저장되고 오갑니다(기본은 거절) |
 | `COLLAB_ENCRYPTED_DOWNLOAD` | `require` | 원래 암호 문서였던 방을 내려받을 때. `require` 는 암호를 걸어서만 내주고(내려받는 사람이 `X-Collab-Document-Password` 로 걸 암호를 줌 — 한글은 퍼센트 인코딩 + `X-Collab-Document-Password-Encoding: uri`, 저장하지 않음), `optional` 은 암호 없이도 내줍니다 |
@@ -253,7 +254,8 @@ location / {
   세션이 있으면 `COLLAB_AUTH=url` 로 서버가 그 시스템에 토큰을 물어보게 할 수 있습니다.
 - **방 만들기:** `POST /rooms`(본문 = HWP/HWPX 파일, `create` 권한 토큰) → `{room, invite}`. 사용자에게
   `https://호스트/?collab#token=…&room=…` 링크를 줍니다.
-- **문서 받기:** `GET /rooms/<방>/document` → 최신 문서 파일.
+- **문서 받기:** `GET /rooms/<방>/document` → 최신 문서 파일. rhwp 가 저장하며 담지 못한 것이 있으면 응답 머리
+  `X-Collab-Content-Loss` 가 그 수이고, 무엇인지는 `GET /rooms/<방>/document/content-loss` 로 봅니다(`COLLAB_CONTENT_LOSS`).
 - **권한 거두기:** 열린 편집도 토큰의 `exp` 에 끝나고, `url` 방식은 연결 중에도 `COLLAB_AUTH_RECHECK` 마다 다시 묻습니다.
   곧바로 끊으려면 서버끼리 `POST /admin/disconnect`(`Authorization: Bearer <COLLAB_ADMIN_KEY>`, 본문 `{"room": …}` 또는
   `{"sub": …}`)를 부릅니다. 그 사람은 "접속 권한이 거두어져 공동편집을 마쳤습니다" 안내를 봅니다(규약 §5).

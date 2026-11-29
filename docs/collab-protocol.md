@@ -500,7 +500,7 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
     번 보낸다.
   - `block`: 상한까지 기다린다. 통과면 응답에 결과를 싣고, 아니면 방을 만들지 않는다 — 경고는 `422 {error: "roundtrip",
     reason: "roundtrip", roundtrip}`, 점검 못 함은 `reason: "roundtrip-timeout"`·`"roundtrip-error"`(모르는 위험은 막는다).
-    **block 은 내용 손실(`source`·`ir`·`record`·`bindata`·`ole-clsid`·`cfb`·`package`)과 왕복 점검의 시간 초과·오류만 막는다** — 배치 경고
+    **block 은 내용 손실(`source`·`export`·`ir`·`record`·`bindata`·`ole-clsid`·`cfb`·`package`)과 왕복 점검의 시간 초과·오류만 막는다** — 배치 경고
     (`layout`)만 있거나 배치 점검만 끝내지 못했으면(`layoutUnknown`) 방을 만들고 경고를 응답·`welcome` 에 싣는다(내용은 그대로이고
     모양만 달라진다).
   - `off`: 점검하지 않는다. 점검 보조가 없는 서버도 점검하지 않고 `roundtrip` 을 싣지 않는다.
@@ -512,7 +512,9 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
     로 맨 앞에 든다. rhwp 의 정상 정규화(기본값을 쓰지 않음, 줄 배치 캐시, 미리보기, 한컴 이름공간 바꿈, 쓰는 문단이 없는 개요
     8~10 수준 등)는 허용 목록으로 뺀다 — 목록과 근거는 `source_check.rs` 머리, 잰 수는 `collab-stage9.md` P1. 개요 8~10 수준을
     쓰는 문단이 있으면 detail 에 "개요 번호 사라짐"이 보인다. 안내 문구는 나눈다: `source` 는 "rhwp 로 저장하면 편집하지 않아도
-    이 문서의 일부가 사라집니다(…)", 나머지 내용 손실은 지금처럼 "편집하면 사라질 수 있습니다".
+    이 문서의 일부가 사라집니다(…)", 나머지 내용 손실은 지금처럼 "편집하면 사라질 수 있습니다". 9단계 P2 의 `export`(첫 저장에서
+    rhwp 가 스스로 알린 잃음, 아래 `GET …/document`)도 같은 문장이다. 원본 대조는 XML 이 아닌 조각·스트림(그림 등)이 원본에는
+    내용이 있는데 저장본에서 비면 "…의 내용이 비었음"으로도 잡는다.
     - 견주지 못했으면 결과에 `sourceSkipped`: `"format"`(원본과 첫 저장의 형식이 다름 — HWP3·HWPML 은 HWP5 로 저장한다,
       안내하지 않음) · `"encrypted"`(원래 암호 문서 — 기준점이 rhwp 가 풀어 낸 저장본이다) · `"unreadable"`(원본 zip·CFB 를
       읽지 못함, `sourceReason`) · `"unsupported"`(원본 대조가 없는 빌드). 원본 CFB 가 엄격한 읽기로 열리지 않아 rhwp 처럼
@@ -550,6 +552,23 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
     내려받기를 `403 {error: "password-required"}` 로 거절한다 — 작성자가 건 보호를 내려받을 때라도 되살린다. `optional` 이면 암호
     없이도 내준다(암호 없는 파일). 원래 암호 문서가 아니었던 방은 암호를 주면 걸고, 안 주면 지금처럼 암호 없이 내준다.
   - `POST /rooms` 응답은 그런 방이면 `encryptedSource: true` 를 싣는다(업로드 페이지가 내려받기에 암호 칸을 보인다).
+- **내용 손실 보고(9단계 P2):** 정본은 이 파일과 사용자 저장본(`doc.*`)을 rhwp 의 보고 붙은 저장(`export*WithReport` — studio
+  의 명시 저장과 같은 길, 바이트는 결과 전송 형식과 같다)으로 쓴다. 보고는 성공한 저장이 산출물에 담지 못한 사용자 내용이다
+  (`binaryContentEmptied` — 그림 등을 읽지 못해 빈 내용으로 저장, `controlOmitted`, `metadataReduced`). rhwp 가 곁 자료로 왕복
+  보존하는 보고(표의 잠재 행 격자·글상자 텍스트 클립·정밀 문자 획·셀 테두리 그림 소유 — `metadataReduced`, 설명에 "rhwp 왕복
+  보존")는 잃음이 아니라 `known` 으로만 센다. 서버 설정 `COLLAB_CONTENT_LOSS`:
+  - `warn`(기본): 파일을 주고 응답 머리 `X-Collab-Content-Loss: <잃음 수>`(보고가 없는 빌드면 싣지 않음). 사용자 저장본은 쓰고
+    `meta.json` 의 `docLoss: {seq, count, losses, known}` 에 남긴다(잃음이 없으면 지운다).
+  - `block`: 잃음이 있으면 `422 {error: "content-loss", reason: "content-loss", contentLoss: {seq, count, losses, known}}` 로 내주지
+    않고, 사용자 저장본도 쓰지 않는다(옛 `doc.*`·`docSeq` 는 그대로, `docLoss` 에 그 seq 의 보고).
+  - 방을 열 때의 왕복 점검(§5)도 첫 저장의 보고를 `lost` 에 `{kind: "export", count, detail: rhwp 의 말}` 로 싣는다 — 원본에도 그림
+    조각이 없어 원본 대조로는 보이지 않는 것(목차에만 있는 그림)이 여기서 보인다. block 은 이것도 막는다.
+
+### `GET /rooms/{room}/document/content-loss` — 지금 저장하면 잃는 것 (9단계 P2)
+
+- 권한: 내려받기와 같다. 지금 정본을 저장할 때 rhwp 가 알리는 손실 보고 `{seq, count, losses: [{code, subject, path, reason,
+  resourceId?, text}], known}`(목록은 32개까지). 같은 seq 의 내려받기·사용자 저장본 보고가 있으면 다시 내보내지 않는다. 보고가
+  없는 빌드면 `501 {error: "no-report"}`.
 
 ### `POST /admin/disconnect` — 열린 연결 끊기 (9단계 P3, 서버끼리)
 

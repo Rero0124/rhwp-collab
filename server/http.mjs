@@ -61,7 +61,7 @@ const sendJson = (res, status, body, headers = {}) => {
 
 const sendError = (res, error, headers = {}) => {
   if (error instanceof AuthError) {
-    return sendJson(res, AUTH_STATUS[error.reason] ?? 401, { error: 'unauthorized', reason: error.reason }, { ...(error.reason === 'missing' ? { 'www-authenticate': 'Bearer' } : {}), ...headers });
+    return sendJson(res, AUTH_STATUS[error.reason] ?? 401, { error: 'unauthorized', reason: error.reason, ...(error.hint ? { hint: error.hint } : {}) }, { ...(error.reason === 'missing' ? { 'www-authenticate': 'Bearer' } : {}), ...headers });
   }
   if (error instanceof HttpError) return sendJson(res, error.status, { error: error.code, message: error.message, ...error.extra }, headers);
   return sendJson(res, 500, { error: 'internal', message: '서버 오류' }, headers);

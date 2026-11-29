@@ -97,6 +97,9 @@ node server/server.mjs
 - `url` 방식이면 연결 중 다시 묻기(`COLLAB_AUTH_RECHECK`)를 끌 수 없고, `COLLAB_ROUNDTRIP=block` 이면 그 점검을 할 수 있는
   빌드여야 합니다.
 - 권한(`scope`)도 역할(`roles`)도 없는 토큰은 들어오지 못합니다(개발 꼴에서는 편집 권한으로 봅니다).
+- 모든 방 토큰(`room` 이 `*`)은 방 만들기에만 받습니다(`COLLAB_WILDCARD_ROOM=create`). 방에 들어가거나 문서를 받을 토큰은
+  방마다(`room` 에 방 이름) 만듭니다. `any` 로 켜면 시작은 하되 경고 한 줄을 남깁니다(`hs256` 만 — `url` 방식은 바깥 시스템이
+  방마다 판단합니다).
 - 암호 문서·배포용 문서를 받거나(`COLLAB_ALLOW_ENCRYPTED`·`COLLAB_ALLOW_DISTRIBUTION`) 원래 암호 문서를 암호 없이 내려받게 하면
   (`COLLAB_ENCRYPTED_DOWNLOAD=optional`) 시작은 하되 경고 한 줄을 남깁니다. 저장소(`COLLAB_DATA_DIR`)를 쓰는데 보존 기한
   (`COLLAB_RETENTION_DAYS`)이 없을 때, 저장 알림 주소(`COLLAB_WEBHOOK_URL`)가 https 가 아닐 때, 로그에 식별자를 그대로 남길 때
@@ -207,7 +210,7 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | 변수 | 기본값 | 설명 |
 |---|---|---|
 | `PORT` | `8787` | 서버 포트. HTTP(S) 와 WebSocket 을 함께 받습니다 |
-| `COLLAB_PROFILE` | `development` | `production` 이면 운영 꼴: 인증·출처 목록이 없으면 시작하지 않고, 권한 없는 토큰을 거절하며, 초대 토큰을 만들지 않습니다(위 "실행 (배포)") |
+| `COLLAB_PROFILE` | `development` | `production` 이면 운영 꼴: 인증·출처 목록이 없으면 시작하지 않고, 권한 없는 토큰을 거절하며, 모든 방 토큰은 방 만들기에만 받고, 초대 토큰을 만들지 않습니다(위 "실행 (배포)") |
 | `HOST` | `127.0.0.1` | 서버가 받을 주소. 루프백이 아니면 `COLLAB_AUTH` 를 정해야 시작합니다 |
 | `COLLAB_AUTH` | 루프백이면 `none` | 접속 확인 방식: `hs256`(JWT 공유 비밀키), `url`(바깥 인증 서버), `none`(확인 안 함). 루프백이 아닌 주소에 `none` 을 주면 경고를 남기고 뜹니다 |
 | `COLLAB_AUTH_SECRET` | 없음 | `hs256` 비밀키(32바이트 이상). `COLLAB_AUTH_SECRET_FILE` 로 파일에서 읽을 수도 있습니다 |
@@ -220,6 +223,7 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_ADMIN_KEY` | 없음 | 관리 API(`POST /admin/disconnect` 등, 서버끼리)의 키(32바이트 이상, `COLLAB_AUTH_SECRET` 과 달라야 함). `COLLAB_ADMIN_KEY_FILE` 로 파일에서 읽을 수도 있습니다. 없으면 관리 API 를 받지 않습니다 |
 | `COLLAB_INVITE_TTL` | `24h` | 방을 만들 때 서버가 만드는 초대 링크의 수명(`hs256` 만). `30m`, `7d`, 초 단위 숫자 |
 | `COLLAB_INVITES` | 개발 꼴 `on`, 운영 꼴 `off` | 방을 만들 때 초대 토큰(권한별 링크)을 만들지. `off` 면 방 이름만 돌려줍니다 |
+| `COLLAB_WILDCARD_ROOM` | 개발 꼴 `any`, 운영 꼴 `create` | `hs256` 토큰의 `room` 이 `*`(모든 방)일 때. `create` 는 방 만들기에만 받고 방에 들어가기·문서 받기는 거절합니다(방마다 토큰을 만들라는 안내와 함께), `any` 는 모든 방에 받습니다. `url` 방식에는 쓰지 않습니다 |
 | `COLLAB_ROLE_MAP` | 없음 | 바깥 시스템의 역할 이름 → 권한 매핑표(JSON 파일, 예: `{"작성자":"edit","검토자":"comment","열람자":"view"}`). 표에 모르는 권한 이름이 있으면 시작하지 않습니다 |
 | `COLLAB_EMBED_ONLY` | 없음 | `1` 이면 부품 전용 모드: 편집기는 `COLLAB_EMBED_ORIGINS` 의 페이지 안(iframe)에서만 열리고, 업로드 페이지와 "공동편집 시작" 메뉴는 꺼집니다 |
 | `COLLAB_EMBED_ORIGINS` | 없음 | 편집기를 iframe 으로 넣을 수 있는 페이지 출처(쉼표로 구분, 예: `https://docs.example.com`). `self`(같은 출처만), `none`(어디에도 넣지 못함)도 됩니다. 주면 편집기·업로드 페이지에 `frame-ancestors` 로 실어 그 밖의 페이지가 넣는 것을 브라우저가 막습니다(부품 전용이 아니어도). 운영 꼴에서는 꼭 줍니다 |
@@ -283,7 +287,7 @@ location / {
 ### 다른 시스템에 붙이기
 
 - **토큰:** JWT HS256 을 쓰면 어느 언어의 라이브러리로도 토큰을 만들 수 있습니다. 클레임은 `sub`(사용자), `name`(보일 이름),
-  `room`(방 또는 `*`), `exp`(만료), `scope`(`view`·`form`·`comment`·`edit`·`create`, 공백으로 구분)입니다. 이미 로그인
+  `room`(방 또는 `*` — 운영 꼴에서 `*` 는 방 만들기 토큰에만), `exp`(만료), `scope`(`view`·`form`·`comment`·`edit`·`create`, 공백으로 구분)입니다. 이미 로그인
   세션이 있으면 `COLLAB_AUTH=url` 로 서버가 그 시스템에 토큰을 물어보게 할 수 있습니다.
 - **방 만들기:** `POST /rooms`(본문 = HWP/HWPX 파일, `create` 권한 토큰) → `{room, invite}`. 사용자에게
   `https://호스트/?collab#token=…&room=…` 링크를 줍니다.
@@ -426,6 +430,9 @@ GitHub Actions(`.github/workflows/ci.yml`)가 기본 가지(`collab/poc`)에 올
   (업스트림은 같은 id 를 다시 받은 새 메모가 다른 메모의 답글이 되어 저장됩니다 — 패치 0001, 업스트림 이슈 #9623). 메모 지우기가
   실패하면(덧말·하이퍼링크가 있는 문단 등) 문서를 바꾸지 않습니다(업스트림은 답글 관계를 먼저 지워 둡니다 — 패치 0001, 업스트림
   이슈 #9624).
+- 서버 저장 폴더(`COLLAB_DATA_DIR`)는 평문입니다. 방마다 올린 문서(`base.*`)·지금 문서(`doc.*`)·편집 기록(`log.jsonl`)이 암호화 없이
+  남고, 편집 기록에는 나중에 지운 글도 남습니다. 디스크 암호화와 보존 기한(`COLLAB_RETENTION_DAYS`)·방 지우기(`DELETE /rooms`,
+  `POST /admin/rooms/<방>/taken`)로 관리하세요. 서버가 저장할 때 암호화하는 기능은 없습니다.
 - 링크 하나로 받은 토큰은 갱신되지 않습니다. 만료되면(편집 중이어도 그 시각에) 링크를 다시 받아야 합니다.
 - 웹 브라우저에서만 동작합니다.
 - Firefox 의 한글 입력은 실제 입력기로 확인하지 못했습니다(시험 도구가 입력기 조합을 다루지 못합니다). 조합 중인 글자를

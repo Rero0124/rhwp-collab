@@ -1,6 +1,7 @@
 // 9단계 P4 브라우저 확인: 운영 꼴(COLLAB_PROFILE=production)로 띄운 서버를 사람이 쓰면 어떻게 되는가.
 //  ① 초대 토큰 끔(운영 꼴 기본): 업로드 페이지가 방을 만들고 "초대 토큰을 만들지 않습니다" 안내와 토큰 없는 편집기 링크 하나를
-//     보인다. 그 링크에 바깥 시스템이 권한 있는 토큰을 붙이면 들어가고, 권한(scope)도 역할도 없는 토큰이면 "권한이 없습니다"로 멈춘다
+//     보인다. 그 링크에 바깥 시스템이 권한 있는 토큰을 붙이면 들어가고, 권한(scope)도 역할도 없는 토큰이면 "권한이 없습니다"로 멈춘다.
+//     모든 방 토큰(room '*')은 편집 권한이 있어도 "이 방에 들어갈 수 없습니다"로 멈춘다(9단계 Q13 — 운영 꼴은 방 만들기에만)
 //  ② COLLAB_INVITES=on: 업로드 페이지가 권한별 링크 넷을 보이고, 보기 링크로 열면 읽기 전용으로 들어간다
 // 편집기 서버(PORT, 기본 8797)를 이 스크립트가 띄운다(빌드한 studio 를 같은 출처로 냄, 출처 목록 = 그 주소).
 //
@@ -97,7 +98,7 @@ try {
       Boolean(made.room) && made.noInvite && made.links.length === 1 && !made.links[0].url.includes('token=') && made.expires === '',
       `방 ${made.room.slice(0, 6)}…, 링크 ${made.links.length}, 안내 ${made.noInvite}`);
     // 바깥 시스템이 토큰을 붙인 링크
-    const withToken = (claims) => `${made.links[0].url}&token=${encodeURIComponent(auth.issue({ sub: claims.sub, name: claims.name, room: made.room, exp: now() + 600, ...(claims.scope ? { scope: claims.scope } : {}) }))}`;
+    const withToken = (claims) => `${made.links[0].url}&token=${encodeURIComponent(auth.issue({ sub: claims.sub, name: claims.name, room: claims.room ?? made.room, exp: now() + 600, ...(claims.scope ? { scope: claims.scope } : {}) }))}`;
     const E = await newPage();
     await openAs(E, withToken({ sub: 'u-edit', name: '편집', scope: 'edit' }), '편집');
     const readyE = await waitFor(async () => (await status(E))?.ready, 90_000);
@@ -109,6 +110,13 @@ try {
     const nText = await bannerText(N);
     record('①c 권한(scope)도 역할도 없는 토큰은 "이 링크에는 방에 들어갈 권한이 없습니다"로 멈춤(개발 꼴이면 편집으로 들어감)',
       Boolean(leftN) && nText.includes('권한이 없습니다') && log.some((l) => l.includes('unauthorized scope')), nText);
+    // 9단계 Q13: 모든 방 토큰(room '*')은 운영 꼴에서 방 만들기에만 — 편집 권한이 있어도 방에 들어가지 못한다
+    const W = await newPage();
+    await openAs(W, withToken({ sub: 'u-star', name: '모든방', scope: 'edit', room: '*' }), '모든방');
+    const leftW = await waitFor(async () => (await status(W))?.left, 60_000);
+    const wText = await bannerText(W);
+    record('①d 모든 방 토큰(room \'*\')은 편집 권한이 있어도 "이 링크로는 이 방에 들어갈 수 없습니다"로 멈춤(개발 꼴이면 들어감)',
+      Boolean(leftW) && wText.includes('이 방에 들어갈 수 없습니다') && log.some((l) => l.includes('unauthorized room') && l.includes('방마다 토큰')), wText);
     await srv.close();
     servers.pop();
   }

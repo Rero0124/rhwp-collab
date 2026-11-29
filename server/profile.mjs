@@ -11,12 +11,13 @@
 //     - url 확인인데 연결 중 다시 묻기를 껐다(COLLAB_AUTH_RECHECK=0)
 //     - COLLAB_ROUNDTRIP=block 인데 정본이 꺼졌거나, 빌드에 왕복 점검 보조가 없다
 //     - 끼워 쓰기 출처 목록(COLLAB_EMBED_ORIGINS — 편집기 HTML 의 frame-ancestors, 9단계 P7)이 없다. 넣지 않으면 none
-//   운영 꼴의 기본값: 초대 토큰 끔(COLLAB_INVITES, 켜려면 on)
+//   운영 꼴의 기본값: 초대 토큰 끔(COLLAB_INVITES, 켜려면 on), 모든 방 토큰(room: *)은 방 만들기에만(COLLAB_WILDCARD_ROOM=create
+//     — hs256 만, 9단계 Q13)
 //   운영 꼴에서도 경고만 하는 것(받아들인 위험): 암호 문서·배포용 문서 받기, 원래 암호 문서를 암호 없이 내려받기,
 //     url 확인 호출에 자기 증명(공유 비밀 머리·클라이언트 인증서) 없음, url 확인을 루프백이 아닌 http 로 부름(9단계 Q5), 저장소를 쓰는데
 //     보존 기한이 없음(COLLAB_RETENTION_DAYS — 9단계 P6, 방을 지우는 것은 바깥 시스템의 DELETE /rooms 에 맡긴다는 뜻),
 //     저장 알림 주소가 https 가 아님(COLLAB_WEBHOOK_URL — 9단계 Q1, 이 컴퓨터 안의 주소는 뺀다), 로그에 방 이름·sub·표시 이름을
-//     그대로 남김(COLLAB_LOG_IDS=plain — 9단계 Q8, 운영 꼴 기본은 hash)
+//     그대로 남김(COLLAB_LOG_IDS=plain — 9단계 Q8, 운영 꼴 기본은 hash), 모든 방 토큰으로 방에 들어감(COLLAB_WILDCARD_ROOM=any — 9단계 Q13)
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isLoopback } from './auth.mjs';
@@ -58,12 +59,15 @@ export function checkProfile({
   if (auth.mode === 'url' && auth.insecureUrl === true) risky.push('url 확인을 http 로 부름(토큰이 평문으로 감)');
   // 9단계 P6: 운영 꼴에서만 — 필수는 아니다(바깥 시스템이 DELETE /rooms 로 지울 수도 있다)
   const noRetention = stored && !(retentionDays > 0);
+  // 9단계 Q13: 모든 방 토큰(room: *)으로 방에 들어가고 문서를 받는다(hs256 만 — url 확인은 바깥 시스템이 방마다 판단)
+  const wildcardJoin = auth.mode === 'hs256' && auth.wildcardRoom === 'any';
   // 9단계 Q1: 알림은 서명했지만 본문(방·seq·sha256)이 그대로 보인다 — 운영 꼴에서만 알린다
   const plainWebhook = (() => { try { const u = new URL(webhookUrl); return u.protocol === 'http:' && !isLoopback(u.hostname.replace(/^\[|\]$/g, '')); } catch { return false; } })();
   if (profile === 'production') {
     if (plainWebhook) risky.push('저장 알림 주소가 https 가 아님(COLLAB_WEBHOOK_URL)');
     if (logIdsMode === 'plain') risky.push('로그에 방 이름·sub·표시 이름을 그대로 남김(COLLAB_LOG_IDS=plain)');
     if (noRetention) risky.push('보존 기한 없음(COLLAB_RETENTION_DAYS — 방 사본·편집 기록이 지울 때까지 남음)');
+    if (wildcardJoin) risky.push('모든 방 토큰(room: *)으로 방에 들어가고 문서를 받음(COLLAB_WILDCARD_ROOM=any)');
     if (!authOn) errors.push('인증이 꺼져 있다 — COLLAB_AUTH(hs256 | url)를 정한다');
     if (builtIn && auth.strict !== true) errors.push('권한도 역할도 없는 토큰을 edit 로 보는 확인 방식이다 — 직접 만든 hs256Auth·urlAuth 는 { strict: true } 로 만든다');
     if (!originsGiven) errors.push('COLLAB_ALLOWED_ORIGINS(편집기를 여는 페이지의 출처, 쉼표로 구분)가 없다');
@@ -77,6 +81,7 @@ export function checkProfile({
   if (!originsGiven) open.push('출처 목록 없음');
   if (embedOrigins.length === 0) open.push('끼워 쓰기 출처 목록 없음(어느 페이지나 편집기를 iframe 으로 넣을 수 있음)');
   if (authOn && typeof auth.issue === 'function' && invites === 'on') open.push('초대 토큰 켬');
+  if (wildcardJoin) open.push('모든 방 토큰(room: *)으로 입장');
   if (recheckOff) open.push('url 다시 묻기 꺼짐');
   if (roundtripBlockBroken) open.push('COLLAB_ROUNDTRIP=block 이지만 점검 보조 없음(점검 없이 방을 만듦)');
   open.push(...risky);

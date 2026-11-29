@@ -50,11 +50,21 @@ export const CLOCK_TOLERANCE_SEC = 30;
 export const MIN_SECRET_BYTES = 32;
 
 export class AuthError extends Error {
-  constructor(reason, message = reason) {
+  /** hint: 거절을 받은 쪽(바깥 시스템)이 고칠 길 — HTTP 거절 본문에 싣는다(9단계 Q13). 토큰·비밀은 넣지 않는다 */
+  constructor(reason, message = reason, { hint = null } = {}) {
     super(message);
     this.reason = UNAUTHORIZED_REASONS.includes(reason) ? reason : 'invalid';
+    if (hint) this.hint = hint;
   }
 }
+
+/**
+ * 9단계 Q13 모든 방 토큰(`room: "*"`)을 어디에 쓰나(COLLAB_WILDCARD_ROOM, hs256 만): `create` 는 방 만들기(방을 정하지 않는 확인 —
+ * POST /rooms)에만, `any` 는 방에 들어가기·방 문서 받기에도. 운영 꼴(strict) 기본은 create, 개발 꼴 기본은 any.
+ * url 확인은 서버가 방 이름을 바깥 시스템에 넘기고 바깥 시스템이 방마다 판단하므로 해당 없다.
+ */
+export const WILDCARD_ROOM_MODES = ['create', 'any'];
+export const WILDCARD_ROOM_HINT = '모든 방 토큰(room: *)은 방 만들기에만 쓴다 — 방에 들어가거나 문서를 받으려면 방마다 토큰(room: 방 이름)을 만든다(COLLAB_WILDCARD_ROOM)';
 
 /**
  * 6단계 S3 권한 매핑(COLLAB_ROLE_MAP): 바깥 시스템의 역할 이름 → 우리 권한 목록. 값은 공백 구분 문자열 또는 배열.
@@ -176,19 +186,28 @@ export function noneAuth() {
   return { mode: 'none', verify: async () => ({ sub: null, name: null, scope: ['edit', 'create'] }) };
 }
 
-/** HS256 공유 비밀키. `issue` 로 초대 토큰을 만들 수 있다. strict(9단계 P4): 권한·역할 없는 토큰은 아무 권한도 없음 */
-export function hs256Auth(secret, { tolerance = CLOCK_TOLERANCE_SEC, roleMap = null, strict = false } = {}) {
+/**
+ * HS256 공유 비밀키. `issue` 로 초대 토큰을 만들 수 있다. strict(9단계 P4): 권한·역할 없는 토큰은 아무 권한도 없음.
+ * wildcardRoom(9단계 Q13): 모든 방 토큰을 방을 정한 확인(hello·방 문서)에도 받는가 — 기본은 strict 면 create(받지 않음)
+ */
+export function hs256Auth(secret, { tolerance = CLOCK_TOLERANCE_SEC, roleMap = null, strict = false, wildcardRoom = strict ? 'create' : 'any' } = {}) {
   const key = Buffer.isBuffer(secret) ? secret : Buffer.from(String(secret ?? ''), 'utf8');
   if (key.length < MIN_SECRET_BYTES) throw new Error(`COLLAB_AUTH_SECRET 는 ${MIN_SECRET_BYTES}바이트 이상이어야 한다 (지금 ${key.length})`);
+  if (!WILDCARD_ROOM_MODES.includes(wildcardRoom)) throw new Error(`COLLAB_WILDCARD_ROOM 은 ${WILDCARD_ROOM_MODES.join(' | ')} 중 하나다 (지금 ${wildcardRoom})`);
   return {
     mode: 'hs256',
     roleMap,
     /** 9단계 P3: 연결을 끊는 시각 = exp + 이 값(확인이 통과하는 마지막 시각과 같게) */
     tolerance,
     strict,
+    wildcardRoom,
     verify: async (token, room) => {
       const claims = verifyHs256(token, key, { tolerance });
       if (!roomAllowed(claims.room, room)) throw new AuthError('room', '토큰의 방이 다르다');
+      // Q13: 방을 정한 확인(room 이 있음)에 모든 방 토큰 — create 면 거절(방 만들기는 room 이 null 이라 그대로)
+      if (claims.room === '*' && room !== null && room !== undefined && wildcardRoom === 'create') {
+        throw new AuthError('room', WILDCARD_ROOM_HINT, { hint: WILDCARD_ROOM_HINT });
+      }
       return normalizeUser(claims, roleMap, { strict });
     },
     /** 서명한 토큰을 만든다(초대 토큰·시험). */
@@ -308,6 +327,8 @@ export function isLoopback(host) {
 export function authFromEnv(env = process.env, { host = '127.0.0.1', warn = console.warn, profile = 'development' } = {}) {
   const mode = env.COLLAB_AUTH ?? '';
   const strict = profile === 'production';
+  const wildcardRoom = env.COLLAB_WILDCARD_ROOM || null;
+  if (wildcardRoom !== null && !WILDCARD_ROOM_MODES.includes(wildcardRoom)) throw new Error(`COLLAB_WILDCARD_ROOM 은 ${WILDCARD_ROOM_MODES.join(' | ')} 중 하나다 (지금 ${wildcardRoom})`);
   if (strict && (mode === '' || mode === 'none')) throw new Error('운영 꼴(COLLAB_PROFILE=production)에는 인증이 필요하다 — COLLAB_AUTH(hs256 | url)를 정한다');
   // 6단계 S3: 바깥 시스템의 역할 → 우리 권한 매핑표(JSON 파일). 표가 잘못되면 시작하지 않는다.
   const roleMap = env.COLLAB_ROLE_MAP ? loadRoleMap(env.COLLAB_ROLE_MAP) : null;
@@ -323,7 +344,8 @@ export function authFromEnv(env = process.env, { host = '127.0.0.1', warn = cons
     let secret = env.COLLAB_AUTH_SECRET;
     if (!secret && env.COLLAB_AUTH_SECRET_FILE) secret = readFileSync(env.COLLAB_AUTH_SECRET_FILE, 'utf8').replace(/\r?\n$/, '');
     if (!secret) throw new Error('COLLAB_AUTH=hs256 에는 COLLAB_AUTH_SECRET 또는 COLLAB_AUTH_SECRET_FILE 이 필요하다');
-    return hs256Auth(secret, { roleMap, strict });
+    // 9단계 Q13: 모든 방 토큰의 쓰임(없으면 꼴의 기본 — 운영 create, 개발 any)
+    return hs256Auth(secret, { roleMap, strict, ...(wildcardRoom ? { wildcardRoom } : {}) });
   }
   if (mode === 'url') {
     if (!env.COLLAB_AUTH_URL) throw new Error('COLLAB_AUTH=url 에는 COLLAB_AUTH_URL 이 필요하다');

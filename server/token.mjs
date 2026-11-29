@@ -10,7 +10,7 @@
 import { parseArgs } from 'node:util';
 import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
-import { MIN_SECRET_BYTES, SCOPES, parseDuration, signHs256 } from './auth.mjs';
+import { JOIN_SCOPES, MIN_SECRET_BYTES, SCOPES, parseDuration, signHs256 } from './auth.mjs';
 
 const usage = `쓰는 법:
   node server/token.mjs --new-secret
@@ -48,6 +48,11 @@ if (Buffer.byteLength(secret) < MIN_SECRET_BYTES) fail(`비밀키는 ${MIN_SECRE
 const scopes = values.scope ? values.scope.split(/\s+/).filter(Boolean) : ['edit'];
 const unknown = scopes.filter((s) => !SCOPES.includes(s));
 if (unknown.length) fail(`모르는 권한: ${unknown.join(', ')}`);
+
+// 9단계 Q13: 모든 방 토큰에 입장 권한 — 운영 꼴 서버(COLLAB_WILDCARD_ROOM=create)는 방에 들어가거나 문서를 받는 데 받지 않는다
+if (values.room === '*' && scopes.some((s) => JOIN_SCOPES.includes(s))) {
+  console.error(`token: 경고 — room '*' 에 입장 권한(${scopes.filter((s) => JOIN_SCOPES.includes(s)).join(' ')})을 줬다. 운영 꼴 서버는 모든 방 토큰을 방 만들기(create)에만 받는다 — 방에 들어갈 토큰은 --room <방 이름> 으로 만든다`);
+}
 
 const now = Math.floor(Date.now() / 1000);
 const claims = {

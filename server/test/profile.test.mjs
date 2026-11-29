@@ -124,11 +124,11 @@ test('운영 꼴: 권한·역할 없는 토큰은 hello·방 만들기에서 거
   assert.equal(res.status, 201);
   const made = await res.json();
   assert.equal(made.invite, undefined, '운영 꼴은 초대 토큰을 만들지 않음');
-  // hello: 권한 없는 토큰은 unauthorized scope
+  // hello: 권한 없는 토큰은 unauthorized scope(방 토큰으로 — 운영 꼴은 모든 방 토큰으로 들어가지 못한다, 9단계 Q13)
   const ws = new WebSocket(`ws://127.0.0.1:${server.port}/`);
   await new Promise((r) => ws.once('open', r));
   const msg = new Promise((r) => ws.once('message', (d) => r(JSON.parse(d.toString()))));
-  ws.send(JSON.stringify({ type: 'hello', room: made.room, clientId: 'x', name: 'x', engine: ENGINE_FINGERPRINT, token: tok() }));
+  ws.send(JSON.stringify({ type: 'hello', room: made.room, clientId: 'x', name: 'x', engine: ENGINE_FINGERPRINT, token: tok({ room: made.room }) }));
   assert.deepEqual(await msg, { type: 'unauthorized', reason: 'scope' });
   ws.close();
   // 끼운 검증 함수의 답도 같은 규칙(권한 없음 → 거절)

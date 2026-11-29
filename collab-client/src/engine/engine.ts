@@ -146,6 +146,8 @@ export interface EngineDoc {
   collabMemoTimeNow(): string;
   /** 구역의 문단 수(읽기 전용 조회 — 기록 훅에 걸리지 않는다). 구조 연산의 문단 수 변화 `pd` 를 잰다(R13). */
   getParagraphCount(section: number): number;
+  /** 9단계 Q10: 메모 목록(JSON, 읽기 전용 조회) — 메모 id 로 부르는 함수의 자리를 찾는다 */
+  getMemoList?(): string;
 }
 
 /** 캐럿(텍스트 좌표). 셀이면 `cell` 이 있다. */
@@ -488,9 +490,13 @@ export class CollabEngine {
     const createdSnapshot = this.ensureSnapshot(doc);
     let digestBefore: string | null = null;
     let measureBefore: string | null = null;
+    // 9단계 Q10: 메모 id 로 부르는 메모 함수(분류표 역할의 `memo` = id 인자 자리)는 인자에 자리가 없다 — 부르기 직전 문서에서
+    // 그 메모의 자리를 찾아 `meta.at = [구역, 문단]` 으로 담는다(보정이 인자처럼 옮긴다). 못 찾으면 담지 않는다(전처럼 넓게).
+    const memoRole = info.sync === 'op' ? (info.roles ?? []).find((r) => 'memo' in r) as { memo: number } | undefined : undefined;
+    let memoAt: [number, number] | null = null;
     // R13: 발자국이 있는 구조 연산은 그 구역의 문단 수 변화(pd)를 잰다.
-    const anchored = info.sync === 'op' && info.conc === 'structural' && info.section !== null && (info.roles ?? []).some((r) => r.kind === 'anchor');
-    const footSec = anchored ? (args[info.section as number] as number) : -1;
+    const anchored = info.sync === 'op' && info.conc === 'structural' && (info.section !== null || memoRole !== undefined) && (info.roles ?? []).some((r) => r.kind === 'anchor');
+    let footSec = anchored && info.section !== null ? (args[info.section] as number) : -1;
     let parasBefore: number | null = null;
     let ctx: { activeField?: unknown; clipboard?: unknown; memoTime?: string } | undefined;
     try {
@@ -504,7 +510,9 @@ export class CollabEngine {
       if (info.ctx?.includes('clipboard')) ctx = { ...ctx, clipboard: JSON.parse(doc.collabNormalizeClipboard()) };
       // 메모를 만드는 함수는 지금 시각을 메모에 박는다 — 시각 T 를 정해 이 호출 하나 동안 고정하고 같이 보낸다
       if (info.ctx?.includes('memoTime')) ctx = { ...ctx, memoTime: doc.collabMemoTimeNow() };
-      if (anchored && Number.isInteger(footSec)) parasBefore = doc.getParagraphCount(footSec);
+      if (memoRole) memoAt = this.memoPlace(doc, args[memoRole.memo]);
+      if (anchored && info.section === null) footSec = memoAt?.[0] ?? -1;
+      if (anchored && Number.isInteger(footSec) && footSec >= 0) parasBefore = doc.getParagraphCount(footSec);
     } catch (error) {
       if (createdSnapshot) this.dropSnapshotIfIdle(doc);
       throw error;
@@ -564,11 +572,23 @@ export class CollabEngine {
       // 8단계 E7: 배치 괄호(runInBatch) 안 기록 — 받는 쪽은 하나씩 적용하므로 번호 상태를 그때처럼 맞춘다
       if (this.batchDepth > 0) this.numberInBatch(doc, entry, this.batchNumbering);
       if (entry.kind === 'op' && parasBefore !== null) entry.meta = { ...(entry.meta ?? {}), pd: doc.getParagraphCount(footSec) - parasBefore };
+      if (entry.kind === 'op' && memoAt) entry.meta = { ...(entry.meta ?? {}), at: memoAt };
     }
 
     if (entry) this.push(entry);
     else if (createdSnapshot) this.dropSnapshotIfIdle(doc);
     return result;
+  }
+
+  /** 9단계 Q10: 메모 id → [구역, 문단](표 칸·글상자 안이면 그것을 품은 본문 문단). 찾지 못하면 null. */
+  private memoPlace(doc: EngineDoc, id: unknown): [number, number] | null {
+    if (typeof id !== 'number' || typeof doc.getMemoList !== 'function') return null;
+    try {
+      const memo = (JSON.parse(doc.getMemoList()) as { id?: unknown; sectionIndex?: unknown; paraIndex?: unknown }[]).find((m) => m.id === id);
+      return memo && Number.isInteger(memo.sectionIndex) && Number.isInteger(memo.paraIndex) ? [memo.sectionIndex as number, memo.paraIndex as number] : null;
+    } catch {
+      return null;
+    }
   }
 
   /**

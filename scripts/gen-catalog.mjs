@@ -169,7 +169,9 @@ function validateOverride(name, o, params) {
   // R13: 구조 연산은 발자국의 기준(anchor: 문단 인자, 표 구조 연산은 + control: 개체 인자)만 쓴다.
   if (o.roles && o.conc !== 'neutral' && !(o.conc !== 'text' && o.roles.every((r) => r.kind === 'anchor'))) fail(`${where}: roles 는 neutral 과 구조 연산의 anchor 에만 씁니다`);
   for (const r of o.roles ?? []) {
-    const idx = r.kind === 'range' ? [r.para, r.start, r.end] : [r.arg, ...(r.control === undefined ? [] : [r.control])];
+    // 9단계 Q10: `memo` 역할은 메모 id 인자 하나(자리는 기록 쪽이 meta.at 으로 담는다)
+    const idx = r.memo !== undefined ? [r.memo] : r.kind === 'range' ? [r.para, r.start, r.end] : [r.arg, ...(r.control === undefined ? [] : [r.control])];
+    if (r.memo !== undefined && (r.arg !== undefined || !['anchor', 'para'].includes(r.kind))) fail(`${where}: memo 역할은 anchor·para 에만, arg 없이`);
     if (!['para', 'range', 'anchor'].includes(r.kind)) fail(`${where}: role kind ${r.kind}`);
     for (const i of idx) if (!Number.isInteger(i) || i < 0 || i >= params.length) fail(`${where}: role 인자 위치 ${i} 가 범위 밖`);
   }

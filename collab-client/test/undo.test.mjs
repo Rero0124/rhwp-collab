@@ -6,7 +6,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadWasm, blankBytes, Client, Server, paragraphs } from './support/harness.mjs';
 import { bytesToBase64 } from '../src/engine/codec.ts';
-import { CollabUndo, UNDO_BLOCKED_NOTICE, REDO_BLOCKED_NOTICE, UNDO_DOCINFO_NOTICE, UNDO_DROPPED_NOTICE } from '../src/undo.ts';
+import { CollabUndo, UNDO_BLOCKED_NOTICE, REDO_BLOCKED_NOTICE, UNDO_DOCINFO_NOTICE, UNDO_DROPPED_NOTICE, UNDO_MEMO_NOTICE } from '../src/undo.ts';
 import { describeCollabUndo } from '../../upstream/rhwp/rhwp-studio/src/engine/collab-undo.ts';
 
 await loadWasm();
@@ -957,4 +957,130 @@ test('U3-b ⑥ 링크·메모 앵커를 걸친 삭제(조각): 앞 문단 Enter 
   converged(r);
   assert.deepEqual(paragraphs(r.a.doc), ['p', '0', 'p1', 'p2', 'p3', 'Bp4']);
   assert.equal(r.a.engine.recipeCount(), 0);
+});
+
+// ── 9단계 Q10: 남의 메모는 그 메모가 든 문단의 내 되돌리기만 막는다 ─────────────────────
+const memoJson = (author, text) => JSON.stringify({ author, text });
+const memoIds = (doc) => JSON.parse(doc.getMemoList()).map((m) => m.id);
+/** B 의 메모 일 하나 — insert(문단 p 에 새 메모), 나머지는 미리 단 메모(첫 메모)에 */
+function memoWork(r, kind, p) {
+  const id = memoIds(r.b.doc)[0];
+  if (kind === 'insert') r.b.doc.insertMemo(0, p, 0, 2, memoJson('B', '새 메모'));
+  else if (kind === 'reply') r.b.doc.insertMemoReply(id, memoJson('B', '답글'));
+  else if (kind === 'text') r.b.doc.setMemoText(id, '고친 메모');
+  else r.b.doc.removeMemo(id);
+}
+
+test('Q10 ① 남이 다른 문단에서 메모 넣기·답글·메모 글 고치기·메모 지우기를 해도 내 되돌리기는 되고 남의 메모 일은 그대로', () => {
+  for (const kind of ['insert', 'reply', 'text', 'remove']) {
+    const r = room();
+    if (kind !== 'insert') { r.b.doc.insertMemo(0, 2, 0, 2, memoJson('B', '처음 메모')); r.server.drain(r.all); }
+    r.a.history.execute(insertText(0, 2, 'AAA'));
+    r.server.drain(r.all);
+    memoWork(r, kind, 2);
+    r.server.drain(r.all);
+    const memos = r.b.doc.getMemoList();
+    assert.equal(r.a.history.undo(), 'ok', kind);
+    converged(r);
+    assert.deepEqual(paragraphs(r.a.doc).slice(0, 1), ['p0'], `${kind}: 내 글자만 빠짐`);
+    assert.equal(r.a.doc.getMemoList(), memos, `${kind}: 남의 메모 일은 그대로`);
+    assert.deepEqual(r.a.notices, [], kind);
+  }
+});
+
+test('Q10 ② 남이 내 문단에서 메모 일을 하면 막힘(메모·글 그대로), 기록에 메모 자리(meta.at)', () => {
+  for (const kind of ['insert', 'reply', 'text', 'remove']) {
+    const r = room();
+    if (kind !== 'insert') { r.b.doc.insertMemo(0, 0, 0, 2, memoJson('B', '처음 메모')); r.server.drain(r.all); }
+    r.a.history.execute(insertText(0, 2, 'AAA'));
+    r.server.drain(r.all);
+    memoWork(r, kind, 0);
+    r.server.drain(r.all);
+    const entry = r.server.log.at(-1).entries[0];
+    if (kind === 'insert') assert.deepEqual(entry.meta, { pd: 0 }, '앵커 인자 — 문단 수 변화만');
+    else assert.deepEqual(entry.meta.at, [0, 0], `${kind}: 메모 id 로 찾은 자리`);
+    const before = [paragraphs(r.a.doc), r.a.doc.getMemoList()];
+    assert.equal(r.a.history.undo(), UNDO_BLOCKED_NOTICE, kind);
+    converged(r);
+    assert.deepEqual([paragraphs(r.a.doc), r.a.doc.getMemoList()], before, `${kind}: 문서 그대로`);
+  }
+});
+
+test('Q10 ③ 왕복 중인 남의 글자 입력은 다른 문단의 메모 넣기로 취소되지 않는다(전에는 같은 구역 모든 편집과 충돌)', () => {
+  const r = room(5);
+  r.a.doc.insertMemo(0, 1, 0, 2, memoJson('A', '검토 메모'));
+  r.b.history.execute(insertText(3, 2, 'BBB'));
+  r.a.flush();
+  r.b.flush(); // A 의 메모 뒤로 보정된다(reject → 다시 보냄)
+  converged(r);
+  assert.equal(r.b.dropped, 0, 'B 의 입력이 살아 있다');
+  assert.deepEqual(paragraphs(r.a.doc).slice(3, 4), ['p3BBB']);
+  assert.equal(memoIds(r.a.doc).length, 1);
+  // 같은 문단이면 여전히 충돌(메모 자리의 글자 좌표가 갈린다)
+  const s = room(5);
+  s.a.doc.insertMemo(0, 3, 0, 2, memoJson('A', '같은 문단'));
+  s.b.history.execute(insertText(3, 2, 'BBB'));
+  s.a.flush();
+  s.b.flush();
+  converged(s);
+  assert.equal(s.b.dropped, 1, '같은 문단은 충돌로 버린다');
+});
+
+test('9단계 범위 안 메모: 범위 복원 뒤 범위 안 메모가 바뀌었으면 범위로 되살리지 않는다 — 남의 기록이 있으면 막음(메모 안내), 없으면 업스트림 복원, 정본 거절 0', () => {
+  const J = (t) => memoJson('A', t);
+  // ① 표 만들기 뒤 내 메모가 범위 안에 + 남의 다른 문단 입력 → 막힘(메모 안내), 문서 그대로
+  let r = rangeRoom(6);
+  r.a.history.execute(makeTable(2));
+  r.server.drain(r.all);
+  r.a.doc.insertMemo(0, 2, 0, 2, J('범위 안 메모'));
+  r.server.drain(r.all);
+  r.b.history.execute(insertText(0, 0, 'B'));
+  r.server.drain(r.all);
+  const before = [paragraphs(r.a.doc), r.a.doc.getMemoList()];
+  assert.equal(r.a.history.undo(), UNDO_MEMO_NOTICE);
+  converged(r);
+  assert.deepEqual([paragraphs(r.a.doc), r.a.doc.getMemoList()], before);
+  assert.equal(r.server.rangeRejects, 0, '정본이 거절할 범위 표시를 보내지 않는다');
+  // ② 같은데 남의 기록이 없으면 업스트림 복원(문서 전체) — 표가 빠지고 메모도 명령 전처럼 없다
+  r = rangeRoom(6);
+  r.a.history.execute(makeTable(2));
+  r.server.drain(r.all);
+  r.a.doc.insertMemo(0, 2, 0, 2, J('범위 안 메모'));
+  r.server.drain(r.all);
+  assert.equal(r.a.history.undo(), 'ok');
+  converged(r);
+  assert.deepEqual(tableParas(r.b.doc), []);
+  assert.equal(r.server.rangeRejects, 0);
+  // ③ 메모를 걸쳐 지운 선택 삭제 → 범위가 아니다. 업스트림 조각 복원(U1 길 — 조각 문단이 옮겨지지 않았으므로 막지 않음)의
+  // 결과 전송에도 범위 표시를 달지 않는다(메모 필드가 돌아오면 정본이 다시 쓴 꼬리가 달라진다). 메모가 돌아오고 남의 입력 유지
+  r = rangeRoom(6);
+  r.a.doc.insertMemo(0, 2, 0, 2, J('지울 메모'));
+  r.server.drain(r.all);
+  r.a.history.hook.settled();
+  r.a.history.execute(fragmentDelete(1, 1, 3, 1));
+  r.server.drain(r.all);
+  r.b.history.execute(insertText(0, 0, 'B'));
+  r.server.drain(r.all);
+  assert.equal(r.a.history.undo(), 'ok');
+  converged(r);
+  assert.equal(r.server.rangeRejects, 0, '거짓 범위 표시 없음');
+  assert.equal(lastEntry(r).kind, 'state');
+  assert.equal(lastEntry(r).range, undefined, '범위 표시 없이');
+  assert.deepEqual(paragraphs(r.a.doc).slice(0, 4), ['Bp0', 'p1', 'p2', 'p3']);
+  assert.equal(memoIds(r.a.doc).length, 1, '메모가 돌아온다');
+  // ④ 메모가 범위 밖이면 그대로 범위 복원(남의 입력 유지)
+  r = rangeRoom(6);
+  r.a.doc.insertMemo(0, 5, 0, 2, J('밖 메모'));
+  r.server.drain(r.all);
+  r.a.history.hook.settled();
+  r.a.history.execute(fragmentDelete(1, 1, 3, 1));
+  r.server.drain(r.all);
+  r.b.history.execute(insertText(0, 0, 'B'));
+  r.server.drain(r.all);
+  assert.equal(r.a.history.undo(), 'ok');
+  converged(r);
+  assert.ok(lastEntry(r).range, '범위 표시');
+  assert.deepEqual(paragraphs(r.a.doc).slice(0, 4), ['Bp0', 'p1', 'p2', 'p3']);
+  assert.equal(memoIds(r.a.doc).length, 1);
+  assert.equal(r.server.rangeRejects, 0);
 });

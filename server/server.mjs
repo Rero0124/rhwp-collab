@@ -983,9 +983,18 @@ export function startServer({
 
   /**
    * 9단계 P6 보존 기한: 저장소의 방 중 메모리에 없고(열린 연결·정본 워커가 없다) 마지막 활동(meta.lastActive, 없으면 savedAt)이
-   * retentionDays 전인 것을 지운다. → 지운 방 이름들
+   * retentionDays 전인 것을 지운다. → 지운 방 이름들. 훑기는 한 번에 하나씩 돈다(앞 훑기가 끝난 뒤 다음) — 뜰 때의 훑기는 listen
+   * 뒤에서 돌고(방이 많아도 시작을 늦추지 않는다), 그동안 지우는 방은 없는 방으로 본다(deleting). 부른 쪽은 앞 훑기까지 끝난
+   * 뒤에 답을 받는다(9단계 Q9 첫 CI 실행: 뜰 때의 훑기와 시험이 부른 훑기가 겹쳐, 뒤의 것이 지우는 중인 방을 건너뛰고 먼저
+   * 끝났다).
    */
-  const sweepRetention = async () => {
+  let sweeping = Promise.resolve([]);
+  const sweepRetention = () => {
+    const next = sweeping.catch(() => []).then(() => sweepRetentionOnce());
+    sweeping = next;
+    return next;
+  };
+  const sweepRetentionOnce = async () => {
     if (!store || retentionDays === null || closed || typeof store.rooms !== 'function' || typeof store.remove !== 'function') return [];
     const cutoff = Date.now() - retentionDays * 86_400_000;
     const removed = [];

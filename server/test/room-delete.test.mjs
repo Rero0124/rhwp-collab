@@ -25,6 +25,7 @@ const BASE = (() => { const d = new wasm.HwpDocument(RAW); const b = Buffer.from
 const ADMIN = randomBytes(32).toString('base64url');
 const auth = hs256Auth(randomBytes(32).toString('base64url'));
 const now = () => Math.floor(Date.now() / 1000);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const createToken = () => auth.issue({ sub: 'maker', room: '*', scope: 'create', exp: now() + 600 });
 
 const dirs = [];
@@ -201,10 +202,19 @@ test('보존 기한: 메모리에 없고 마지막 활동이 기한 전인 방�
   const old = new Date(Date.now() - 40 * 86_400_000).toISOString();
   setLast(rooms[0].room, old);
   setLast(rooms[1].room, old);
-  // 다시 띄우면 뜰 때 한 번 훑는다 — 그 전에 [1] 을 연 채로 둔다(훑기는 ready 뒤에 돈다)
-  server = await serve({ auth, store, retentionDays: 30 });
+  // 다시 띄우면 뜰 때 한 번 훑는다(listen 뒤에서). 지우기를 느리게 한 저장소로 — 뜰 때의 훑기가 아직 지우는 중에 시험이
+  // 부른 훑기가 겹치게(9단계 Q9 첫 CI 실행의 실패: 뒤의 훑기가 지우는 중인 방을 건너뛰고 먼저 끝났다). 훑기는 한 번에 하나씩
+  // 돌고 부른 쪽은 앞 훑기까지 끝난 뒤에 답을 받는다
+  // 첫 지우기(뜰 때의 훑기가 맨 먼저 지우는 방 — 디렉터리 차례는 OS 마다 다르다)만 늦춘다
+  let removes = 0;
+  let removing;
+  const firstRemoving = new Promise((r) => { removing = r; });
+  const slow = Object.assign(Object.create(Object.getPrototypeOf(store)), store, {
+    remove: async (room) => { if (removes++ === 0) { removing(); await sleep(400); } return store.remove(room); },
+  });
+  server = await serve({ auth, store: slow, retentionDays: 30 });
   try {
-    // 뜰 때의 훑기가 끝나기를 기다린 셈으로 한 번 더 부른다(같은 결과)
+    await firstRemoving; // 뜰 때의 훑기가 첫 방을 지우는 중에
     await server.sweepRetention();
     assert.ok(!existsSync(store.dir(rooms[0].room)), '오래 빈 방은 지웠다');
     assert.ok(existsSync(store.dir(rooms[2].room)), '최근 방은 그대로');

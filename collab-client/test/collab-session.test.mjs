@@ -477,6 +477,36 @@ test('9단계 P5 1009: 서버가 메시지 상한으로 끊으면 같은 묶음�
   s.dispose();
 });
 
+test('9단계 Q3 메모 시각: 서버가 시각을 바꾼 확정(replaced)을 받으면 내 메모의 시각이 서버 값이 되고 문서가 받는 쪽과 같다', async () => {
+  const { s, net, h } = await joined({ base: stateWith('메모를 달 문단') });
+  const json = JSON.stringify({ author: 'A', text: '내 메모' });
+  s.engine.intercept('insertMemo', [0, 0, 0, 3, json], () => h.doc.insertMemo(0, 0, 0, 3, json), h.doc);
+  await settle();
+  const [sent] = net.sentOf('ops');
+  const mine = sent.entries[0];
+  assert.equal(mine.m, 'insertMemo');
+  assert.equal(typeof mine.ctx?.memoTime, 'string', '보낸 쪽이 정한 시각을 싣는다');
+  const localDate = JSON.parse(h.doc.getMemoList())[0].date;
+  // 서버: 2020-02-02 02:02:02 UTC 로 바꿔 replaced 확정
+  const serverTicks = (116_444_736_000_000_000n + BigInt(Date.UTC(2020, 1, 2, 2, 2, 2)) * 10_000n).toString();
+  const confirmed = [{ ...mine, ctx: { ...mine.ctx, memoTime: serverTicks } }];
+  await net.deliver({ type: 'ops', seq: 1, clientId: 'A', entries: confirmed, batchId: sent.batchId, replaced: true });
+  const memos = JSON.parse(h.doc.getMemoList());
+  assert.equal(memos.length, 1, '메모 하나(겹쳐 넣지 않음)');
+  assert.ok(memos[0].date.startsWith('2020-02-0'), `내 메모 시각이 서버 값으로 (${localDate} → ${memos[0].date})`);
+  assert.notEqual(memos[0].date, localDate);
+  assert.equal(s.status().replacedAcks, 1);
+  assert.equal(s.status().pending, 0);
+  // 받는 쪽: 기준점 + 서버 기록
+  const other = new wasm.HwpDocument(gunzipSync(Buffer.from(stateWith('메모를 달 문단'), 'base64')));
+  other.collabSetMemoTime(serverTicks);
+  other.insertMemo(0, 0, 0, 3, json);
+  other.collabSetMemoTime('');
+  assert.equal(h.doc.collabDigest(), other.collabDigest(), '보낸 쪽 = 받는 쪽');
+  other.free();
+  s.dispose();
+});
+
 test('첫 참여자: 빈 방(base null)이면 지금 문서를 base 로 올리고 같은 바이트로 다시 연다 / 암호 문서는 허용될 때만', async () => {
   const clock = new FakeClock();
   const net = new FakeNet();

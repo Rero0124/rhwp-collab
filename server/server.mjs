@@ -158,6 +158,24 @@ function memoAuthorViolation(entries, name) {
   return null;
 }
 
+/** FILETIME(1601-01-01 UTC 부터 100ns 틱)의 유닉스 기점 — 업스트림 `model/memo_time.rs` 와 같은 값 */
+const UNIX_EPOCH_TICKS = 116_444_736_000_000_000n;
+/** 9단계 Q3: ms 시각 → 메모 시각(FILETIME 틱, 10진 문자열 — `ctx.memoTime` 의 꼴) */
+export const memoTimeOf = (ms) => (UNIX_EPOCH_TICKS + BigInt(Math.floor(ms)) * 10_000n).toString();
+/**
+ * 9단계 Q3: 메모를 만드는 op(분류표 ctx 에 memoTime)의 시각은 서버가 정한다 — 클라이언트가 보낸 값은 쓰지 않고 `ticks` 로
+ * 바꾼다. 바꾼 op 가 있으면 changed(그 묶음은 replaced 로 기록·방송해 보낸 쪽이 서버 값을 받게 한다).
+ */
+function stampMemoTimes(entries, ticks) {
+  let changed = false;
+  const out = entries.map((e) => {
+    if (e?.kind !== 'op' || !CATALOG[e.m]?.ctx?.includes('memoTime')) return e;
+    changed = true;
+    return { ...e, ctx: { ...(e.ctx && typeof e.ctx === 'object' ? e.ctx : {}), memoTime: ticks } };
+  });
+  return { entries: out, changed };
+}
+
 /**
  * 5단계 입장 이름: hello 때 한 번 정한다(토큰의 name, 없으면 hello 의 이름). rhwp 가 메모 작성자를 저장할 때 쓰는 규칙
  * (`sanitize_author`: 앞뒤 공백 자르기 → `/`·`\`·`;`·제어 문자(Cc) 빼기, 64 UTF-16 단위가 넘으면 실패)과 같게 다듬고
@@ -238,6 +256,8 @@ export function startServer({
   embedOrigins = process.env.COLLAB_EMBED_ORIGINS ? process.env.COLLAB_EMBED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean) : [],
   /** 9단계 P5: 연결·재동기화 한도, 서버 핑, 웹소켓 경로(server/limits.mjs LIMIT_DEFAULTS). 준 키만 기본값을 덮는다 */
   limits = limitsFromEnv(process.env),
+  /** 9단계 Q3: 메모 시각에 쓰는 서버 시계(ms). 시험이 바꿔 끼운다 */
+  memoClock = () => Date.now(),
 } = {}) {
   const lim = checkLimits(limits);
   if (store && !canonical) throw new Error('영속 저장(store)에는 정본(canonical)이 필요하다');
@@ -683,6 +703,10 @@ export function startServer({
     // 4단계 U3: state 항목은 형식 필드(kind·data·range)만 남긴다. 정본이 없으면 범위 표시를 확인할 수 없으므로 뗀다 — 받는
     // 쪽은 보통 state 로 다룬다(안전 쪽).
     msg = { ...msg, entries: msg.entries.map((e) => (e?.kind === 'state' ? stateFields(e, Boolean(room.canonical)) : e)) };
+    // 9단계 Q3: 메모를 만드는 op 의 시각은 서버가 정한다(정본 적용·기록 전에). 바꾼 묶음은 replaced 로 기록·방송한다 — 보낸
+    // 쪽은 확정(ack)에서 서버 값으로 되감아 얹는다. replaced 는 서버만 붙인다(보낸 값은 버린다).
+    const stamped = stampMemoTimes(msg.entries, memoTimeOf(memoClock()));
+    msg = { ...msg, entries: stamped.entries, replaced: stamped.changed };
     if (!room.canonical) return commitOps(ws, room, msg, null);
     // P5: 정본 처리를 기다리는 이 연결의 묶음 수. 정상 클라이언트는 확정을 받은 뒤 다음 묶음을 보낸다 — 넘기면 닫는다.
     if ((ws.queuedBatches ?? 0) >= MAX_QUEUED_BATCHES) {

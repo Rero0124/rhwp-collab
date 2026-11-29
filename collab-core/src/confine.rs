@@ -70,7 +70,8 @@ pub fn check(before: &Document, after: &Document, kinds: Kinds) -> Result<(), St
         is_hwp3_variant: hwp3_a,
         is_hwpx_variant: hwpx_a,
         provenance: _,
-        memo_parents: memo_parents_a,
+        // 답글 관계는 아래에서 저장되는 관계(live_links)로 견준다
+        memo_parents: _,
     } = before;
     let b = after;
     if format!("{header_a:?}") != format!("{:?}", b.header) {
@@ -82,7 +83,10 @@ pub fn check(before: &Document, after: &Document, kinds: Kinds) -> Result<(), St
     if *hwp3_a != b.is_hwp3_variant || *hwpx_a != b.is_hwpx_variant {
         return Err("파일 형식 표지가 다름".into());
     }
-    if !kinds.comment && memo_parents_a != &b.memo_parents {
+    // 9단계(Q10 에서 찾음): 저장되는 관계(댓글·부모가 모두 있는 것 — 업스트림 `live_links`)로 견준다. 업스트림은 글을 지워
+    // 메모가 사라져도 모델에 답글 관계를 남기고 다시 읽은 문서에는 그 관계가 없어, 날 값끼리 견주면 정본의 스냅샷(관계가 남음)과
+    // 적재한 결과 전송(다시 읽음)이 그것만으로 달라 정상 결과를 거절했다. undo_restore 의 범위 확인과 같은 기준이다.
+    if !kinds.comment && crate::model::memo_extended::live_links(before) != crate::model::memo_extended::live_links(b) {
         return Err("메모 답글 관계가 다름".into());
     }
     if props_digest(props_a) != props_digest(&b.doc_properties) {

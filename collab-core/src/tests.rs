@@ -946,6 +946,60 @@ fn confined_state_transfer_of_memo_and_field_value_passes() {
 }
 
 #[test]
+fn confined_check_ignores_reply_links_of_memos_deleted_with_their_text() {
+    // 9단계(Q10 에서 f6 이 찾음): 업스트림은 글을 지워 메모·답글이 사라져도 모델에 답글 관계(memo_parents)를 남기고, 다시 읽은
+    // 문서에는 그 관계가 없다. 그것만 다른 두 문서를 날 값으로 견주면 "메모 답글 관계가 다름"이 된다. 범위 확인(undo_restore)과
+    // 같은 기준 — 저장되는 관계(live_links) — 으로 견준다. 지금 판정 길(아래 둘)은 양쪽이 같은 계보라 이 차이가 생기지 않지만,
+    // 기준을 저장되는 관계로 맞춰 둔다.
+    let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);
+    let mut c = CollabCore::new(DocumentCore::from_bytes(&state_doc(false)).unwrap());
+    let end = c.document.sections[0].paragraphs[0].text.chars().count();
+    c.split_paragraph_native(0, 0, end, None).unwrap();
+    c.insert_text_native(0, 1, 0, "지울 글").unwrap();
+    c.insert_memo_json_native(0, 1, 0, 2, &m("부모")).unwrap();
+    let id = serde_json::from_str::<Value>(&c.get_memo_list_json()).unwrap()[0]["id"].as_u64().unwrap() as u32;
+    c.insert_memo_reply_json_native(id, &m("답글")).unwrap();
+    let len = c.document.sections[0].paragraphs[1].text.chars().count();
+    c.delete_text_native(0, 1, 0, len).unwrap();
+    assert!(!c.document.memo_parents.is_empty(), "시험의 전제: 모델에 지운 메모의 답글 관계가 남는다(업스트림 동작)");
+    assert!(crate::model::memo_extended::live_links(&c.document).is_empty(), "저장되는 관계는 없다");
+    // 판정 기준: 남은 관계만 다른 두 문서는 같다(날 값으로 견주면 form 이 거절했다)
+    let mut cleared = c.document.clone();
+    cleared.memo_parents.clear();
+    let form = crate::collab::confine::Kinds { form: true, comment: false };
+    assert_eq!(crate::collab::confine::check(&c.document, &cleared, form), Ok(()));
+    // 지금 길에서는 양쪽이 같은 계보다 — 결과 전송을 적재하면 스냅샷도 내보내 다시 읽고, op 는 같은 모델에 적용한다. 그 두 길도
+    // 통과하는지 본다. 정본은 그 모델 그대로(스냅샷에 관계가 남음), 사본은 같은 문서를 다시 읽어 고친 결과 전송
+    let raw = super::unpack_state(&c.export_state().unwrap()).unwrap().into_owned();
+    let judge = |kind: &str, edit: &dyn Fn(&mut CollabCore)| -> Value {
+        let mut canon = CollabCore::new(DocumentCore::from_bytes(&raw).unwrap());
+        canon.document.memo_parents = c.document.memo_parents.clone();
+        let snap = canon.snapshot_save();
+        let mut client = CollabCore::new(DocumentCore::from_bytes(&raw).unwrap());
+        edit(&mut client);
+        canon.load_state(&client.export_state().unwrap()).unwrap();
+        canon.check_confined(snap, kind).unwrap()
+    };
+    let field = |c: &mut CollabCore| {
+        let id = field_id_in(&c.document.sections[0].paragraphs);
+        c.set_field_value_by_id(id, "홍길동").unwrap();
+    };
+    let v = judge("form", &field);
+    assert!(passes(&v), "form 누름틀 값(남은 관계만 다름): {v}");
+    let v = judge("comment", &|c: &mut CollabCore| { c.insert_memo_at(0, 0, 0, 2, "C", "새 메모").unwrap(); });
+    assert!(passes(&v), "comment 메모 넣기: {v}");
+    // 살아 있는 관계가 바뀌면 form 은 여전히 거절한다
+    let mut live = CollabCore::new(DocumentCore::from_bytes(&state_doc(false)).unwrap());
+    live.insert_memo_json_native(0, 0, 0, 2, &m("부모")).unwrap();
+    let id = serde_json::from_str::<Value>(&live.get_memo_list_json()).unwrap()[0]["id"].as_u64().unwrap() as u32;
+    live.insert_memo_reply_json_native(id, &m("답글")).unwrap();
+    let before = live.document.clone();
+    let mut after = before.clone();
+    after.memo_parents.clear();
+    assert_eq!(crate::collab::confine::check(&before, &after, crate::collab::confine::Kinds { form: true, comment: false }), Err("메모 답글 관계가 다름".into()));
+}
+
+#[test]
 fn confined_state_rejects_forged_streams_in_a_memo_document() {
     // 부속 스트림 비교는 파생 스트림 하나만 뺀다 — 스크립트 스트림을 state 바이트로 끼워 넣는 우회는 막는다
     let raw = state_doc(true);

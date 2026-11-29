@@ -120,15 +120,17 @@ index a11a5300..d39661e5 100644
                  let doc_hwp3_layout = self.document.layout_profile().hwp3_layout();
                  crate::renderer::composer::recalculate_section_vpos(
 diff --git a/src/document_core/mod.rs b/src/document_core/mod.rs
-index d47217e2..f6f03075 100644
+index d47217e2..47797585 100644
 --- a/src/document_core/mod.rs
 +++ b/src/document_core/mod.rs
-@@ -37,6 +37,8 @@ pub use host_font_environment::{
+@@ -37,6 +37,10 @@ pub use host_font_environment::{
      DeclaredFontFallbackRequest, ObservedFontFallback, ObservedFontSource,
  };
  mod commands;
 +// cc-rhwp 다운스트림 패치(0001): 공동편집 정본이 받은 결과를 다시 쓸 때(6단계 S1) 참조 없는 BinData 를 버린다 — 보이기만 바꾼다.
 +pub(crate) use commands::bin_data_prune::prune_unreferenced_bin_data;
++// cc-rhwp 패치(0001): 공동편집 결과 다시 쓰기(S1)가 정본에 이미 있는 BinData 항목은 남기고 새로 온 것만 거른다
++pub(crate) use commands::bin_data_prune::prune_unreferenced_bin_data_except;
  pub use commands::paragraph_block::{
      FillTemplateRequest, FillTemplateResult, ImportParagraphBlockLimits,
      ImportParagraphBlockPreview, ImportParagraphBlockRequest, ImportParagraphBlockResult,

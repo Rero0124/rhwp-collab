@@ -30,7 +30,7 @@ import { WebSocketServer } from 'ws';
 import http from 'node:http';
 import https from 'node:https';
 import { readFileSync } from 'node:fs';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { gzipSync, gunzipSync } from 'node:zlib';
 import { LocalDocStore, formatOf } from './doc-store.mjs';
@@ -38,6 +38,7 @@ import { Canonical, DEFAULT_PKG } from './canonical.mjs';
 import { AuthError, JOIN_SCOPES, adminKeyFromEnv, adminKeyMatches, authFromEnv, editPermission, noneAuth, normalizeUser, parseDuration } from './auth.mjs';
 import { createHttpHandler, HttpError } from './http.mjs';
 import { PROFILES, checkProfile } from './profile.mjs';
+import { createWebhook, webhookFromEnv } from './webhook.mjs';
 import {
   CLOSE_HELLO_TIMEOUT, CLOSE_LIMITED, CONNECTION_RETRY_MS, ConcurrentCount, KeyedRate, MAX_CURSOR_BYTES, MAX_PRE_HELLO_BYTES,
   MAX_QUEUED_BATCHES, RateWindow, checkLimits, clientAddress, cursorFields, limitsFromEnv, wsPathMatches,
@@ -303,6 +304,11 @@ export function startServer({
   adminKey = adminKeyFromEnv(process.env),
   /** 9단계 P3: 다시 묻는 확인 방식(url, 또는 recheck: true 인 끼운 함수)이면 연결 중에도 이 주기(초)마다 다시 묻는다. 0 이면 끔 */
   authRecheckSec = parseDuration(process.env.COLLAB_AUTH_RECHECK, 300),
+  /**
+   * 9단계 Q1: 저장 알림(웹훅) {url, secret, timeoutMs?, backoffMs?, fetchFn?} | null. 주지 않으면 COLLAB_WEBHOOK_URL·
+   * COLLAB_WEBHOOK_SECRET(_FILE)에서(server/webhook.mjs). 없으면 알리지 않는다
+   */
+  webhook = undefined,
 } = {}) {
   const lim = checkLimits(limits);
   if (store && !canonical) throw new Error('영속 저장(store)에는 정본(canonical)이 필요하다');
@@ -310,6 +316,8 @@ export function startServer({
   if (!auth || typeof auth.verify !== 'function') throw new Error('auth 에는 verify(token, room) 가 있어야 한다');
   const authOn = auth.mode !== 'none';
   if (typeof adminKey === 'string') adminKey = Buffer.from(adminKey, 'utf8');
+  if (webhook === undefined) webhook = webhookFromEnv(process.env, { adminKey });
+  if (webhook && !(typeof webhook.url === 'string' && webhook.secret)) throw new Error('webhook 에는 url 과 secret 이 있어야 한다');
   if (!(Number.isFinite(authRecheckSec) && authRecheckSec >= 0)) throw new Error(`COLLAB_AUTH_RECHECK 는 0 이상의 기간이다 (지금 ${authRecheckSec})`);
   if (embedOnly) {
     if (embedOrigins.length === 0) throw new Error('COLLAB_EMBED_ONLY=1 에는 COLLAB_EMBED_ORIGINS(허용할 부모 페이지 출처, 쉼표로 구분)가 필요하다');
@@ -335,7 +343,7 @@ export function startServer({
   /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
   const strictScope = production || auth.strict === true;
   {
-    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays });
+    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null });
     if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
     if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
     else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);
@@ -420,6 +428,39 @@ export function startServer({
     log(`[${room.name}] 방 생성${canonical ? ' (정본)' : ''}${store ? ' (저장)' : ''}`);
     if (store) enqueue(room, () => restoreRoom(room));
     return room;
+  };
+
+  /** 9단계 Q1: 저장 알림 — 보내기는 방의 처리 사슬 밖에서(막혀도 편집·저장은 기다리지 않는다) */
+  const notifier = webhook ? createWebhook({ ...webhook, log: (m) => log(m) }) : null;
+  if (notifier) log(`저장 알림(웹훅) 켬: ${new URL(webhook.url).origin}`);
+  const SAVE_REASON = { 잠잠함: 'idle', '마지막 참여자 나감': 'empty', '서버 종료': 'shutdown', 요청: 'request' };
+
+  /**
+   * 9단계 Q1: 그 seq 의 문서 파일 정보 {seq, sha256, format, bytes, contentLoss} — 방에 남긴 것(같은 seq), 아니면 저장소의
+   * 사용자 저장본(docSeq 가 같으면). 없으면 null
+   */
+  const docInfo = async (room) => {
+    if (room.lastDoc?.seq === room.seq) return room.lastDoc;
+    if (store && typeof store.readDoc === 'function' && room.docSeq === room.seq) {
+      const d = await store.readDoc(room.name).catch(() => null);
+      if (d && d.seq === room.seq) return keepDoc(room, d.data, d.docLoss?.seq === room.seq ? d.docLoss.count : 0);
+    }
+    return null;
+  };
+  /** 방의 지금 seq 문서 바이트를 기억한다(알림의 sha256 — 내려받기가 같은 바이트를 준다) */
+  const keepDoc = (room, raw, contentLoss) => {
+    room.lastDoc = { seq: room.seq, sha256: createHash('sha256').update(raw).digest('hex'), format: formatOf(raw), bytes: raw.length, ...(Number.isInteger(contentLoss) ? { contentLoss } : {}) };
+    return room.lastDoc;
+  };
+  /** 9단계 Q1: 알림 하나 — reason: idle·empty·shutdown·request·generation·deleted. 문서 내용은 싣지 않는다 */
+  const notifyDoc = (room, reason, doc, extra = {}) => {
+    if (!notifier) return;
+    const id = notifier.send({
+      type: 'document', reason, room: room.name, seq: room.seq, generation: room.generation, at: new Date().toISOString(),
+      ...(doc ? { sha256: doc.sha256, format: doc.format, bytes: doc.bytes, ...(Number.isInteger(doc.contentLoss) ? { contentLoss: doc.contentLoss } : {}) } : {}),
+      ...extra,
+    });
+    log(`[${room.name}] 저장 알림 ${reason} seq ${room.seq} (${id})`);
   };
 
   /** 9단계 P6: 지우는 중인 방 — 그동안 저장소에 있어도 없는 방으로 본다 */
@@ -757,7 +798,17 @@ export function startServer({
    * 남기고(warn), block 이면 잃음이 있는 저장본은 쓰지 않는다(옛 doc.* 는 그대로, meta.docLoss 에 그 seq 의 보고).
    */
   const saveDoc = async (room, why) => {
-    if (!store || !room.canonical || room.base === null || room.broken || room.docSeq === room.seq || room.docLossSeq === room.seq) return;
+    // 9단계 Q1: 저장소가 없어도 알림을 켰으면 내보내 알린다(파일은 쓰지 않는다)
+    if ((!store && !notifier) || !room.canonical || room.base === null || room.broken) return;
+    const reason = SAVE_REASON[why] ?? 'request';
+    if (room.docSeq === room.seq || room.docLossSeq === room.seq) {
+      // 이 seq 는 이미 저장(또는 block 으로 거름)했다 — 모두 나감·서버 종료는 그래도 알린다(받아 갈 때다)
+      if (reason === 'empty' || reason === 'shutdown') {
+        const doc = await docInfo(room);
+        notifyDoc(room, reason, doc, doc ? {} : room.docLossSeq === room.seq ? { contentLoss: room.contentLoss?.count ?? 0, blocked: true } : {});
+      }
+      return;
+    }
     clearTimeout(room.docTimer);
     room.docTimer = null;
     const ex = await room.canonical.export({ report: true });
@@ -765,14 +816,18 @@ export function startServer({
     const loss = keepContentLoss(room, ex.report);
     if (loss?.count && contentLossMode === 'block') {
       room.docLossSeq = room.seq;
-      await store.setDocLoss(room.name, { seq: room.seq, ...loss });
+      if (store) await store.setDocLoss(room.name, { seq: room.seq, ...loss });
       log(`[${room.name}] 저장본 쓰지 않음 seq ${room.seq} (${why}): rhwp 가 저장하며 ${loss.count}건을 잃는다고 알림(COLLAB_CONTENT_LOSS=block)`);
+      // 받아 갈 수 없는 판이다 — 알리되 sha256 없이(내려받기는 422)
+      notifyDoc(room, reason, null, { contentLoss: loss.count, blocked: true });
       return;
     }
     const raw = gunzipSync(Buffer.from(ex.data, 'base64'));
-    await store.saveDoc(room.name, { seq: room.seq, data: raw, loss: loss?.count ? loss : null });
+    if (store) await store.saveDoc(room.name, { seq: room.seq, data: raw, loss: loss?.count ? loss : null });
     room.docSeq = room.seq;
-    log(`[${room.name}] 저장본 seq ${room.seq} (${why}, ${raw.length}B)${loss?.count ? ` — 경고: rhwp 가 저장하며 ${loss.count}건을 잃음` : ''}`);
+    const doc = keepDoc(room, raw, loss ? loss.count : undefined);
+    if (store) log(`[${room.name}] 저장본 seq ${room.seq} (${why}, ${raw.length}B)${loss?.count ? ` — 경고: rhwp 가 저장하며 ${loss.count}건을 잃음` : ''}`);
+    notifyDoc(room, reason, doc);
   };
 
   /** 9단계 P2: 내보내기의 손실 보고를 방에 남긴다(GET …/document/content-loss 가 같은 seq 면 다시 내보내지 않는다) */
@@ -784,7 +839,7 @@ export function startServer({
 
   /** 편집 뒤 5초 잠잠하면 저장본을 쓴다. */
   const scheduleDocSave = (room) => {
-    if (!store || closed) return;
+    if ((!store && !notifier) || closed) return;
     clearTimeout(room.docTimer);
     room.docTimer = setTimeout(() => enqueue(room, () => saveDoc(room, '잠잠함')), docSaveIdleMs);
     room.docTimer.unref?.();
@@ -809,6 +864,8 @@ export function startServer({
     room.canonDigests.clear();
     keepCanonDigest(room, room.seq, reread.digest);
     log(`[${room.name}] 세대 전환 → ${generation} (${why}): 기준점 seq ${room.seq}, 정본 다시 읽음 ${reread.digest.slice(0, 12)}`);
+    // 9단계 Q1: 세대를 넘겼다 — 이 seq 의 파일(사용자 저장본이 덮으면 그것, 아니면 새 기준점 바이트)
+    notifyDoc(room, 'generation', (await docInfo(room)) ?? keepDoc(room, raw, room.contentLoss?.seq === room.seq ? room.contentLoss.count : undefined));
   };
 
   /** 9단계 P6: 마지막 활동 시각을 저장소 meta 에(보존 기한의 기준) — 방을 내릴 때·서버를 닫을 때 */
@@ -848,6 +905,8 @@ export function startServer({
       const stored = store && typeof store.remove === 'function' ? await store.remove(name) : false;
       if (!room && !stored) return null;
       log(`[${name}] 방 지움(${why}): 연결 ${disconnected} 끊음${stored ? ', 저장 폴더 지움' : ''}`);
+      // 9단계 Q1: 지웠다 — 더는 받아 갈 수 없다(sha256 없이)
+      notifyDoc(room ?? { name, seq: null, generation: null }, 'deleted', null);
       return { deleted: true, disconnected };
     } finally {
       deleting.delete(name);
@@ -1442,6 +1501,15 @@ export function startServer({
         out = { raw: Buffer.from(ex.data, 'base64'), seq: room.seq, format: ex.format, encrypted: true, ...(loss ? { contentLoss: loss.count } : {}) };
         return;
       }
+      // 9단계 Q1: 사용자 저장본이 지금 seq 를 덮으면 그 바이트를 준다 — 저장 알림의 sha256 과 같은 파일(정본을 다시 읽은 뒤
+      // 내보내면 바이트가 달라질 수 있다)
+      if (store && typeof store.readDoc === 'function' && room.docSeq === room.seq) {
+        const d = await store.readDoc(room.name).catch(() => null);
+        if (d && d.seq === room.seq) {
+          out = { raw: d.data, seq: room.seq, contentLoss: d.docLoss?.seq === room.seq ? d.docLoss.count : 0 };
+          return;
+        }
+      }
       const ex = await room.canonical.export({ report: true });
       if (!ex.ok) { out = new HttpError(500, 'export-failed', `내보내지 못했다: ${ex.reason}`); return; }
       const loss = lossOut(ex.report);
@@ -1594,6 +1662,8 @@ export function startServer({
     disconnect: ({ room = null, sub = null } = {}, reason = 'revoked') => disconnectWhere({ room, sub }, reason),
     /** 9단계 P6: 방을 지운다(관리 API 와 같음) → {deleted, disconnected} | {changed} | null */
     deleteRoom: (name, { expectSeq } = {}) => deleteRoom(name, '직접 부름', { expectSeq }),
+    /** 9단계 Q1 시험용: 보내는 중·다시 보낼 알림이 모두 끝날 때까지 */
+    webhookIdle: () => notifier?.idle() ?? Promise.resolve(),
     /** 9단계 P6: 보존 기한을 지금 훑는다 → 지운 방 이름들 */
     sweepRetention: () => sweepRetention(),
     ready,
@@ -1605,6 +1675,8 @@ export function startServer({
       clearInterval(retentionTimer);
       if (store) await Promise.all([...rooms.values()].map((room) => enqueue(room, async () => { await saveDoc(room, '서버 종료'); await touchRoom(room); })));
       for (const room of rooms.values()) { clearTimeout(room.docTimer); clearTimeout(room.generationTimer); await room.canonical?.terminate(); }
+      // 9단계 Q1: 다시 보내기는 멈추고 지금 보내는 것만 기다린다
+      await notifier?.close();
       await Promise.all([...roundtripCheckers].map((c) => c.terminate()));
       await new Promise((resolve) => wss.close(() => resolve()));
       if (httpServer.listening) {

@@ -32,6 +32,7 @@ import path from 'node:path';
  * @property {(room: string, b: { baseSeq: number, data: Buffer, engine: string, generation: number }) => Promise<Meta>} setBase
  * @property {(room: string, d: { seq: number, data: Buffer, loss?: object|null }) => Promise<Meta>} saveDoc
  * @property {(room: string, docLoss: object) => Promise<Meta>} setDocLoss
+ * @property {(room: string) => Promise<{seq: number, data: Buffer, docLoss?: object}|null>} [readDoc] 9단계 Q1 사용자 저장본 읽기
  * @property {(room: string) => Promise<boolean>} [remove] 9단계 P6 방 지우기
  * @property {(room: string) => Promise<Meta>} [touch] 9단계 P6 마지막 활동 시각
  * @property {() => Promise<string[]>} [rooms] 저장된 방 이름들(보존 기한이 훑는다)
@@ -180,6 +181,17 @@ export class LocalDocStore {
     const meta = { ...prev, docSeq: seq, docFormat, ...(loss ? { docLoss: { seq, ...loss } } : {}), savedAt: new Date().toISOString() };
     await writeAtomic(path.join(dir, 'meta.json'), JSON.stringify(meta, null, 1));
     return meta;
+  }
+
+  /** 9단계 Q1: 사용자 저장본 → {seq, data, docLoss?} | null(없으면) — 내려받기가 저장 알림과 같은 바이트를 준다 */
+  async readDoc(room) {
+    let meta;
+    try { meta = await this.readMeta(room); } catch { return null; }
+    if (!meta.docFormat || !Number.isInteger(meta.docSeq)) return null;
+    try {
+      const data = await fs.readFile(path.join(this.dir(room), `doc.${meta.docFormat}`));
+      return { seq: meta.docSeq, data, ...(meta.docLoss ? { docLoss: meta.docLoss } : {}) };
+    } catch { return null; }
   }
 
   /** 9단계 P6: 방 폴더(기준점·기록·저장본·meta)를 통째로 지운다 → 지웠으면 true, 없었으면 false */

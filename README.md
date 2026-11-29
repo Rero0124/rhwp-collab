@@ -97,7 +97,8 @@ node server/server.mjs
 - 권한(`scope`)도 역할(`roles`)도 없는 토큰은 들어오지 못합니다(개발 꼴에서는 편집 권한으로 봅니다).
 - 암호 문서·배포용 문서를 받거나(`COLLAB_ALLOW_ENCRYPTED`·`COLLAB_ALLOW_DISTRIBUTION`) 원래 암호 문서를 암호 없이 내려받게 하면
   (`COLLAB_ENCRYPTED_DOWNLOAD=optional`) 시작은 하되 경고 한 줄을 남깁니다. 저장소(`COLLAB_DATA_DIR`)를 쓰는데 보존 기한
-  (`COLLAB_RETENTION_DAYS`)이 없을 때도 그렇습니다(방을 지우는 것을 바깥 시스템의 `DELETE /rooms` 에 맡긴다면 그대로 둡니다).
+  (`COLLAB_RETENTION_DAYS`)이 없을 때, 저장 알림 주소(`COLLAB_WEBHOOK_URL`)가 https 가 아닐 때도 그렇습니다(방을 지우는 것을
+  바깥 시스템의 `DELETE /rooms` 에 맡긴다면 보존 기한은 그대로 둡니다).
 - 초대 토큰(업로드 페이지·"공동편집 시작…"이 보여 주는 권한별 링크)은 기본으로 만들지 않습니다. 위처럼 업로드 페이지로 링크를
   나눠 준다면 `COLLAB_INVITES=on` 을 줍니다. 토큰을 바깥 시스템이 발급하면 주지 않습니다.
 
@@ -218,6 +219,8 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_ROUNDTRIP_TIMEOUT_MS` | `15000` | 왕복 점검 시간 상한(ms). 점검은 따로 둔 작업자에서 돌고, 넘으면 "점검 못 함(시간 초과)"으로 둡니다 |
 | `COLLAB_ROUNDTRIP_LAYOUT` | `on` | 왕복 점검 다음에 배치(쪽 수·문단·개체 위치)도 같은지 봅니다. 같은 시간 상한 안에서 돌고, 시간이 모자라면 배치만 "점검 못 함"으로 둡니다. `off` 는 배치를 보지 않습니다 |
 | `COLLAB_RANGE_CHECK` | `live` | 되돌리기 등이 보낸 "이 범위만 바꿈" 표시를 서버가 확인하는 방식. `live` 는 결과를 읽기 전에 지금 문서에서 비교 기준을 만들어 큰 문서에서 빠르고, `reload` 는 예전 방식(기준을 다시 읽어 만듦)입니다. 판정은 같습니다. 문제가 보일 때 `reload` 로 되돌리세요 |
+| `COLLAB_WEBHOOK_URL` | 없음 | 저장 알림 주소. 서버가 문서를 저장할 때(편집 뒤 잠잠함, 모두 나감, 세대 넘김, 방 지움) 방·seq·sha256·형식·잃음 수를 JSON 으로 POST 합니다(문서 내용은 싣지 않음). 받는 쪽은 그 뒤 `GET /rooms/<방>/document` 로 받습니다. 실패하면 몇 번 다시 보내고 로그만 남기며, 편집과 저장은 기다리지 않습니다 |
+| `COLLAB_WEBHOOK_SECRET` | 없음 | 저장 알림 서명 비밀(32바이트 이상, 관리 키·`COLLAB_AUTH_SECRET` 과 달라야 함). `COLLAB_WEBHOOK_SECRET_FILE` 로 파일에서 읽을 수도 있습니다. 알림에 `X-Collab-Signature: sha256=<HMAC("<X-Collab-Timestamp>.<본문>")>` 를 답니다. 주소를 주면 반드시 있어야 합니다 |
 | `COLLAB_RETENTION_DAYS` | 없음 | 보존 기한(일). 저장소의 방이 이만큼 비어 있으면(열린 편집이 없고 마지막 활동이 그 전) 문서 사본과 편집 기록을 폴더째 지웁니다. 서버가 뜰 때와 하루에 한 번 봅니다. 없으면 지우지 않습니다 |
 | `COLLAB_CONTENT_LOSS` | `warn` | 서버가 문서를 저장할 때(내려받기, 서버에 남기는 사용자 저장본) rhwp 가 "이 저장에서 일부를 담지 못했다"(그림을 읽지 못해 빈 내용으로 저장 등)고 알리면 어떻게 할지. `warn` 은 파일을 주고 응답 머리 `X-Collab-Content-Loss` 와 `GET /rooms/{room}/document/content-loss` 로 알리고, `block` 은 내주지도 저장하지도 않습니다 |
 | `COLLAB_ALLOW_DISTRIBUTION` | 없음 | `1` 이면 배포용 문서(복사·인쇄 제한)로도 방을 엽니다. rhwp 는 저장할 때 이 제한을 풀어 일반 문서로 쓰므로, 방의 문서와 내려받은 파일에는 제한이 없습니다(기본은 거절) |
@@ -278,6 +281,8 @@ location / {
 - **권한 거두기:** 열린 편집도 토큰의 `exp` 에 끝나고, `url` 방식은 연결 중에도 `COLLAB_AUTH_RECHECK` 마다 다시 묻습니다.
   곧바로 끊으려면 서버끼리 `POST /admin/disconnect`(`Authorization: Bearer <COLLAB_ADMIN_KEY>`, 본문 `{"room": …}` 또는
   `{"sub": …}`)를 부릅니다. 그 사람은 "접속 권한이 거두어져 공동편집을 마쳤습니다" 안내를 봅니다(규약 §5).
+- **저장 알림:** `COLLAB_WEBHOOK_URL` 을 주면 서버가 문서를 저장할 때마다 알립니다(위 표). 알림의 `sha256` 은 그 seq 에서
+  `GET /rooms/<방>/document` 가 주는 파일의 것입니다. 받아 간 뒤 `POST /admin/rooms/<방>/taken` 으로 지우게 할 수 있습니다.
 - **방 지우기:** 서버에 남은 문서 사본과 편집 기록은 서버끼리 `DELETE /rooms/<방>`(관리 키만 — 사용자 토큰으로는 지울 수 없음)
   으로 지웁니다. 바깥 시스템이 문서를 받아 갔다면 `POST /admin/rooms/<방>/taken`(본문 `{"seq": 받은 파일의 X-Collab-Seq}`)을
   부르면, 그 뒤로 편집이 없을 때만 지웁니다(있으면 409). 열린 편집은 "방이 없습니다. 공동편집이 끝나 방이 정리되었거나…"

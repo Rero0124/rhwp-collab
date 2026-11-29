@@ -566,6 +566,10 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   - 방을 열 때의 왕복 점검(§5)도 첫 저장의 보고를 `lost` 에 `{kind: "export", count, detail: rhwp 의 말}` 로 싣는다 — 원본에도 그림
     조각이 없어 원본 대조로는 보이지 않는 것(목차에만 있는 그림)이 여기서 보인다. block 은 이것도 막는다.
 
+- **저장본을 준다(9단계 Q1):** 사용자 저장본(`doc.*`)이 지금 seq 를 덮으면 정본을 다시 내보내지 않고 그 바이트를 준다 — 저장 알림의
+  `sha256` 과 같은 파일이다(정본은 세대를 넘기거나 방을 다시 열면 내보낸 바이트를 다시 읽는다 — 다시 읽기는 항등이 아니라, 같은
+  seq 라도 새로 내보낸 바이트는 다를 수 있다). 암호를 걸어 내려받기는 늘 새로 내보낸다.
+
 ### `GET /rooms/{room}/document/content-loss` — 지금 저장하면 잃는 것 (9단계 P2)
 
 - 권한: 내려받기와 같다. 지금 정본을 저장할 때 rhwp 가 알리는 손실 보고 `{seq, count, losses: [{code, subject, path, reason,
@@ -606,6 +610,28 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   않는다). 그 방의 지금 seq 와 같으면(그 뒤로 편집이 없으면) 위와 같이 지우고 `200 {room, seq, deleted: true, disconnected}`.
   다르면 지우지 않고 `409 {error: "changed", seq: 지금 seq}`. 확인과 지우기는 방의 처리 사슬 안에서 함께 한다(사이에 편집이
   끼지 않는다). 메모리에 없는 방은 저장소에서 열어 seq 를 본다.
+
+### 저장 알림 (9단계 Q1, 서버 → 바깥 시스템)
+
+- 서버 설정 `COLLAB_WEBHOOK_URL`(http(s))과 `COLLAB_WEBHOOK_SECRET`(또는 `_FILE`, 32바이트 이상 — 관리 키·JWT 서명 키와 달라야
+  시작한다)을 주면, 방의 문서를 저장할 때 그 주소로 JSON 을 `POST` 한다. **문서 내용은 싣지 않는다.**
+  `{type: "document", id, reason, room, seq, generation, at, sha256?, format?, bytes?, contentLoss?, blocked?}`
+  - `reason`: `idle`(편집 뒤 잠잠함 — `COLLAB_DOC_SAVE_IDLE_MS`), `empty`(모두 나감 — 그 seq 를 이미 저장했어도 알린다, 받아 갈
+    때다), `generation`(빈 방의 세대 넘김), `deleted`(방을 지움 — `sha256` 없음), `shutdown`(서버를 닫음), `request`(서버를 직접
+    띄운 쪽이 `saveDoc` 을 부름).
+  - `sha256`·`format`·`bytes`: 그 seq 의 파일(`GET …/document` 가 같은 seq 에서 주는 바이트 — 위 "저장본을 준다"). `contentLoss` 는
+    9단계 P2 의 잃음 수(보고가 있는 빌드). `COLLAB_CONTENT_LOSS=block` 이라 그 판을 내주지 않으면 `blocked: true` 에 `sha256` 없음.
+  - 받는 쪽은 `GET /rooms/{room}/document` 로 받고 `X-Collab-Seq` 를 알림의 `seq` 와 견준다. 더 크면 그 뒤 편집이 있었고 새 알림이
+    따른다. 알림은 다시 보내기 때문에 차례가 바뀌어 올 수 있다 — `seq` 로 차례를 정하고 `id` 로 겹친 것을 거른다.
+  - 저장소(`COLLAB_DATA_DIR`)가 없어도 `idle`·`empty` 는 알린다(파일을 쓰지 않고 내보내 `sha256` 만 잰다). `generation` 은 저장소가
+    있을 때만이다.
+- **서명:** 머리 `X-Collab-Timestamp: <유닉스 초>`, `X-Collab-Signature: sha256=<hex HMAC-SHA256(웹훅 비밀, "<timestamp>.<본문>")>`,
+  `X-Collab-Delivery: <id>`. 받는 쪽은 같은 계산으로 시간이 드러나지 않게 견주고, timestamp 가 오래된(예: 5분) 알림은 버린다.
+- **보내기:** 2xx 면 끝. 아니면(3xx 는 따라가지 않는다, 시간 초과 5초·연결 실패 포함) 1초·5초·25초 뒤 같은 `id` 로 다시 보낸다
+  (서명은 그때 시각으로). 그래도 안 되면 로그만 남긴다. 보내기는 방의 처리 사슬 밖에서 돌아 편집·저장은 알림을 기다리지 않는다.
+  서버를 닫을 때는 다시 보내기를 멈추고 보내는 중인 것만 기다린다.
+- 운영 꼴에서 주소가 https 가 아니면(이 컴퓨터 안의 주소는 빼고) 시작할 때 경고한다. seq 가 바뀔 때까지 기다리는 `HEAD` 는 두지
+  않았다(`collab-stage9.md` Q1).
 
 ### 보존 기한 (9단계 P6, `COLLAB_RETENTION_DAYS`)
 

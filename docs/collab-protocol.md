@@ -693,6 +693,20 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   운영 꼴에서도 막지 않고 "경고(운영 꼴): 위험을 받아들인 설정" 한 줄로 알린다. 개발 꼴(기본)은 지금
   동작 그대로이고, 열린 설정이면 시작할 때 경고 한 줄을 남긴다. 관리 키는 어느 꼴에서도 필수가 아니다 — 없으면 "관리 API
   꺼짐"을 남기고 관리 API 를 받지 않는다.
+- **끼워 쓰기와 CSP(9단계 P7):** 끼워 쓰기 출처 목록(`COLLAB_EMBED_ORIGINS` — 출처, `self`, `none`)을 주면 부품 전용 모드가
+  아니어도 편집기 HTML 과 업로드 페이지에 `Content-Security-Policy: frame-ancestors <목록>` 을 싣는다. 업스트림 embed 통로는 처음
+  붙은 부모의 출처에 묶을 뿐이므로, 다른 페이지가 편집기를 넣어 사용자를 속이는 것을 막는 것은 이것 하나다. 운영 꼴에서는 반드시
+  받는다. `COLLAB_CSP=recommended` 면 편집기 HTML 에 빌드한 편집기가 쓰는 것만 허용하는 정책을 더한다: `default-src 'self'`,
+  스크립트는 같은 출처 파일과 WASM 실행(`'wasm-unsafe-eval'`)만(인라인 없음), 스타일은 같은 출처·인라인 속성, 글꼴·연결은 같은
+  출처(공동편집 웹소켓 포함)와 외부 웹폰트(`https://cdn.jsdelivr.net`), 그림·글꼴 바이트의 `blob:`·`data:`, 작업자·인쇄 iframe 은
+  같은 출처·`blob:`, `object-src 'none'`, `base-uri 'none'`, `form-action 'none'`(`server/csp.mjs` 의 `RECOMMENDED_CSP`). 이
+  정책으로 공동편집에 들어가 편집·찾기를 하는 동안 브라우저의 CSP 위반이 없음을 시험으로 본다. AI 도우미를 쓰거나 다른 주소에서
+  글꼴을 받는다면 그 주소를 더한 정책 문자열을 `COLLAB_CSP` 로 준다. 업로드 페이지는 그 페이지의 인라인 스크립트·스타일 해시로
+  만든 정책을 받는다. 정책 문자열에 `frame-ancestors` 를 직접 쓰면 서버가 시작하지 않는다(목록으로만 정한다).
+- **편집기 빌드 손잡이(9단계 P7, 0002):** `CC_RHWP_NO_FORM_ACTIONS=1` 로 빌드하면 문서 양식 단추의 명령 실행이 처음부터 꺼지고,
+  호스트 API `rhwpStudio.forms.setActionsEnabled(true)` 는 `FORM_ACTION_DISABLED_BY_BUILD` 로 던진다. `CC_RHWP_NO_BROWSER_STORAGE=1`
+  로 빌드하면 studio 가 IndexedDB(되살리기 초안·문서 이력·최근 문서·AI 키)를 열지 않고, 그 기능은 IndexedDB 를 쓸 수 없는 창과 같이
+  탭 메모리로만 동작한다.
 - 열린 연결도 토큰의 `exp` 에 끝나고, url 확인은 연결 중에도 다시 묻는다(§2.4, 9단계 P3). 토큰 수명이 열린 편집의 수명이다.
   곧바로 끝내야 하면 관리 API(§5 `POST /admin/disconnect`)를 부른다.
 - 관리 키(`COLLAB_ADMIN_KEY`)는 32바이트 이상이고 JWT 서명 키와 달라야 한다(서버가 시작하지 않는다). 저장소 밖에 두고 서버끼리만
@@ -711,7 +725,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 ## 7. 부품 전용 모드 (6단계 S3)
 
 바깥 시스템의 페이지가 iframe 으로 편집기를 넣어 쓰는 배포에서, 편집기 주소를 직접 열거나 링크를 복사해 단독으로 쓰는 것을
-막는다. 서버 설정 `COLLAB_EMBED_ONLY=1` + `COLLAB_EMBED_ORIGINS=https://host.example[,…]`(부모 페이지 출처).
+막는다. 서버 설정 `COLLAB_EMBED_ONLY=1` + `COLLAB_EMBED_ORIGINS=https://host.example[,…]`(부모 페이지 출처 — 이 모드에서는
+`self`·`none` 을 받지 않는다). 부품 전용이 아니어도 `COLLAB_EMBED_ORIGINS` 는 `frame-ancestors` 가 된다(§6).
 
 - **iframe 밖에서 열기 거절:** 편집기 HTML 에 `Content-Security-Policy: frame-ancestors <허용 출처>` 를 붙인다 — 브라우저가 허용
   출처의 iframe 에서만 띄운다. 최상위 탐색(`Sec-Fetch-Dest: document`)이면 편집기 대신 "이 편집기는 연결된 시스템 안에서만 열 수

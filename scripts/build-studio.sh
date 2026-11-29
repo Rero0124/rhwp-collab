@@ -4,7 +4,8 @@
 # 산출물: target/studio (STUDIO_OUT_DIR 로 바꿀 수 있다). 서버에 COLLAB_STATIC_DIR 로 주면 서버가 같은 출처로
 # 내준다 — https://호스트/ 가 편집기, wss://호스트/ 가 공동편집 서버.
 # 플러그인은 vite alias(0002 패치)로 collab-client/src/plugin.ts 를 묶는다. dev 서버(npx vite)는 개발용으로 그대로 둔다.
-# rhwp-studio 의 빌드 옵션 환경 변수(RHWP_WITHOUT_AI, RHWP_WITHOUT_HWPCTRL, RHWP_DISABLE_EXTERNAL_WEBFONTS)는 그대로
+# rhwp-studio 의 빌드 옵션 환경 변수(RHWP_WITHOUT_AI, RHWP_WITHOUT_HWPCTRL, RHWP_DISABLE_EXTERNAL_WEBFONTS)와 cc-rhwp 손잡이
+# (9단계 P7 — CC_RHWP_NO_FORM_ACTIONS=1: 양식 단추 명령 실행 끄기, CC_RHWP_NO_BROWSER_STORAGE=1: IndexedDB 저장소 끄기)는 그대로
 # 넘어간다.
 set -euo pipefail
 

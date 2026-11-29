@@ -88,7 +88,7 @@ try {
   // ── ① 운영 꼴, 초대 토큰 끔 ──
   {
     const log = [];
-    const srv = startServer({ port: PORT, host: '127.0.0.1', log: (m) => log.push(m), profile: 'production', auth, allowedOrigins: [EDITOR], staticDir: STATIC, delayMs: 0 });
+    const srv = startServer({ port: PORT, host: '127.0.0.1', log: (m) => log.push(m), profile: 'production', auth, allowedOrigins: [EDITOR], embedOrigins: ['none'], staticDir: STATIC, delayMs: 0 });
     servers.push(srv);
     await srv.ready;
     const U = await newPage();
@@ -115,7 +115,7 @@ try {
 
   // ── ② 운영 꼴 + COLLAB_INVITES=on ──
   {
-    const srv = startServer({ port: PORT, host: '127.0.0.1', log: () => {}, profile: 'production', auth, allowedOrigins: [EDITOR], staticDir: STATIC, invites: 'on', delayMs: 0 });
+    const srv = startServer({ port: PORT, host: '127.0.0.1', log: () => {}, profile: 'production', auth, allowedOrigins: [EDITOR], embedOrigins: ['none'], staticDir: STATIC, invites: 'on', delayMs: 0 });
     servers.push(srv);
     await srv.ready;
     const U = await newPage();

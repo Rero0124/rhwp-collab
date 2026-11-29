@@ -93,7 +93,19 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
   `exp`(초 단위 NumericDate)를 주면 서버는 그 시각에 이 연결을 끊는다(§2.4).
 - `{ok: false, reason}` — 거절. `reason` 은 §2.4 의 코드다(모르는 코드는 `invalid` 로 본다).
 
-닿지 못하거나, 5초 안에 답하지 않거나, 5xx 를 주거나, 답이 형식에 맞지 않으면 `unavailable` 이다. 서버를 직접 띄우는
+닿지 못하거나, 시간 제한(`COLLAB_AUTH_URL_TIMEOUT_MS`, 기본 5000ms, 100~60000) 안에 답하지 않거나, 5xx 를 주거나, 답이 형식에
+맞지 않으면 `unavailable` 이다.
+
+**이 서버의 자기 증명(9단계 Q5).** 인증 서버가 호출하는 쪽이 이 공동편집 서버인지 가릴 수 있게 둘 중 하나 또는 둘 다를 준다.
+
+- 공유 비밀 머리: `COLLAB_AUTH_URL_SECRET`(또는 `_FILE`, 32바이트 이상, 관리 키와 다름)을 호출마다 싣는다. 머리는
+  `COLLAB_AUTH_URL_HEADER`(기본 `authorization` — 값은 `Bearer <비밀>`, 다른 이름이면 비밀 그대로). 인증 서버는 시간에 따라
+  드러나지 않게 견준다.
+- 클라이언트 인증서(mTLS): `COLLAB_AUTH_URL_CERT`·`COLLAB_AUTH_URL_KEY`(PEM 파일)로 TLS 를 연다(`https` 주소만).
+  `COLLAB_AUTH_URL_CA` 는 인증 서버의 인증서를 확인할 CA 다(인증서 없이도 줄 수 있다).
+- 둘 다 없거나 루프백이 아닌 `http` 로 부르면 시작할 때 경고 줄에 남긴다(운영 꼴에서도 막지는 않는다, §6).
+
+인증 서버의 답 본문은 1MiB 까지 읽는다(mTLS 호출). 서버를 직접 띄우는
 바깥 시스템은 검증 함수를 끼울 수도 있다: `startServer({ auth: { mode: '이름', verify: async (token, room) => ({sub, name, scope, exp?}) } })`.
 실패는 `AuthError(reason)`(`server/auth.mjs`)로 던진다.
 
@@ -717,6 +729,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   탭 메모리로만 동작한다.
 - 열린 연결도 토큰의 `exp` 에 끝나고, url 확인은 연결 중에도 다시 묻는다(§2.4, 9단계 P3). 토큰 수명이 열린 편집의 수명이다.
   곧바로 끝내야 하면 관리 API(§5 `POST /admin/disconnect`)를 부른다.
+- url 확인 호출의 공유 비밀(`COLLAB_AUTH_URL_SECRET`, 9단계 Q5)은 이 서버 → 인증 서버 방향, 관리 키는 바깥 시스템 → 이 서버
+  방향이다. 같은 값을 쓰면 시작하지 않는다. 둘 다 저장소 밖에 둔다.
 - 관리 키(`COLLAB_ADMIN_KEY`)는 32바이트 이상이고 JWT 서명 키와 달라야 한다(서버가 시작하지 않는다). 저장소 밖에 두고 서버끼리만
   쓴다. 서버는 다이제스트끼리 견준다.
 - 암호 문서는 기본으로 막는다(§4.1, §5). `COLLAB_ALLOW_ENCRYPTED=1` 로 허용하면 그런 방의 문서는 암호가 풀린 상태로 서버 디스크·

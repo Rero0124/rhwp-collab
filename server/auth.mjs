@@ -13,6 +13,7 @@
 // 연결을 끊는 관리 API 는 관리 키(COLLAB_ADMIN_KEY)로 부른다(adminKeyFromEnv·adminKeyMatches).
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
+import https from 'node:https';
 import { isIP } from 'node:net';
 
 /**
@@ -195,13 +196,64 @@ export function hs256Auth(secret, { tolerance = CLOCK_TOLERANCE_SEC, roleMap = n
   };
 }
 
+/** 9단계 Q5: url 확인 호출의 시간 제한 범위(ms) */
+export const URL_AUTH_TIMEOUT_RANGE = [100, 60_000];
+/** 9단계 Q5: 바깥 인증 서버의 답 본문 상한(바이트) — mTLS 호출(https.request)에서 */
+const URL_AUTH_MAX_BODY = 1024 * 1024;
+
+/**
+ * 9단계 Q5: 클라이언트 인증서(mTLS)·따로 둔 CA 로 부르는 fetch 꼴 함수 — 전역 fetch 는 클라이언트 인증서를 받지 않는다.
+ * POST 와 JSON 답만 다룬다(url 확인 호출용). tls = {cert?, key?, ca?} (PEM 바이트·문자열)
+ */
+export function tlsFetch(tls) {
+  return (target, { method = 'POST', headers = {}, body = '', signal } = {}) => new Promise((resolve, reject) => {
+    const u = new URL(target);
+    if (u.protocol !== 'https:') { reject(new Error('mTLS·CA 설정에는 https 주소가 필요하다')); return; }
+    const data = Buffer.from(body);
+    const req = https.request(u, {
+      method, headers: { ...headers, 'content-length': data.length },
+      ...(tls.cert ? { cert: tls.cert } : {}), ...(tls.key ? { key: tls.key } : {}), ...(tls.ca ? { ca: tls.ca } : {}),
+    }, (res) => {
+      const chunks = [];
+      let size = 0;
+      res.on('data', (c) => {
+        size += c.length;
+        if (size > URL_AUTH_MAX_BODY) { req.destroy(new Error('인증 서버 답이 너무 크다')); return; }
+        chunks.push(c);
+      });
+      res.on('end', () => {
+        const text = Buffer.concat(chunks).toString('utf8');
+        resolve({ status: res.statusCode ?? 0, json: async () => JSON.parse(text) });
+      });
+      res.on('error', reject);
+    });
+    req.on('error', reject);
+    if (signal) {
+      if (signal.aborted) req.destroy(signal.reason ?? new Error('취소'));
+      else signal.addEventListener('abort', () => req.destroy(signal.reason ?? new Error('시간 초과')), { once: true });
+    }
+    req.end(data);
+  });
+}
+
 /**
  * 바깥 시스템에 묻는다: POST url {token, room} → {ok: true, sub, name?, scope?, roles?, exp?} | {ok: false, reason}.
  * 닿지 못하거나(네트워크·시간 초과·5xx) 답이 형식에 맞지 않으면 unavailable — 클라이언트는 다시 붙는다.
  * 9단계 P3: 연결 중에도 서버가 주기적으로 다시 묻는다(recheck). 답의 exp(초)가 있으면 그 시각에 연결을 끊는다.
+ * 9단계 Q5 자기 증명: headers(공유 비밀 머리 등)를 호출마다 싣고, tls({cert, key, ca?})면 클라이언트 인증서로 부른다(https 만).
+ * timeoutMs 는 URL_AUTH_TIMEOUT_RANGE 안.
  */
-export function urlAuth(url, { timeoutMs = 5000, fetchImpl = globalThis.fetch, roleMap = null, strict = false } = {}) {
+export function urlAuth(url, { timeoutMs = 5000, fetchImpl, roleMap = null, strict = false, headers = {}, tls = null } = {}) {
   if (!/^https?:\/\//.test(String(url ?? ''))) throw new Error(`COLLAB_AUTH_URL 이 http(s) 주소가 아니다: ${url}`);
+  const [lo, hi] = URL_AUTH_TIMEOUT_RANGE;
+  if (!(Number.isInteger(timeoutMs) && timeoutMs >= lo && timeoutMs <= hi)) throw new Error(`COLLAB_AUTH_URL_TIMEOUT_MS 는 ${lo}~${hi} 사이의 정수(ms)다 (지금 ${timeoutMs})`);
+  if (tls && !/^https:\/\//.test(url)) throw new Error('COLLAB_AUTH_URL_CERT·_KEY·_CA 는 https 주소(COLLAB_AUTH_URL)에만 쓴다');
+  if (tls && Boolean(tls.cert) !== Boolean(tls.key)) throw new Error('COLLAB_AUTH_URL_CERT 와 COLLAB_AUTH_URL_KEY 는 함께 정한다');
+  const doFetch = fetchImpl ?? (tls ? tlsFetch(tls) : globalThis.fetch);
+  const extra = { ...headers };
+  const selfProof = [...(Object.keys(extra).length ? ['header'] : []), ...(tls?.cert ? ['mtls'] : [])];
+  let host = '';
+  try { host = new URL(url).hostname; } catch { /* 위에서 걸렀다 */ }
   return {
     mode: 'url',
     roleMap,
@@ -209,14 +261,19 @@ export function urlAuth(url, { timeoutMs = 5000, fetchImpl = globalThis.fetch, r
     recheck: true,
     tolerance: 0,
     strict,
+    /** 9단계 Q5: 바깥 인증 서버에 이 서버를 증명하는 길(header·mtls) — 비면 증명 없음(꼴 판정이 경고) */
+    selfProof,
+    /** 9단계 Q5: 루프백이 아닌 http 로 부른다(토큰·비밀이 평문으로 간다) */
+    insecureUrl: /^http:\/\//.test(url) && !isLoopback(host),
+    timeoutMs,
     verify: async (token, room) => {
       if (typeof token !== 'string' || !token) throw new AuthError('missing', '토큰이 없다');
       let res;
       let body;
       try {
-        res = await fetchImpl(url, {
+        res = await doFetch(url, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { ...extra, 'content-type': 'application/json' },
           body: JSON.stringify({ token, room: room ?? null }),
           signal: AbortSignal.timeout(timeoutMs),
         });
@@ -270,7 +327,7 @@ export function authFromEnv(env = process.env, { host = '127.0.0.1', warn = cons
   }
   if (mode === 'url') {
     if (!env.COLLAB_AUTH_URL) throw new Error('COLLAB_AUTH=url 에는 COLLAB_AUTH_URL 이 필요하다');
-    return urlAuth(env.COLLAB_AUTH_URL, { roleMap, strict });
+    return urlAuth(env.COLLAB_AUTH_URL, { roleMap, strict, ...urlAuthOptionsFromEnv(env) });
   }
   throw new Error(`모르는 COLLAB_AUTH: ${mode} (none | hs256 | url)`);
 }
@@ -307,6 +364,46 @@ export function adminKeyMatches(header, key) {
   const m = /^Bearer\s+(\S+)\s*$/i.exec(header ?? '');
   if (!m) return false;
   return timingSafeEqual(digest256(Buffer.from(m[1], 'utf8')), digest256(key));
+}
+
+// ── 9단계 Q5 url 확인 호출의 자기 증명·시간 제한(환경 변수) ───────────────────
+
+/** NAME 또는 NAME_FILE(끝 줄바꿈 하나를 뗀다)의 값. 없으면 null */
+function secretFromEnv(env, name) {
+  if (env[name]) return env[name];
+  const file = env[`${name}_FILE`];
+  return file ? readFileSync(file, 'utf8').replace(/\r?\n$/, '') : null;
+}
+const HEADER_NAME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
+const RESERVED_HEADERS = new Set(['content-type', 'content-length', 'host', 'connection', 'transfer-encoding']);
+
+/**
+ * url 확인 호출의 설정 → urlAuth 의 {timeoutMs, headers, tls}.
+ *   COLLAB_AUTH_URL_TIMEOUT_MS    시간 제한(ms, 기본 5000)
+ *   COLLAB_AUTH_URL_SECRET(_FILE) 호출마다 싣는 공유 비밀(32바이트 이상, 관리 키와 달라야 함)
+ *   COLLAB_AUTH_URL_HEADER        그 비밀을 실을 머리 이름(기본 authorization — 그때 값은 `Bearer <비밀>`, 그 밖이면 비밀 그대로)
+ *   COLLAB_AUTH_URL_CERT·_KEY     클라이언트 인증서·키(PEM 파일, mTLS — https 만), COLLAB_AUTH_URL_CA 는 인증 서버를 확인할 CA(PEM 파일)
+ */
+export function urlAuthOptionsFromEnv(env = process.env) {
+  const out = {};
+  if (env.COLLAB_AUTH_URL_TIMEOUT_MS !== undefined && env.COLLAB_AUTH_URL_TIMEOUT_MS !== '') out.timeoutMs = Number(env.COLLAB_AUTH_URL_TIMEOUT_MS);
+  const secret = secretFromEnv(env, 'COLLAB_AUTH_URL_SECRET');
+  const headerName = (env.COLLAB_AUTH_URL_HEADER || 'authorization').trim();
+  if (env.COLLAB_AUTH_URL_HEADER && !secret) throw new Error('COLLAB_AUTH_URL_HEADER 에는 COLLAB_AUTH_URL_SECRET(_FILE) 이 필요하다');
+  if (secret) {
+    if (Buffer.byteLength(secret) < MIN_SECRET_BYTES) throw new Error(`COLLAB_AUTH_URL_SECRET 은 ${MIN_SECRET_BYTES}바이트 이상이어야 한다`);
+    if (!HEADER_NAME.test(headerName) || RESERVED_HEADERS.has(headerName.toLowerCase())) throw new Error(`COLLAB_AUTH_URL_HEADER 가 쓸 수 있는 머리 이름이 아니다: ${headerName}`);
+    let admin = null;
+    try { admin = secretFromEnv(env, 'COLLAB_ADMIN_KEY'); } catch { admin = null; }
+    if (admin && admin === secret) throw new Error('COLLAB_AUTH_URL_SECRET 이 COLLAB_ADMIN_KEY 와 같다 — 방향이 다른 비밀이라 따로 정한다');
+    out.headers = { [headerName.toLowerCase()]: headerName.toLowerCase() === 'authorization' ? `Bearer ${secret}` : secret };
+  }
+  const read = (name) => (env[name] ? readFileSync(env[name]) : null);
+  const cert = read('COLLAB_AUTH_URL_CERT');
+  const key = read('COLLAB_AUTH_URL_KEY');
+  const ca = read('COLLAB_AUTH_URL_CA');
+  if (cert || key || ca) out.tls = { ...(cert ? { cert } : {}), ...(key ? { key } : {}), ...(ca ? { ca } : {}) };
+  return out;
 }
 
 /** "24h"·"30m"·"86400" 같은 기간 → 초. */

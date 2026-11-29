@@ -212,6 +212,10 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_AUTH` | 루프백이면 `none` | 접속 확인 방식: `hs256`(JWT 공유 비밀키), `url`(바깥 인증 서버), `none`(확인 안 함). 루프백이 아닌 주소에 `none` 을 주면 경고를 남기고 뜹니다 |
 | `COLLAB_AUTH_SECRET` | 없음 | `hs256` 비밀키(32바이트 이상). `COLLAB_AUTH_SECRET_FILE` 로 파일에서 읽을 수도 있습니다 |
 | `COLLAB_AUTH_URL` | 없음 | `url` 방식에서 `{token, room}` 을 POST 할 주소. `{ok, sub, name, scope}` 를 돌려줘야 합니다. `exp`(초)를 함께 주면 그 시각에 연결을 끊습니다 |
+| `COLLAB_AUTH_URL_TIMEOUT_MS` | `5000` | `url` 방식에서 인증 서버의 답을 기다리는 시간(100~60000). 넘으면 "인증 서버에 닿지 못함"으로 보고 편집기는 조금 뒤 다시 연결합니다 |
+| `COLLAB_AUTH_URL_SECRET` | 없음 | `url` 방식에서 인증 서버가 이 서버의 호출인지 가리는 공유 비밀(32바이트 이상, `COLLAB_ADMIN_KEY` 와 달라야 함). 호출마다 `Authorization: Bearer <비밀>` 로 싣습니다. `COLLAB_AUTH_URL_SECRET_FILE` 로 파일에서 읽을 수도 있습니다 |
+| `COLLAB_AUTH_URL_HEADER` | `authorization` | 위 비밀을 실을 머리 이름. `authorization` 이 아니면 비밀을 그대로 싣습니다(예: `X-Collab-Server-Key`) |
+| `COLLAB_AUTH_URL_CERT`, `COLLAB_AUTH_URL_KEY`, `COLLAB_AUTH_URL_CA` | 없음 | `url` 방식을 클라이언트 인증서(mTLS)로 부를 때의 인증서·키(PEM 파일, 둘 다), 인증 서버를 확인할 CA(PEM 파일, 따로 줄 수 있음). `https` 주소에만 씁니다 |
 | `COLLAB_AUTH_RECHECK` | `5m` | `url` 방식에서 열린 연결마다 다시 묻는 주기. 거절이면 그 연결을 끊고, 권한이 바뀌었으면 편집기가 곧바로 다시 들어와 새 권한을 받습니다. 인증 서버에 닿지 못하면 연결을 두고 다음 주기에 다시 묻습니다. `0` 은 끔 |
 | `COLLAB_ADMIN_KEY` | 없음 | 관리 API(`POST /admin/disconnect` 등, 서버끼리)의 키(32바이트 이상, `COLLAB_AUTH_SECRET` 과 달라야 함). `COLLAB_ADMIN_KEY_FILE` 로 파일에서 읽을 수도 있습니다. 없으면 관리 API 를 받지 않습니다 |
 | `COLLAB_INVITE_TTL` | `24h` | 방을 만들 때 서버가 만드는 초대 링크의 수명(`hs256` 만). `30m`, `7d`, 초 단위 숫자 |
@@ -377,6 +381,7 @@ GitHub Actions(`.github/workflows/ci.yml`)가 기본 가지(`collab/poc`)에 올
 
 ## 알려진 한계
 
+- 메모 링크(메모 권한)는 9단계 앞에 만든 메모를 고치거나 지울 수 없습니다(누가 만들었는지 적혀 있지 않습니다). 편집 권한은 됩니다.
 - 공동편집 중 되돌리기(Ctrl+Z)는 내 편집만, 그 뒤에 다른 사람이 같은 자리를 고치지 않았을 때만 됩니다. 막히면 안내가 뜹니다.
   표 만들기·붙여넣기·표 지우기도 바꾼 문단 범위를 남이 건드리지 않았으면 되돌립니다. 쪽 설정처럼 구역 전체를 바꾸는 편집과
   표 만들기 대화상자의 상세 옵션 경로는 그 뒤에 누구든 편집했으면 되돌릴 수 없습니다.

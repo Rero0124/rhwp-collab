@@ -2619,3 +2619,38 @@ fn bump_vpos(d: &mut Document, paras: impl std::ops::RangeBounds<usize>, by: i32
         }
     }
 }
+
+/// 1×1 PNG 둘(빨강·파랑) — 내용이 다른 그림
+const RED_PNG: [u8; 70] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 252, 207, 192, 80, 15, 0, 4, 133, 1, 128, 132, 169, 140, 33, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+
+const BLUE_PNG: [u8; 70] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 13, 73, 68, 65, 84, 120, 218, 99, 100, 96, 248, 95, 15, 0, 2, 135, 1, 128, 235, 71, 186, 146, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130];
+
+fn insert_then_delete_picture(c: &mut CollabCore, png: &[u8]) {
+    use crate::model::control::Control;
+    c.insert_picture_native(0, 0, 1, &[], png, 1500, 1500, 1, 1, "png", "", None, None).unwrap();
+    let ci = c.document.sections[0].paragraphs[0].controls.iter().position(|x| matches!(x, Control::Picture(_))).unwrap();
+    c.delete_picture_control_native(0, 0, ci).unwrap();
+}
+
+#[test]
+fn rewrite_keeps_bin_data_the_canonical_has_but_drops_new_unreferenced_ones() {
+    // 9단계 Q12 ②(R5 `--objects --rewrite-state --range-undo` 500 중 134 실패): 업스트림은 그림을 지워도 BinData 항목을 남긴다.
+    // 결과 다시 쓰기(S1)가 참조 없는 항목을 모두 거르면 다시 쓴 state 의 목록이 정본보다 짧아져 범위 확인이 "기존 항목이
+    // 바뀜"으로 거절했다. 정본에 이미 있는 항목은 남기고, state 로 딸려 온 새 항목만 참조가 없으면 거른다.
+    let bins = |state: &[u8]| -> (usize, usize) {
+        let d = DocumentCore::from_bytes(&super::unpack_state(state).unwrap()).unwrap().document;
+        (d.bin_data_content.len(), d.doc_info.bin_data_list.len())
+    };
+    let mut canon = CollabCore::new(blank());
+    canon.insert_text_native(0, 0, 0, "그림을 넣고 지울 문단").unwrap();
+    insert_then_delete_picture(&mut canon, &RED_PNG);
+    assert_eq!(canon.document.bin_data_content.len(), 1, "시험의 전제: 업스트림은 그림을 지워도 BinData 항목을 남긴다");
+    let own = canon.export_state().unwrap();
+    assert_eq!(bins(&canon.rewrite_state(&own).unwrap()), (1, 1), "정본에 있는 참조 없는 항목은 다시 써도 남는다");
+    // 보낸 사람이 정본에 없는 그림을 넣고 지운 뒤 보낸 state — 그 새 항목은 참조가 없어 거른다(쓰지 않는 바이트를 싣지 못하게)
+    let mut sender = CollabCore::new(DocumentCore::from_bytes(&super::unpack_state(&own).unwrap()).unwrap());
+    insert_then_delete_picture(&mut sender, &BLUE_PNG);
+    let sent = sender.export_state().unwrap();
+    assert_eq!(bins(&sent), (2, 2), "시험의 전제: 보낸 state 에는 항목이 둘");
+    assert_eq!(bins(&canon.rewrite_state(&sent).unwrap()), (1, 1), "정본에 없는 참조 없는 항목은 거른다");
+}

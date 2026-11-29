@@ -1415,7 +1415,12 @@ impl CollabCore {
                 // 원본 바탕쪽 목록을 버렸으면 끝 목록 투영이 바뀐다 — 업스트림 바탕쪽 편집처럼 다시 봉인한다
                 doc.seal_section_tail_provenance();
             }
-            crate::document_core::prune_unreferenced_bin_data(doc);
+            // 9단계 Q12 ②: 참조 없는 BinData 를 거르되, 정본에 이미 있는 항목(같은 저장소 번호)은 남긴다. 업스트림은 그림을 지워도
+            // BinData 항목을 남기므로 정본 목록에는 참조 없는 항목이 있다 — 그것까지 거르면 다시 쓴 state 의 목록이 정본보다 짧아져
+            // 범위 확인이 "기존 항목이 바뀜"으로 거절했다(그림 넣기·지우기 뒤 덧말·되돌리기, R5 `--objects` 500 중 134 실패).
+            // 정본에 없는 새 항목은 여전히 참조가 없으면 거른다(state 로 딸려 온 쓰지 않는 바이트).
+            let keep: std::collections::BTreeSet<u16> = canon.bin_data_content.iter().map(|c| c.id).collect();
+            crate::document_core::prune_unreferenced_bin_data_except(doc, &keep);
         }
         tmp.source_format = self.inner.source_format;
         let out = match tmp.source_format {

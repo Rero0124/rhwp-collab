@@ -1,0 +1,199 @@
+# 9단계 Q9: 커밋마다 시험 결과(docs/collab-stage9.md Q9).
+#
+# 공개 저장소다 — 이 파일과 시험에는 비밀값이 없다(시험 키는 시험 안에서 무작위로 만든다). 받는 것은 업스트림 rhwp
+# (upstream.lock 의 rev, scripts/bootstrap.sh 의 부분·희소 클론)과 crates.io·npm 의 의존성, wasm-pack 이 받는 wasm-bindgen·
+# wasm-opt 뿐이다. 동작(actions)은 커밋 SHA 로 고정한다.
+#
+#   wasm   업스트림 + 패치를 WASM 으로(약 9분). 산출물(pkg)은 입력(업스트림 rev·패치·collab-core·빌드 스크립트) 해시로
+#          캐시하고, 같으면 빌드를 건너뛴다. 다음 일에 pkg 를 넘긴다.
+#   rust   collab-core 시험(cargo test -p rhwp --lib collab::). 디버그 정보·증분 빌드를 꺼 캐시를 작게.
+#   node   collab-client·server 시험, 분류표 지문 확인, R5 무작위 동시 편집(짧게).
+#   e2e    브라우저 간 시험(s31-cross-browser — Linux Chromium·Firefox·WebKit + Node 정본, Playwright 컨테이너). 오래 걸려
+#          수동 실행(workflow_dispatch 의 e2e)에서만 돈다.
+name: ci
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      e2e:
+        description: 브라우저 간 시험(s31-cross-browser)도 돌린다
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NODE_VERSION: '24'
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 업스트림 체크아웃 + 패치
+        run: scripts/bootstrap.sh
+      - name: WASM 산출물 캐시
+        id: pkg
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: upstream/rhwp/pkg
+          key: pkg-${{ hashFiles('upstream.lock', 'patches/rhwp/*.patch', 'collab-core/src/**', 'scripts/build-wasm.sh', 'upstream/rhwp/rust-toolchain.toml', 'upstream/rhwp/Cargo.lock') }}
+      - name: wasm-pack 캐시
+        if: steps.pkg.outputs.cache-hit != 'true'
+        id: tools
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .tools/bin
+            ~/.cache/.wasm-pack
+          key: wasm-pack-0.15.0-${{ runner.os }}
+      - name: wasm-pack 설치
+        if: steps.pkg.outputs.cache-hit != 'true' && steps.tools.outputs.cache-hit != 'true'
+        run: cargo install wasm-pack --version 0.15.0 --locked --root .tools
+      - name: cargo 받은 것 캐시
+        if: steps.pkg.outputs.cache-hit != 'true'
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-${{ hashFiles('upstream/rhwp/Cargo.lock') }}
+          restore-keys: cargo-registry-
+      - name: WASM 빌드
+        if: steps.pkg.outputs.cache-hit != 'true'
+        run: |
+          (cd upstream/rhwp && rustup show active-toolchain)
+          scripts/build-wasm.sh
+      - name: 분류표 지문(올린 catalog.ts 가 지금 소스와 같은가)
+        run: |
+          node scripts/gen-catalog.mjs
+          git diff --exit-code -- collab-client/src/engine/catalog.ts
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: pkg
+          path: |
+            upstream/rhwp/pkg/rhwp.js
+            upstream/rhwp/pkg/rhwp_bg.wasm
+            upstream/rhwp/pkg/rhwp.d.ts
+            upstream/rhwp/pkg/package.json
+          if-no-files-found: error
+          retention-days: 7
+
+  rust:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      # 캐시를 작게(디버그 정보 없이)
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 업스트림 체크아웃 + 패치
+        run: scripts/bootstrap.sh
+      - name: cargo 캐시
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug/deps
+            target/debug/build
+            target/debug/.fingerprint
+          key: rust-test-${{ hashFiles('upstream/rhwp/Cargo.lock', 'upstream/rhwp/rust-toolchain.toml', 'upstream.lock') }}-${{ hashFiles('patches/rhwp/*.patch', 'collab-core/src/**') }}
+          restore-keys: |
+            rust-test-${{ hashFiles('upstream/rhwp/Cargo.lock', 'upstream/rhwp/rust-toolchain.toml', 'upstream.lock') }}-
+      - name: collab-core 시험
+        working-directory: upstream/rhwp
+        run: |
+          rustup show active-toolchain
+          CARGO_TARGET_DIR=../../target cargo test -p rhwp --lib --locked collab::
+
+  node:
+    needs: wasm
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - name: 업스트림 체크아웃 + 패치(시험 샘플·studio 소스)
+        run: scripts/bootstrap.sh
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pkg
+          path: upstream/rhwp/pkg
+      - name: 분류표 지문(bootstrap 이 다시 만든 catalog.ts 가 올린 것과 같은가)
+        run: git diff --exit-code -- collab-client/src/engine/catalog.ts
+      - name: 서버 의존성
+        working-directory: server
+        run: npm ci
+      - name: collab-client 시험
+        working-directory: collab-client
+        run: npm test
+      - name: 서버 시험
+        working-directory: server
+        run: npm test
+      # 실패한 시드가 있으면(--verify-fast 면 빠른 경로 불일치도) 종료 코드 1 — 요약 JSON 은 로그에 남는다
+      - name: R5 무작위 동시 편집(짧게, 기본 섞기)
+        run: node collab-client/test/sim.mjs --seeds 100 --ops 150 --clients 3
+      - name: R5 무작위 동시 편집(짧게, 결과 다시 쓰기 + 범위 되돌리기 + 빠른 경로 검증)
+        run: node collab-client/test/sim.mjs --seeds 40 --ops 150 --clients 3 --rewrite-state --range-undo --verify-fast
+
+  e2e:
+    needs: wasm
+    if: github.event_name == 'workflow_dispatch' && inputs.e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    container:
+      # 8단계 E6 과 같은 Playwright 이미지(Ubuntu 24.04, Node 24, Chromium·Firefox·WebKit 이 들어 있다)
+      image: mcr.microsoft.com/playwright:v1.62.1-noble
+    steps:
+      - name: git
+        run: command -v git || (apt-get update && apt-get install -y --no-install-recommends git ca-certificates)
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: 업스트림 체크아웃 + 패치
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          scripts/bootstrap.sh
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pkg
+          path: upstream/rhwp/pkg
+      - name: 의존성(서버·studio·playwright-core)
+        run: |
+          (cd server && npm ci)
+          (cd upstream/rhwp/rhwp-studio && npm ci)
+          cp upstream/rhwp/pkg/rhwp.js upstream/rhwp/pkg/rhwp_bg.wasm upstream/rhwp/rhwp-studio/public/
+          npm install --no-save --prefix /tmp/pw playwright-core@1.62.1
+      - name: 서버(8787, 정본)·studio(7700) 띄우기
+        run: |
+          nohup node server/server.mjs > /tmp/server.log 2>&1 &
+          (cd upstream/rhwp/rhwp-studio && nohup npx vite --host 127.0.0.1 --port 7700 --strictPort > /tmp/vite.log 2>&1 &)
+          node -e 'const go = async () => { for (let i = 0; i < 120; i++) { try { await fetch("http://127.0.0.1:8787/healthz"); await fetch("http://127.0.0.1:7700/"); return; } catch {} await new Promise((r) => setTimeout(r, 1000)); } process.exit(1); }; go();'
+      - name: 브라우저 간 시험(Chromium·Firefox·WebKit + Node 정본)
+        run: |
+          export CHROME_PATH="$(ls -d /ms-playwright/chromium-*/chrome-linux*/chrome | head -1)"
+          PLAYWRIGHT_CORE=/tmp/pw/node_modules/playwright-core S31_BROWSERS=chromium,firefox,webkit node collab-client/e2e/s31-cross-browser.mjs
+      - name: 로그
+        if: always()
+        run: tail -n 200 /tmp/server.log /tmp/vite.log || true

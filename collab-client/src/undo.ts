@@ -94,6 +94,8 @@ interface RangeMeta {
   source: 'snapshot' | 'fragment';
   /** U3-b: 실행 직후 뜬 DocInfo 표시(조각은 DocInfo 를 들고 있지 않다) */
   mark: string | null;
+  /** 8단계 U3-b: 실행 직후 잰 범위 앞 문단까지의 흐름 end(조각은 이것도 들고 있지 않다 — 지우기는 앞 문단을 건드리지 않는다) */
+  prevEnd?: number | null;
 }
 
 interface Meta {
@@ -440,7 +442,8 @@ export class CollabUndo {
     const mark = this.engine.docInfoMark();
     if (!mark) return null;
     const v = this.engine.undoFragmentCheck(id, spec, mark);
-    return v.ok ? { section: r.section, cur, before, after: null, hit: null, source: 'fragment', mark } : null;
+    const prevEnd = r.lo > 0 ? this.engine.flowEnd(r.section, r.lo - 1) : null;
+    return v.ok ? { section: r.section, cur, before, after: null, hit: null, source: 'fragment', mark, prevEnd } : null;
   }
 
   /** U3-b 병합(덮어쓰기 연속 입력): 새 기록이 앞 범위 안이면 범위를 이어 간다(조각은 첫 조각 — 병합 전체를 되돌릴 기준). */
@@ -491,7 +494,7 @@ export class CollabUndo {
       throw new Error(`범위 복원: 원본 번호가 판정 때와 다름 (${id} ≠ ${String(expect)})`);
     }
     const spec = { section: r.section, src, dst: { ...r.cur } };
-    this.engine.recordRangeRestore(kind === 'fragment' ? { fragment: id, mark: r.mark! } : { snapshot: id }, spec);
+    this.engine.recordRangeRestore(kind === 'fragment' ? { fragment: id, mark: r.mark!, prevEnd: r.prevEnd ?? null } : { snapshot: id }, spec);
     return true;
   }
 

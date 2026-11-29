@@ -559,7 +559,9 @@ test('U3 ① 표 만들기 뒤 B 가 같은 구역 다른 문단에 입력 → A
   assert.deepEqual(tableParas(r.a.doc), []);
   const st = lastEntry(r);
   assert.equal(st.kind, 'state');
-  assert.deepEqual(st.range, { section: 0, lo: 1, before: n - 4, after: 1 }, '복원 state 에 범위 표시(서버를 거쳐도 남음)');
+  // 8단계: 복원은 평행 이동으로 잇는다 — 잇기 종류 "shift"(정본이 같은 계산으로 받는다)
+  assert.deepEqual(st.range, { section: 0, lo: 1, before: n - 4, after: 1, relink: 'shift' }, '복원 state 에 범위 표시(서버를 거쳐도 남음)');
+  assert.equal(r.server.rangeAdopts, 0, '정본이 다시 쓰지 않음(S′ = S)');
   assert.equal(r.server.rangeChecks, 1);
   assert.equal(r.server.rangeRejects, 0);
   assert.equal(r.a.engine.recipeCount(), 0, '확정되면 복원 재료를 푼다');
@@ -784,6 +786,38 @@ test('U3 ⑫ 되돌리기·다시 하기를 연달아(한 묶음이 왕복 중):
   assert.equal(r.a.engine.recipeCount(), 0);
   const sent = r.server.log.flatMap((m) => m.entries).filter((e) => e.kind === 'state');
   assert.ok(sent.length >= 1 && sent.every((e) => e.range && !('recipe' in e)), '서버에 간 복원 state 에는 범위 표시만(재료 번호 없음)');
+  // 8단계: 평행 이동 셋을 합친 state 도 잇기 종류 "shift" — 정본의 평행 이동 한 번이 보낸 쪽 셋과 같은 위치를 내서 다시 쓰지 않는다
+  assert.ok(sent.every((e) => e.range.relink === 'shift'), '복원 state 의 잇기 종류');
+  assert.equal(r.server.rangeAdopts, 0, '정본이 S′ 로 다시 쓰지 않음(S′ = S)');
+  assert.equal(r.server.rangeRejects, 0);
+});
+
+/** 덧말 넣기 — 분류표 state(편집 범위 state 를 만든다) */
+const ruby = (doc, p) => doc.insertRuby(0, p, 0, JSON.stringify({ mainText: '漢', rubyText: '한', below: false, styleId: null }));
+
+test('U3 ⑬ 8단계: 보내지 않은 편집 범위 state 뒤의 복원 state 는 합치지 않고 따로 보낸다 — 둘 다 정본 확인을 지나고 정본이 다시 쓰지 않는다(S′ = S)', () => {
+  const r = rangeRoom();
+  r.a.history.execute(makeTable(1));
+  r.server.drain(r.all);
+  const n = r.a.doc.getParagraphCount(0);
+  r.b.history.execute(insertText(n - 1, 0, 'B'));
+  r.server.drain(r.all);
+  // A 가 글자 하나를 보내 왕복 중으로 만든 뒤(히스토리 밖 입력 — 되돌리기 스택 맨 위는 표 만들기), 덧말(편집 범위 state)과
+  // 표 되돌리기(복원 범위 state)를 사이에 다른 기록 없이 보내지 않은 채 쌓는다
+  r.a.doc.insertText(0, 0, 0, 'a');
+  r.a.flush();
+  ruby(r.a.doc, n - 1);
+  assert.equal(r.a.history.undo(), 'ok'); // 표 되돌리기(범위 복원)
+  const pend = r.a.engine.unconfirmed.filter((e) => e.kind === 'state');
+  assert.deepEqual(pend.map((e) => e.range?.relink ?? 'edit'), ['edit', 'shift'], '종류가 다른 둘은 합치지 않는다');
+  converged(r);
+  const sent = r.server.log.flatMap((m) => m.entries).filter((e) => e.kind === 'state');
+  assert.deepEqual(sent.map((e) => e.range?.relink ?? 'edit'), ['edit', 'shift'], '서버에도 따로');
+  assert.equal(r.server.rangeRejects, 0, '둘 다 정본 확인을 지난다');
+  assert.equal(r.server.rangeAdopts, 0, '정본이 다시 쓰지 않는다(S′ = S)');
+  assert.deepEqual([r.a.dropped, r.b.dropped], [0, 0]);
+  assert.equal(r.a.engine.recipeCount(), 0);
+  assert.deepEqual(tableParas(r.a.doc), []);
 });
 
 
@@ -833,7 +867,8 @@ test('U3-b ① 선택 삭제 뒤 B 가 범위 앞에서 Enter → 허용(U1 의 
   assert.equal(r.a.history.undo(), 'ok');
   converged(r);
   assert.deepEqual(paragraphs(r.a.doc), ['p', '0', 'p1', 'p2', 'p3', 'p4', 'p5']);
-  assert.deepEqual(lastEntry(r).range, { section: 0, lo: 2, before: 1, after: 3 });
+  assert.deepEqual(lastEntry(r).range, { section: 0, lo: 2, before: 1, after: 3, relink: 'shift' });
+  assert.equal(r.server.rangeAdopts, 0, '8단계: 정본이 다시 쓰지 않음(S′ = S)');
   assert.equal(r.server.rangeRejects, 0);
   assert.equal(r.a.engine.recipeCount(), 0);
 });

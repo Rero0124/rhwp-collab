@@ -141,6 +141,27 @@ pub(crate) fn shift_after(paras: &mut [Paragraph], at: usize, to: usize, old_end
     }
 }
 
+/// 되돌리기 복원(U3 범위 복원·U3-b 조각 복원·재료 다시 만들기 — 보낸 쪽, cc-rhwp-f6): 구역 문단 `paras` 의 `[lo, lo+n)` 에 다른
+/// 흐름에서 온 문단 `n` 개를 끼운 뒤, 범위는 앞 문단 끝이 움직인 만큼, 그 뒤 문단은 범위 끝이 움직인 만큼 평행 이동한다([`shift_after`]
+/// 두 번 — 범위 표시의 잇기 종류 `"shift"`). 저장 간격·쪽·단 리셋은 다시 만들지 않으므로 편집 없이 제자리에 끼우면 항등이다.
+///
+/// - `prev_old_end`: 끼운 문단의 저장 위치가 기준으로 삼는 흐름(스냅샷·조각을 뜬 때·재료를 만든 때)에서 문단 `lo-1` 까지의 흐름 end
+///   ([`flow_end_through`]). 없으면 범위는 그 자리에 둔다.
+/// - `range_old_end`: 뒤 문단의 저장 위치가 기준으로 삼는 흐름(끼우기 전 지금 문서)에서 옛 범위 끝까지의 흐름 end. 없으면 뒤는 그대로.
+///
+/// 업스트림 편집 계산(`recalculate_section_vpos`, 끼운 범위를 새 문단으로)으로 이으면 되살린 문단의 쪽·단 리셋이 지워지고 바로 뒤 문단의
+/// 위아래 배치 점유(#8440)가 사라진다 — 편집 없는 제자리 복원 123 사례 중 쪽 수 8·그림 53 이 바뀌었다(docs/collab-stage8.md 기록).
+pub(crate) fn shift_range_vpos(paras: &mut [Paragraph], lo: usize, n: usize, prev_old_end: Option<i32>, range_old_end: Option<i32>) {
+    if lo > 0 && n > 0 {
+        shift_after(paras, lo - 1, lo + n, prev_old_end);
+    }
+    if let Some(at) = (lo + n).checked_sub(1) {
+        if at + 1 < paras.len() {
+            shift_after(paras, at, paras.len(), range_old_end);
+        }
+    }
+}
+
 /// 정본 쪽: 범위 표시 state 를 읽은 문서 `core`(= S)의 구역 `sec` 에서 범위 밖 문단(앞 `[0, lo)`, 뒤 E `[lo+before, ..)` → S
 /// `[lo+after, ..)`)마다, 그대로는 E(`base`)와 다르고 내보내기 조판 값을 지운 내용은 같으면 E 의 문단으로 바꾸고, 받은 쪽의 줄 세로
 /// 위치를 다시 잇는다(모듈 설명 — 범위 뒤는 `relink` 방식으로). 그래서 생긴 S′ 가 S 와 다르면 그 구역의 원본 바이트를 버리고 파생

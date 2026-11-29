@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 
 use super::renum::{self, Carried, List};
 use super::{cell_space_of, classify, touches, Conc, Rec, Space, TOp, Touch};
+use crate::collab::range_adopt::{flow_end_through, shift_range_vpos};
 use crate::collab::CollabCore;
 use crate::document_core::DocumentCore;
 use crate::error::HwpError;
@@ -392,11 +393,14 @@ impl DocInfoMark {
 /// 8단계 E1: 엔진이 확정 스냅샷(기준)을 주면 `mark` 는 기준의 앞부분이고(BinData 는 재료 때 길이), `carried` 는 재료 문단이
 /// 가리키는 기준 이상 항목이다 — 다시 만들 때 지금 문서에 다시 매긴다. 기준이 없으면 `mark` 는 재료 때 목록 전체이고
 /// `carried` 는 비어 있다(전과 같다).
+///
+/// `prev_end` 는 재료를 만든 때 문단 `lo-1` 까지의 흐름 end — 다시 만들 때 재료 문단을 지금 앞 문단 끝에 평행 이동으로 잇는다.
 struct Recipe {
     section: usize,
     paras: Vec<Paragraph>,
     mark: DocInfoMark,
     carried: Carried,
+    prev_end: Option<i32>,
 }
 
 thread_local! {
@@ -444,29 +448,28 @@ fn bad(detail: impl Into<String>) -> HwpError {
     HwpError::RenderError(format!("범위 복원: {}", detail.into()))
 }
 
-/// 지금 문서 구역 `section` 의 [lo, lo+n) 을 `paras` 로 바꾼다 — 업스트림 `restore_delete_fragment_native`·붙여넣기와
-/// 같은 순서(구역 원본 바이트 버림 → 끼우기 → 줄 세로 위치 다시 잇기 → 파생 상태 재구성).
-fn splice(core: &mut DocumentCore, section: usize, lo: usize, n: usize, paras: &[Paragraph]) -> Result<(), HwpError> {
-    let hwp3 = core.document.layout_profile().hwp3_layout();
+/// 지금 문서 구역 `section` 의 [lo, lo+n) 을 `paras` 로 바꾼다(구역 원본 바이트 버림 → 끼우기 → 줄 세로 위치 평행 이동 → 파생 상태
+/// 재구성). 되살린 문단은 원래 흐름의 세로 위치를 들고 있다 — `prev_old_end`(그 흐름에서 문단 lo-1 까지의 흐름 end)로 지금 앞 문단
+/// 끝에 옮기고, 뒤 문단은 범위 끝이 움직인 만큼 옮긴다(`range_adopt::shift_range_vpos` — 8단계: 업스트림 편집 계산으로 다시 이으면
+/// 리셋과 #8440 점유가 사라졌다). 이렇게 만든 state 의 범위 표시는 잇기 종류 `"shift"` 다(정본이 같은 계산으로 받는다).
+fn splice(core: &mut DocumentCore, section: usize, lo: usize, n: usize, paras: &[Paragraph], prev_old_end: Option<i32>) -> Result<(), HwpError> {
     let sec = core.document.sections.get_mut(section).ok_or_else(|| bad(format!("구역 {section} 없음")))?;
     if lo + n > sec.paragraphs.len() {
         return Err(bad(format!("구역 {section} 의 [{lo}, {}) 가 문단 수 {} 를 넘음", lo + n, sec.paragraphs.len())));
     }
+    let range_old_end = (lo + n).checked_sub(1).and_then(|i| flow_end_through(&sec.paragraphs, i));
     sec.raw_stream = None;
     sec.raw_provenance = None;
     sec.paragraphs.splice(lo..lo + n, paras.iter().cloned());
-    // 되살린 문단은 원래 흐름의 세로 위치를 들고 있다 — 지금 흐름에 다시 잇는다(새로 끼운 구간은 리셋 보존에서 뺀다)
-    crate::renderer::composer::recalculate_section_vpos(
-        &mut sec.paragraphs,
-        lo,
-        Some(lo..lo + paras.len()),
-        None,
-        &core.styles,
-        core.dpi,
-        hwp3,
-    );
+    shift_range_vpos(&mut sec.paragraphs, lo, paras.len(), prev_old_end, range_old_end);
     core.rebuild_derived_state();
     Ok(())
+}
+
+/// 문서 `doc` 구역 `section` 의 문단 `lo-1` 까지의 흐름 end(`lo == 0` 이거나 줄 있는 문단이 없으면 None).
+fn prev_end_of(doc: &Document, section: usize, lo: usize) -> Option<i32> {
+    let p = lo.checked_sub(1)?;
+    flow_end_through(&doc.sections.get(section)?.paragraphs, p)
 }
 
 impl CollabCore {
@@ -482,13 +485,15 @@ impl CollabCore {
 
     /// 재료를 만든다. `paras` 는 지금 문서 구역 `section` 에 막 놓인 문단(참조가 지금 문서 번호), `src` 는 그 문단을 뜬
     /// 문서의 DocInfo 표시, `base` 는 엔진의 확정 스냅샷 id(8단계 E1 — 없거나 찾지 못하면 전과 같은 재료).
-    fn make_recipe(&self, section: usize, mut paras: Vec<Paragraph>, src: DocInfoMark, base: Option<u32>) -> Recipe {
+    /// 재료 — `paras` 는 지금 문서 구역 `section` 의 `lo` 부터 놓인 문단이다(`prev_end` 를 지금 문서에서 잰다).
+    fn make_recipe(&self, section: usize, lo: usize, mut paras: Vec<Paragraph>, src: DocInfoMark, base: Option<u32>) -> Recipe {
+        let prev_end = prev_end_of(&self.inner.document, section, lo);
         let Some(b) = base.and_then(|id| self.collab_snapshot(id)) else {
-            return Recipe { section, paras, mark: src, carried: Vec::new() };
+            return Recipe { section, paras, mark: src, carried: Vec::new(), prev_end };
         };
         let mark = DocInfoMark::based(&DocInfoMark::of(b), &src);
         let carried = renum::carry(&self.inner.document.doc_info, &|l| mark.base_len(l), &mut paras);
-        Recipe { section, paras, mark, carried }
+        Recipe { section, paras, mark, carried, prev_end }
     }
 
     /// 범위 복원을 할 수 있는가. `spec = {section, src: {lo, n}, dst: {lo, n}, counts?}` — 스냅샷의 src 를 지금 문서의 dst
@@ -536,8 +541,9 @@ impl CollabCore {
         let (dlo, dn) = span_of(&spec["dst"], "dst")?;
         let snap = self.studio_snapshot(snapshot_id).expect("위에서 확인한 스냅샷");
         let (paras, src) = (snap.sections[section].paragraphs[slo..slo + sn].to_vec(), DocInfoMark::of(snap));
-        splice(&mut self.inner, section, dlo, dn, &paras)?;
-        let recipe = self.make_recipe(section, paras, src, base_of(spec));
+        let prev_old_end = prev_end_of(snap, section, slo);
+        splice(&mut self.inner, section, dlo, dn, &paras, prev_old_end)?;
+        let recipe = self.make_recipe(section, dlo, paras, src, base_of(spec));
         Ok(keep_recipe(recipe))
     }
 
@@ -546,14 +552,14 @@ impl CollabCore {
     pub fn undo_reapply_range(&mut self, recipe_id: u32, spec: &Value) -> Result<(), HwpError> {
         let (lo, n) = span_of(spec, "dst")?;
         let section = spec.get("section").and_then(Value::as_u64).ok_or_else(|| bad("section 이 없음"))? as usize;
-        let (mut paras, mark, carried) = RECIPES.with(|r| -> Result<_, HwpError> {
+        let (mut paras, mark, carried, prev_end) = RECIPES.with(|r| -> Result<_, HwpError> {
             let r = r.borrow();
             let recipe = r.1.get(&recipe_id).ok_or_else(|| bad(format!("복원 재료 {recipe_id} 없음")))?;
             if recipe.section != section {
                 return Err(bad("구역이 다름"));
             }
             recipe.mark.matches(&self.inner.document).map_err(bad)?;
-            Ok((recipe.paras.clone(), recipe.mark.clone(), recipe.carried.clone()))
+            Ok((recipe.paras.clone(), recipe.mark.clone(), recipe.carried.clone(), recipe.prev_end))
         })?;
         // 8단계 E1: 내 미확정이 덧붙인 항목을 지금 문서에 다시 매긴다(끼우기 전 — 줄 위치 계산이 새 항목을 본다). 끼우기가
         // 실패하면 부르는 쪽이 이 state 를 버리고, 덧붙인 항목은 다음 되감기 때 사라진다.
@@ -564,12 +570,18 @@ impl CollabCore {
         if renum::apply(&mut doc.doc_info, &|l| mark.base_len(l), &carried, &mut paras).map_err(bad)? {
             self.inner.rebuild_resolved_styles();
         }
-        splice(&mut self.inner, section, lo, n, &paras)
+        splice(&mut self.inner, section, lo, n, &paras, prev_end)
     }
 
     /// U3-b: 지금 DocInfo 의 표시(플러그인이 조각 명령마다 실행 직후 떠 둔다 — 조각은 DocInfo 를 들고 있지 않다).
     pub fn docinfo_mark(&self) -> Value {
         DocInfoMark::of(&self.inner.document).json()
+    }
+
+    /// 8단계: 구역 `section` 의 문단 `para` 까지의 흐름 end(줄 있는 마지막 문단의 끝 — `range_adopt::flow_end_through`). U3-b 는 조각
+    /// 명령 직후 범위 앞 문단에서 재어 두었다가 조각 복원의 `prevEnd` 로 넘긴다(조각은 앞 문단 끝을 들고 있지 않다).
+    pub fn flow_end(&self, section: usize, para: usize) -> Option<i32> {
+        flow_end_through(&self.inner.document.sections.get(section)?.paragraphs, para)
     }
 
     /// U3-b: 삭제 조각(업스트림 `fragment_store`)의 (구역, 시작 문단, 끝 문단, 캡처 때 구역 문단 수).
@@ -623,10 +635,12 @@ impl CollabCore {
         let (dlo, dn) = span_of(&spec["dst"], "dst")?;
         let pos = self.inner.fragment_store.iter().position(|(fid, _)| *fid == frag_id).expect("위에서 확인한 조각");
         let paras = self.inner.fragment_store[pos].1.captured_paras.clone();
-        splice(&mut self.inner, section, dlo, dn, &paras)?;
+        // 조각은 앞 문단 끝을 들고 있지 않다 — 엔진이 명령 직후 잰 값(`prevEnd`, 지우기는 앞 문단을 건드리지 않는다)을 쓴다
+        let prev_old_end = spec.get("prevEnd").and_then(Value::as_i64).map(|v| v as i32);
+        splice(&mut self.inner, section, dlo, dn, &paras, prev_old_end)?;
         self.inner.fragment_store.remove(pos);
         let mark = DocInfoMark::parse(mark).expect("위에서 확인한 표시");
-        let recipe = self.make_recipe(section, paras, mark, base_of(spec));
+        let recipe = self.make_recipe(section, dlo, paras, mark, base_of(spec));
         Ok(keep_recipe(recipe))
     }
 
@@ -910,7 +924,7 @@ impl CollabCore {
         Ok(match found {
             Ok((section, lo, before, after)) => {
                 let paras = now.sections[section].paragraphs[lo..lo + after].to_vec();
-                let recipe = keep_recipe(self.make_recipe(section, paras, DocInfoMark::of(now), base));
+                let recipe = keep_recipe(self.make_recipe(section, lo, paras, DocInfoMark::of(now), base));
                 json!({ "range": { "section": section, "lo": lo, "before": before, "after": after }, "recipe": recipe })
             }
             Err(reason) => json!({ "reason": reason }),
@@ -925,7 +939,7 @@ impl CollabCore {
             return Err(bad("문단 범위 밖"));
         }
         let paras = paras[lo..lo + n].to_vec();
-        Ok(keep_recipe(self.make_recipe(section, paras, DocInfoMark::of(&self.inner.document), base)))
+        Ok(keep_recipe(self.make_recipe(section, lo, paras, DocInfoMark::of(&self.inner.document), base)))
     }
 }
 
@@ -1003,6 +1017,12 @@ mod js {
         #[wasm_bindgen(js_name = collabDocInfoMark)]
         pub fn collab_docinfo_mark(&self) -> String {
             self.docinfo_mark().to_string()
+        }
+
+        /// 8단계: 구역의 문단까지의 흐름 end(HWPUNIT, 없으면 undefined) — U3-b 가 조각 복원의 `prevEnd` 로 넘긴다.
+        #[wasm_bindgen(js_name = collabFlowEnd)]
+        pub fn collab_flow_end(&self, section: u32, para: u32) -> Option<i32> {
+            self.flow_end(section as usize, para as usize)
         }
 
         /// 4단계 U3-b: 조각 복원을 범위로 할 수 있는가. `{ok, reason?, detail?}`.

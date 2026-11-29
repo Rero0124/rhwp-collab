@@ -8,6 +8,6 @@
     "test": "node --test \"test/*.test.mjs\""
   },
   "engines": {
-    "node": ">=23.6"
+    "node": "^22.18.0 || >=23.6.0"
   }
 }

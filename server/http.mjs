@@ -201,6 +201,18 @@ export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originA
         const body = await readBody(req, ADMIN_BODY_BYTES);
         return sendJson(res, 200, await api.disconnect(req, body));
       }
+      // 9단계 Q7: 판 올리기 준비(관리 키만) — 본문 {on}
+      if (pathname === '/admin/drain' && api.drain) {
+        if (req.method !== 'POST') return sendJson(res, 405, { error: 'method' }, { allow: 'POST' });
+        if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' }, closeUnread(req, res));
+        try {
+          await api.beforeAdmin(req);
+        } catch (error) {
+          return sendError(res, error, closeUnread(req, res));
+        }
+        const body = await readBody(req, ADMIN_BODY_BYTES);
+        return sendJson(res, 200, await api.drain(req, body));
+      }
       // 9단계 P6: 받아 간 뒤 지우기(관리 키만) — 본문 {seq}
       const taken = /^\/admin\/rooms\/([^/]+)\/taken$/.exec(pathname);
       if (taken && api.taken) {

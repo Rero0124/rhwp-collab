@@ -339,6 +339,34 @@ test('9단계 P3: 연결 중 만료로 서버가 닫으면 끊김 안내 없이 
   s.dispose();
 });
 
+test('9단계 Q7: draining 은 연결을 둔 채 안내만, 서버 판이 바뀌면(incompatible) 확정 안 된 편집 수를 싣고 나간다 — 다시 붙지 않는다', async () => {
+  const { s, clock, net, h } = await joined();
+  await net.deliver({ type: 'draining' });
+  const lines = h.events.filter((e) => e.type === 'notice' && e.notice.code === 'draining').flatMap((e) => noticeTexts(e.notice));
+  assert.equal(lines.length, 1);
+  assert.match(lines[0].text, /새 판으로 올립니다/);
+  assert.equal(s.phase === 'left', false, '연결은 그대로');
+  // 서버가 내려간 동안 친 글(보내지 못함) → 새 엔진으로 다시 뜬 서버가 incompatible
+  await net.drop();
+  edit(s, h, 'q');
+  await settle();
+  await clock.advance(1000);
+  await net.open();
+  await net.deliver({ type: 'incompatible', engine: 'NEW-ENGINE' });
+  const [left] = h.of('left');
+  assert.deepEqual(left.reason, { code: 'incompatible', unsent: 1 });
+  const banner = leftBanner(left.reason);
+  assert.equal(banner.kind, 'incompatible');
+  assert.match(banner.text, /판이 바뀌었습니다\. 새로고침하면 새 판으로 다시 들어옵니다/);
+  assert.match(banner.text, /확정하지 않은 편집 1건은 이 화면에만 있고 새로고침하면 사라집니다\. 남기려면 먼저 파일로 저장하세요/);
+  const n = net.conns.length;
+  await clock.advance(60_000);
+  assert.equal(net.conns.length, n, '나간 뒤에는 다시 붙지 않음');
+  // 확정 안 된 편집이 없으면 그 말은 붙이지 않는다
+  assert.equal(leftBanner({ code: 'incompatible', unsent: 0 }).text, '공동편집 서버의 판이 바뀌었습니다. 새로고침하면 새 판으로 다시 들어옵니다');
+  s.dispose();
+});
+
 test('9단계 P3: changed 는 지금 토큰으로 곧바로 다시 붙어 새 권한(admitted)을 받고, revoked 는 나간다', async () => {
   const { s, clock, net, h, tokens } = await joined();
   await net.deliver({ type: 'unauthorized', reason: 'changed' });

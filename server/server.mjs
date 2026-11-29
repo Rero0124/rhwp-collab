@@ -45,7 +45,11 @@ import {
   CLOSE_HELLO_TIMEOUT, CLOSE_LIMITED, CONNECTION_RETRY_MS, ConcurrentCount, KeyedRate, MAX_CURSOR_BYTES, MAX_PRE_HELLO_BYTES,
   MAX_QUEUED_BATCHES, RateWindow, checkLimits, clientAddress, cursorFields, limitsFromEnv, wsPathMatches,
 } from './limits.mjs';
-import { CATALOG, ENGINE_FINGERPRINT } from '../collab-client/src/engine/catalog.ts';
+import { assertNodeVersion } from './node-version.mjs';
+
+// 9단계 Q6: .ts 를 읽기 전에 Node 판을 본다(범위 밖이면 .ts import 의 알기 어려운 오류 대신 분명한 말로 멈춘다)
+assertNodeVersion();
+const { CATALOG, ENGINE_FINGERPRINT } = await import('../collab-client/src/engine/catalog.ts');
 
 /** digest 를 보관하는 최근 seq 수 (§5 digest 규칙) */
 const DIGEST_WINDOW = 64;
@@ -626,6 +630,30 @@ export function startServer({
   };
 
   /** POST /admin/disconnect 본문 {room?, sub?} — 하나 이상. 관리 키는 본문을 읽기 전에 확인했다(beforeAdmin). */
+  /**
+   * 9단계 Q7 판 올리기 준비(비우기): 켜면 새 입장(hello — `unauthorized unavailable` 로 돌려보내 클라이언트는 물러섰다 다시
+   * 붙는다)·새 방(`POST /rooms` 503 draining)을 막고, 들어와 있는 참여자에게 `draining` 을 한 번 알린다(연결은 그대로 — 확정된
+   * 편집은 서버에 남는다). 끄면 다시 받는다. 운영자는 답의 participants 가 0 이 되기를(또는 정한 시간을) 기다린 뒤 서버를 닫고
+   * 새 판으로 띄운다 — 남아 있던 참여자는 다시 붙을 때 엔진 지문이 달라 `incompatible` 로 나가고 새로고침하라는 안내를 본다.
+   */
+  let draining = false;
+  const participants = () => [...rooms.values()].reduce((n, r) => n + r.clients.size, 0);
+  const setDraining = (on) => {
+    const was = draining;
+    draining = Boolean(on);
+    if (draining && !was) for (const r of rooms.values()) broadcast(r, { type: 'draining' });
+    const out = { draining, rooms: rooms.size, participants: participants() };
+    if (draining !== was) log(`판 올리기 준비 ${draining ? '켬(새 입장·새 방을 막음)' : '끔'} — 방 ${out.rooms}, 참여자 ${out.participants}`);
+    return out;
+  };
+  /** POST /admin/drain 본문 {on: true|false}(관리 키만) → {draining, rooms, participants} */
+  const adminDrain = async (req, raw) => {
+    let body;
+    try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'bad-json', '본문이 JSON 이 아니다'); }
+    if (typeof body?.on !== 'boolean') throw new HttpError(400, 'bad-request', 'on(true|false)이 필요하다');
+    return setDraining(body.on);
+  };
+
   const adminDisconnect = async (req, raw) => {
     let body;
     try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'bad-json', '본문이 JSON 이 아니다'); }
@@ -670,6 +698,8 @@ export function startServer({
       return send(ws, { type: 'error', error: 'hello 에 room·clientId 가 필요하다' });
     }
     ws.helloRoom = msg.room;
+    // 9단계 Q7: 판 올리기 준비 중 — 새 입장은 받지 않는다(물러섰다 다시 붙게)
+    if (draining) return unauthorized(ws, 'unavailable', '판 올리기 준비 중(새 입장을 막음)');
     if (!authOn) {
       const raw = typeof msg.name === 'string' ? msg.name : '';
       const name = entryName(raw);
@@ -1442,6 +1472,7 @@ export function startServer({
     const user = await authorizeHttp(req, null, ['create']);
     if (!canonical) throw new HttpError(501, 'no-canonical', '정본(COLLAB_CANONICAL)이 꺼져 있어 파일을 검사할 수 없다');
     if (closed) throw new HttpError(503, 'closing', '서버를 닫는 중이다');
+    if (draining) throw new HttpError(503, 'draining', '서버를 새 판으로 올리려고 새 방을 받지 않는다 — 잠시 뒤 다시 만든다');
     return user;
   };
 
@@ -1624,12 +1655,12 @@ export function startServer({
     api: {
       beforeCreate: beforeCreateRoom, createRoom: createRoomFromFile, download: downloadDocument, contentLoss: documentContentLoss,
       // 9단계 P3: 관리 API — 본문을 읽기 전에 관리 키를 본다
-      beforeAdmin: (req) => authorizeManage(req, null), disconnect: adminDisconnect,
+      beforeAdmin: (req) => authorizeManage(req, null), disconnect: adminDisconnect, drain: adminDrain,
       // 9단계 P6: 방 지우기·받아 간 뒤 지우기(관리 키만)
       deleteRoom: adminDeleteRoom, taken: adminTaken,
     },
     staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log, logPath: ids.path,
-    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
+    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(draining ? { draining: true } : {}), ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
     embedOnly: embedOnly ? { origins: embedOrigins } : null,
     // 9단계 P7: 편집기 HTML·업로드 페이지의 Content-Security-Policy
     htmlCsp, uploadCsp: uploadPageCsp,
@@ -1726,6 +1757,8 @@ export function startServer({
     disconnect: ({ room = null, sub = null } = {}, reason = 'revoked') => disconnectWhere({ room, sub }, reason),
     /** 9단계 P6: 방을 지운다(관리 API 와 같음) → {deleted, disconnected} | {changed} | null */
     deleteRoom: (name, { expectSeq } = {}) => deleteRoom(name, '직접 부름', { expectSeq }),
+    /** 9단계 Q7: 판 올리기 준비(관리 API POST /admin/drain 과 같음) → {draining, rooms, participants} */
+    drain: (on) => setDraining(on),
     /** 9단계 Q1 시험용: 보내는 중·다시 보낼 알림이 모두 끝날 때까지 */
     webhookIdle: () => notifier?.idle() ?? Promise.resolve(),
     /** 9단계 P6: 보존 기한을 지금 훑는다 → 지운 방 이름들 */

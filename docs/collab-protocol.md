@@ -202,7 +202,8 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 | `invalid` | `what`, `reason`, `batchId?` | 서버 정본이 적용하지 못했다. `ops` 면 보낸 쪽만(재동기화), `base` 면 연결을 닫는다 |
 | `forbidden` | `what`, `reason`, `batchId?` | 권한 밖(§2.5). 연결은 둔다 |
 | `unauthorized` | `reason` | 인증 실패(§2.4). 서버가 곧 닫는다(4401) |
-| `incompatible` | `engine` | 엔진 지문이 방과 다르다. 서버가 곧 닫는다 |
+| `incompatible` | `engine` | 엔진 지문이 방과 다르다. 서버가 곧 닫는다. 서버를 새 판으로 다시 띄웠을 때 옛 편집기가 다시 붙으면 이것을 받는다 — 클라이언트는 다시 붙지 않고 나가며, 서버가 확정하지 않은 내 편집 수와 함께 "판이 바뀌었습니다. 새로고침하면 새 판으로 다시 들어옵니다 — …N건은 이 화면에만 있고 새로고침하면 사라집니다. 남기려면 먼저 파일로 저장하세요"를 보인다(9단계 Q7) |
+| `draining` | — | 9단계 Q7: 서버가 판 올리기를 준비한다(`POST /admin/drain`) — 새 입장·새 방을 막았다. 연결은 그대로이고 편집도 계속 확정된다. 그때 방에 있던 참여자에게 한 번. 클라이언트는 "곧 … 새 판으로 올립니다. 하던 편집을 마무리해 주세요"를 보인다 |
 | `too-large` | `what`, `bytes`, `limit` | 메시지가 상한을 넘었다. 그 메시지는 버린다. `base` 였으면 닫는다. **9단계 P5 앞의 서버만** 보낸다 — 지금 서버는 넘는 메시지를 받는 도중에 1009 로 끊는다(§3) |
 | `limited` | `what`, `retryAfterMs`, `scope?` | 서버 한도에 걸렸다(§3.4). `what: "connections"`(`scope`: `address` = 같은 주소, `user` = 같은 사람)면 서버가 곧 닫는다(4429) — `retryAfterMs` 뒤에 다시 붙는다. `what: "resync"` 면 그 `resync` 를 미룬 것이다(연결은 둔다) — `retryAfterMs` 뒤에 다시 청한다 |
 | `diverged` | `seq` | 그 seq 의 digest 가 정본과 다르다(정본이 없는 서버는 처음 보고와 다르면 방 전체에) |
@@ -616,6 +617,18 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 - 실패: 401(관리 키 없음 `missing`·틀림 `invalid`), 400(본문이 JSON 이 아니거나 `room`·`sub` 가 없음), 405(POST 가 아님).
 - 서버를 직접 띄우는 바깥 시스템은 `startServer(…).disconnect({room?, sub?}, reason = "revoked")` 로 같은 일을 한다.
 
+### `POST /admin/drain` — 판 올리기 준비(비우기) (9단계 Q7, 서버끼리)
+
+- 인증: 관리 키만(`POST /admin/disconnect` 와 같다). 본문 `{on: true|false}`. 답 `200 {draining, rooms: 메모리의 방 수, participants: 들어와
+  있는 연결 수}` — 다시 불러도 된다(켜 둔 채 `{on: true}` 를 다시 보내 participants 를 본다. 알림은 처음 켤 때 한 번).
+- 켜면: 새 `hello` 는 `unauthorized {reason: "unavailable"}`(클라이언트는 물러섰다 다시 붙는다 — 서버를 새 판으로 올린 뒤 붙으면
+  `incompatible`), `POST /rooms` 는 `503 {error: "draining"}`, `GET /healthz` 에 `draining: true`. 들어와 있는 참여자에게 `draining`.
+- 끄면 다시 받는다. 서버를 닫으면 풀린다(서버를 직접 띄운 쪽은 `startServer(…).drain(on)`).
+- 운영 차례(README "운영 중인 서버의 판 올리기"): 켜기 → participants 가 0 이 되거나 정한 시간이 지나기를 기다림 → 서버를 닫음(저장소가
+  있으면 저장본을 쓴다) → 새 판으로 띄움. 새 판의 서버는 저장소의 방을 새 엔진의 새 세대로 연다(저장본이 마지막 seq 를 덮으면
+  그것을, 아니면 기록을 새 엔진으로 재생해 새 기준점으로 — 3단계 S3-3). 서버에 확정된 편집은 남고, 확정되지 않은 편집은 그
+  편집기 화면에만 남는다.
+
 ### `DELETE /rooms/{room}` — 방 지우기 (9단계 P6, 서버끼리)
 
 - 서버가 들고 있는 그 방의 문서 사본과 편집 기록(기준점·기록·사용자 저장본·meta — 저장소의 방 폴더)을 통째로 지운다.
@@ -667,7 +680,7 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 ### 그 밖
 
 - `GET /upload`: 업로드 페이지(`#token=<create 토큰>` 으로 연다). 방을 만들고 권한별 링크를 보여 준다.
-- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed}`. `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
+- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed, draining?}`(`draining: true` 는 판 올리기 준비 중 — 9단계 Q7). `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
   암호 문서를 받는지(`COLLAB_ALLOW_ENCRYPTED`), `distributionAllowed` 는 배포용 문서를 받는지(`COLLAB_ALLOW_DISTRIBUTION`, 9단계). 인증 없이 누구나 볼 수 있으므로 비밀이 아닌 설정만 싣는다. 편집기는 이것으로
   "공동편집 시작" 메뉴를 보일지, 토큰이 필요한지 정한다.
 - 그 밖의 `GET`: `COLLAB_STATIC_DIR` 의 정적 파일(빌드한 편집기). 같은 출처로 띄우면 편집기 주소는

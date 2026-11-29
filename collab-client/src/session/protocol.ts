@@ -19,6 +19,8 @@ export type ServerMessage =
   | { type: 'reject'; seq: number; batchId?: string }
   | { type: 'diverged'; seq: number }
   | { type: 'incompatible'; engine: string }
+  // 9단계 Q7: 서버가 판 올리기를 준비한다(새 입장을 막음) — 하던 편집을 마무리하라는 안내. 연결은 그대로
+  | { type: 'draining' }
   | { type: 'too-large'; what: string; bytes: number; limit: number }
   | { type: 'invalid'; what: 'ops' | 'base'; reason: string; batchId?: string }
   | { type: 'cursor'; clientId: string; name: string; seq: number; caret: TextCaret | null }

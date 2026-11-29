@@ -235,6 +235,11 @@
         status($('status'), '문서가 커서 여는 데 너무 오래 걸립니다. 공동편집으로 쓰기 어렵습니다', 'err');
         return;
       }
+      // 9단계 Q7: 서버가 판 올리기를 준비한다(새 방을 받지 않음)
+      if (body.error === 'draining') {
+        status($('status'), '곧 공동편집 서버를 새 판으로 올립니다. 잠시 뒤 다시 만들어 주세요', 'err');
+        return;
+      }
       // 9단계 P1: 배포용 문서(서버 설정 COLLAB_ALLOW_DISTRIBUTION 이 꺼져 있음 — 기본)
       if (body.error === 'distribution') {
         status($('status'), '배포용 문서는 공동편집할 수 없습니다. rhwp 로 저장하면 복사·인쇄 제한이 풀립니다', 'err');

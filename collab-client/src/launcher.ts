@@ -145,6 +145,8 @@ export function createErrorText(status: number, body: { error?: string; reason?:
   if (status === 403) return '이 토큰으로는 방을 만들 수 없습니다(create 권한 없음)';
   if (body?.error === 'encrypted' || body?.reason === 'encrypted') return ENCRYPTED_TEXT;
   if (body?.error === 'distribution') return DISTRIBUTION_TEXT;
+  // 9단계 Q7: 서버가 판 올리기를 준비한다
+  if (body?.error === 'draining') return '곧 공동편집 서버를 새 판으로 올립니다. 잠시 뒤 다시 만들어 주세요';
   // 6단계 S2: COLLAB_ROUNDTRIP=block 서버는 rhwp 가 다 다루지 못하는 문서로 방을 만들지 않는다
   if (body?.error === 'roundtrip') return roundtripBlockedText(body.roundtrip);
   if (status === 413) return '문서가 너무 커서 방을 만들 수 없습니다';

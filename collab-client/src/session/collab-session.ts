@@ -124,7 +124,9 @@ export type Notice =
   | { code: 'encrypted-source' }
   | { code: 'roundtrip'; result: RoundtripResult }
   /** 9단계 P5: 서버의 연결 수 한도에 걸렸다(scope: user = 같은 사람, address = 같은 주소) — retryAfterMs 뒤 다시 붙는다 */
-  | { code: 'limited'; scope: 'address' | 'user'; retryAfterMs: number };
+  | { code: 'limited'; scope: 'address' | 'user'; retryAfterMs: number }
+  /** 9단계 Q7: 서버가 판 올리기를 준비한다 — 곧 끊긴다 */
+  | { code: 'draining' };
 
 export type ResyncCause =
   | { code: 'seq-gap'; expected: number; got: number; during: 'ops' | 'catchup' }
@@ -139,7 +141,8 @@ export type ResyncCause =
 
 export type LeaveReason =
   | { code: 'swapped' }
-  | { code: 'incompatible' }
+  /** 엔진 지문이 방(서버)과 다르다 — 서버 판이 바뀌었다. unsent = 서버가 확정하지 않은 내 편집 수(9단계 Q7) */
+  | { code: 'incompatible'; unsent: number }
   | { code: 'encrypted' }
   | { code: 'base-too-large' }
   | { code: 'base-invalid'; reason: string }
@@ -870,7 +873,11 @@ export class CollabSession {
         return;
       case 'diverged': return this.requestResync({ code: 'diverged', seq: msg.seq });
       case 'incompatible':
-        this.leave({ code: 'incompatible' });
+        // 9단계 Q7: 서버를 새 엔진으로 다시 띄웠다 — 확정되지 않은 내 편집은 이 화면에만 남는다(안내에 수를 싣는다)
+        this.leave({ code: 'incompatible', unsent: this.engine.pendingCount });
+        return;
+      case 'draining':
+        this.notice({ code: 'draining' });
         return;
       case 'invalid':
         if (msg.what === 'base') { this.leave({ code: 'base-invalid', reason: msg.reason }); return; }

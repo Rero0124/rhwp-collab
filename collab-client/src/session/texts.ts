@@ -68,8 +68,14 @@ export function noticeTexts(n: Notice): NoticeLine[] {
     case 'encrypted-source': return [{ text: ENCRYPTED_NOTICE, kind: 'encrypted-source' }];
     case 'roundtrip': return [{ text: roundtripText(n.result), kind: 'roundtrip' }];
     case 'limited': return [{ text: limitedText(n.scope, n.retryAfterMs), kind: 'limited' }];
+    case 'draining': return [{ text: DRAINING_NOTICE, kind: 'draining' }];
   }
 }
+
+/** 9단계 Q7: 서버가 판 올리기를 준비한다(새 입장을 막았다) — 곧 끊긴다 */
+export const DRAINING_NOTICE = '곧 공동편집 서버를 새 판으로 올립니다. 하던 편집을 마무리해 주세요 — 서버에 확정된 편집은 그대로 남고, 올린 뒤 새로고침하면 다시 들어옵니다';
+/** 9단계 Q7: 서버 판이 바뀌어 이 화면으로는 다시 들어갈 수 없다 */
+export const INCOMPATIBLE_TEXT = '공동편집 서버의 판이 바뀌었습니다. 새로고침하면 새 판으로 다시 들어옵니다';
 
 /** 재동기화·동기화 깨짐의 까닭(진단 겸 배너) */
 export function resyncCauseText(c: ResyncCause): string {
@@ -91,7 +97,7 @@ export const desyncedBannerText = (c: ResyncCause) => `동기화가 깨졌습니
 export function leaveText(r: LeaveReason): string {
   switch (r.code) {
     case 'swapped': return '다른 문서로 바뀌었습니다';
-    case 'incompatible': return '엔진 버전이 방과 다릅니다. 새로고침하세요';
+    case 'incompatible': return INCOMPATIBLE_TEXT;
     case 'encrypted': return ENCRYPTED_REFUSED;
     case 'base-too-large': return '문서가 커서 공동편집을 시작할 수 없습니다';
     case 'base-invalid': return `서버가 이 문서를 열지 못했습니다 (${r.reason})`;
@@ -106,6 +112,13 @@ export function leaveText(r: LeaveReason): string {
 export function leftBanner(r: LeaveReason): NoticeLine {
   if (r.code === 'unauthorized') {
     return { text: `${leaveText(r)}${r.unsent > 0 ? ` — 보내지 못한 편집 ${r.unsent}건은 이 화면에만 있습니다` : ''}`, kind: 'unauthorized' };
+  }
+  // 9단계 Q7: 새로고침하면 이 화면의 문서는 서버 문서로 바뀐다 — 확정되지 않은 편집이 있으면 먼저 파일로 남기게 한다
+  if (r.code === 'incompatible') {
+    return {
+      text: `${leaveText(r)}${r.unsent > 0 ? ` — 서버가 확정하지 않은 편집 ${r.unsent}건은 이 화면에만 있고 새로고침하면 사라집니다. 남기려면 먼저 파일로 저장하세요` : ''}`,
+      kind: 'incompatible',
+    };
   }
   return { text: `공동편집에서 나왔습니다 (${leaveText(r)})`, kind: 'desynced' };
 }

@@ -261,10 +261,10 @@ index e8e68c7e..09eafe29 100644
      (UNIX_EPOCH_TICKS
          + time.timestamp() * TICKS_PER_SECOND
 diff --git a/src/model/paragraph.rs b/src/model/paragraph.rs
-index 65d4ed29..8defab54 100644
+index 65d4ed29..5246bfa8 100644
 --- a/src/model/paragraph.rs
 +++ b/src/model/paragraph.rs
-@@ -1726,7 +1726,20 @@ impl Paragraph {
+@@ -1726,7 +1726,34 @@ impl Paragraph {
              } else {
                  0
              };
@@ -282,7 +282,21 @@ index 65d4ed29..8defab54 100644
 +                        && keeps_boundary_text_outside(self.controls.get(range.control_idx))
 +                })
 +                .count() as u32;
-+            char_end(self.char_offsets.len() - 1) + (trailing_ctrl_count + outside_ends) * 8
++            // cc-rhwp 패치(0001, 업스트림 이슈 #9630 — 덮어 치기 꼴): 글을 모두 지운 하이퍼링크(빈 범위)가 문단 끝에 있으면, 친 글은
++            // 범위로는 링크 밖(뒤)이므로 원시 위치도 그 시작·끝 두 슬롯 뒤여야 한다(링크 글을 통째로 덮어 치면 이 꼴이 된다). 빈 블록
++            // 책갈피·빈 날짜·파일 경로 코드는 친 글을 품으므로(아래 absorbing_ends·5-1) 여기에 들지 않는다.
++            // 지킴 시험: collab-core `overwriting_a_paragraph_end_link_keeps_the_empty_link_through_save`.
++            let empty_link_slots = 2 * self
++                .field_ranges
++                .iter()
++                .filter(|range| {
++                    range.start_char_idx == text_len
++                        && range.end_char_idx == text_len
++                        && matches!(self.controls.get(range.control_idx),
++                            Some(Control::Field(field)) if field.field_type == FieldType::Hyperlink)
++                })
++                .count() as u32;
++            char_end(self.char_offsets.len() - 1) + (trailing_ctrl_count + outside_ends + empty_link_slots) * 8
          } else {
              // 텍스트가 비어있을 때: 기존 컨트롤 뒤에 삽입 (각 컨트롤 = 8 code units)
              (self.controls.len() as u32) * 8

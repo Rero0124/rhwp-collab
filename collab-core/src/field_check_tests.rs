@@ -15,29 +15,33 @@ fn field_losses(report: &Value) -> Vec<Value> {
     report["losses"].as_array().unwrap().iter().filter(|l| l["code"] == "fieldListChanged").cloned().collect()
 }
 
-/// #9630 ③: 링크가 든 문단의 첫 글자 지우기(8 연산) — 저장하면 링크가 사라진다
-fn link_lost_by_deleting_the_first_char() -> CollabCore {
+/// #9630 ②(개체 앞에 넣기): 글 없는 문단에 [표, 빈 하이퍼링크] 가 같은 자리일 때 그 자리에 글을 넣는다 — 저장하면 링크가 사라진다.
+/// (③ 의 글 지우기 재현은 11단계 S2 의 0001 고침으로 고쳐져 여기서 쓰지 않는다 — 그 재현의 글 넣기가 문단 끝 빈 링크 뒤에 치는 꼴이다)
+fn link_lost_by_typing_before_a_table_and_an_empty_link() -> CollabCore {
     let mut c = CollabCore::new(blank());
-    c.create_table_native(0, 0, 0, 2, 2).unwrap();
-    c.insert_text_native(0, 0, 0, "동집한한").unwrap();
-    c.replace_body_text_local_native(0, 1, 0, 0, "한동").unwrap();
-    c.delete_range_native(0, 0, 3, 1, 1, None).unwrap();
-    c.insert_hyperlink_native(&HyperlinkTarget::body(0, 0), 2, 4, "https://example.com/9").unwrap();
-    c.delete_text_native(0, 0, 1, 6).unwrap();
-    c.insert_text_native(0, 0, 1, "글").unwrap();
-    c.delete_text_native(0, 0, 0, 1).unwrap();
+    let (off, after) = crate::document_core::helpers::logical_to_text_offset(&c.document.sections[0].paragraphs[0], 0);
+    c.insert_text_at_caret_native(0, 0, off, after, "나한입력").unwrap();
+    c.create_table_native(0, 0, 14, 2, 2).unwrap();
+    c.replace_body_text_local_native(0, 2, 0, 0, "나가").unwrap();
+    c.create_table_native(0, 2, 1, 2, 2).unwrap();
+    c.insert_hyperlink_native(&HyperlinkTarget::body(0, 5), 0, 1, "https://example.com/2").unwrap();
+    c.merge_paragraph_native(0, 1).unwrap();
+    c.delete_range_native(0, 3, 0, 4, 3, None).unwrap();
+    c.delete_range_native(0, 2, 1, 3, 3, None).unwrap();
+    c.merge_paragraph_native(0, 1).unwrap();
+    c.replace_body_text_local_native(0, 1, 0, 0, "한집").unwrap();
     c
 }
 
 #[test]
-fn report_catches_a_link_lost_by_deleting_the_first_char_of_its_paragraph() {
-    let c = link_lost_by_deleting_the_first_char();
+fn report_catches_a_link_lost_by_typing_before_a_table_and_an_empty_link() {
+    let c = link_lost_by_typing_before_a_table_and_an_empty_link();
     let (_, report) = c.export_state_with_report().unwrap();
     let losses = field_losses(&report);
     assert_eq!(losses.len(), 1, "{report}");
     assert_eq!(losses[0]["subject"], "field");
     assert_eq!(losses[0]["reason"], "missingAfterSave");
-    assert_eq!(losses[0]["path"], "section[0]/para[0]");
+    assert_eq!(losses[0]["path"], "section[0]/para[1]");
     assert!(losses[0]["text"].as_str().unwrap().contains("hyperlink"), "{}", losses[0]["text"]);
     assert_eq!(report["count"].as_u64().unwrap() as usize, report["losses"].as_array().unwrap().len(), "count 에도 센다");
 }
@@ -77,7 +81,7 @@ fn unedited_documents_and_ordinary_edits_report_no_field_changes() {
 
 #[test]
 fn encrypted_download_reports_the_same_field_change() {
-    let c = link_lost_by_deleting_the_first_char();
+    let c = link_lost_by_typing_before_a_table_and_an_empty_link();
     let (bytes, report) = c.export_encrypted_with_report("pw").unwrap();
     assert!(!bytes.is_empty());
     let losses = field_losses(&report);
@@ -87,7 +91,7 @@ fn encrypted_download_reports_the_same_field_change() {
 
 #[test]
 fn roundtrip_check_reports_the_field_change_as_an_export_loss() {
-    let c = link_lost_by_deleting_the_first_char();
+    let c = link_lost_by_typing_before_a_table_and_an_empty_link();
     let report = c.roundtrip_check().unwrap();
     let export = report["lost"].as_array().unwrap().iter().find(|l| l["kind"] == "export").cloned();
     let export = export.unwrap_or_else(|| panic!("export 항목이 있어야 한다: {report}"));

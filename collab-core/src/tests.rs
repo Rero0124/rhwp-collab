@@ -2695,3 +2695,29 @@ fn hyperlink_survives_save_after_typing_at_its_end_and_inserting_a_picture() {
     assert_eq!(kinds(reloaded.get_field_list_json()), vec!["hyperlink"], "저장해 다시 열어도 링크가 남는다");
     assert_eq!(CollabCore::new(reloaded).id_audit()["danglingFieldEnds"], json!([]));
 }
+
+#[test]
+fn recipe_field_ids_are_renumbered_when_they_collide_with_a_memo_outside_the_range() {
+    // 9단계 Q12(R5 fm 시드 106): 범위 밖 겹침 집합이 메모 필드 번호를 빼서, 재료의 누름틀이 범위 밖 메모와 같은 번호면 새로 매기지
+    // 않았다(안전망 "번호가 새로 겹침" 거절). 범위 밖은 메모 필드 번호까지 본다.
+    use crate::model::control::Control;
+    let mut c = CollabCore::new(blank());
+    c.insert_text_native(0, 0, 0, "누름틀 문단").unwrap();
+    let end = c.document.sections[0].paragraphs[0].text.chars().count();
+    c.split_paragraph_native(0, 0, end, None).unwrap();
+    c.insert_text_native(0, 1, 0, "메모 문단").unwrap();
+    c.insert_click_here_field_at(0, 0, 0, "안내", "", "f", true).unwrap();
+    let memo: Value = serde_json::from_str(&c.insert_memo_json_native(0, 1, 0, 2, r#"{"author":"C","text":"m"}"#).unwrap()).unwrap();
+    let memo = memo["id"].as_u64().unwrap() as u32;
+    // 재료: 문단 0 사본의 누름틀이 기록 때 문서에서 메모와 같은 번호를 받은 꼴
+    let mut paras = vec![c.document.sections[0].paragraphs[0].clone()];
+    for x in &mut paras[0].controls {
+        if let Control::Field(f) = x {
+            f.field_id = memo;
+        }
+    }
+    assert!(super::id_audit::reidentify_if_colliding(&c.document, 0, 0, 1, &mut paras).unwrap(), "범위 밖 메모 번호와 겹치면 새로 매긴다");
+    let ids: Vec<u32> = paras[0].controls.iter().filter_map(|x| match x { Control::Field(f) => Some(f.field_id), _ => None }).collect();
+    assert_eq!(ids.len(), 1);
+    assert_ne!(ids[0], memo, "메모 번호는 비켜 간다");
+}

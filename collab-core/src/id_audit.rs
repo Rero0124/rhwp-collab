@@ -85,16 +85,15 @@ pub(crate) fn no_new_duplicates(base: &Document, now: &Document) -> Result<(), S
 }
 
 /// 재료 문단 `paras` 를 지금 문서 구역 `section` 의 [lo, lo+n) 에 끼우기 전: 재료가 든 개체 번호(instance id, 메모가 아닌 필드
-/// id)가 범위 밖에서 쓰이고 있으면 재료 전체에 새 번호를 매긴다(업스트림 붙여넣기의 번호 매기기 — 연결선·캡션·원본 바이트
+/// id)가 범위 밖에서 쓰이고 있으면(범위 밖은 메모 필드 번호까지 본다) 재료 전체에 새 번호를 매긴다(업스트림 붙여넣기의 번호 매기기 — 연결선·캡션·원본 바이트
 /// 사본까지 함께). 메모 필드 번호는 그대로 둔다 — 메모 목록·답글 관계가 그 번호로 이어지고, 재료의 메모는 바꿀 범위의 그 메모와
 /// 같아야 한다(`same_memos`). 새로 매겼으면 true.
 pub(crate) fn reidentify_if_colliding(doc: &Document, section: usize, lo: usize, n: usize, paras: &mut [Paragraph]) -> Result<bool, HwpError> {
     let mut outside = BTreeSet::new();
     for (i, s) in doc.sections.iter().enumerate() {
-        let mut add = |ps: &[Paragraph]| each_id(ps, |kind, id, _, memo| {
-            if !memo {
-                outside.insert((kind, id));
-            }
+        // 범위 밖 번호는 메모 필드 것도 센다 — 재료의 누름틀이 범위 밖 메모의 번호와 같으면 겹친다(R5 fm 시드 106)
+        let mut add = |ps: &[Paragraph]| each_id(ps, |kind, id, _, _| {
+            outside.insert((kind, id));
         });
         if i == section {
             let len = s.paragraphs.len();

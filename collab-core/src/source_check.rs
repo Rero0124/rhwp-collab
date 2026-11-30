@@ -16,6 +16,13 @@
 //! - 10단계 R2: 원본 XML 조각을 엄격한 읽기(이름공간까지 본다)가 거절해도 건너뛰지 않는다. 선언하지 않은 이름공간 접두어
 //!   때문이면 rhwp 처럼 관대하게 읽어 센다([`lenient_xml`] — 결과의 `sourceLenient`), 다른 까닭이면 그 조각을 `unreadable`(원본
 //!   쪽)로 센다. 업스트림 samples 에는 그런 원본 조각이 없다(암호 HWPX 의 조각 셋 밖 — 그 문서는 견주지 않는다).
+//! - 11단계 S1: 조각을 풀 때 상한([`Limits`] — rhwp 의 문서 열기 상한과 같다: XML 조각 256 MiB·그 밖 조각 512 MiB·든 XML 합
+//!   512 MiB, 모든 조각 합 1 GiB, HWP 레코드 스트림 256 MiB·합 512 MiB). 읽는 쪽에서 상한 + 1 바이트에서 끊고, 넘는 조각은 끝까지
+//!   풀지 않고 `toobig`("원본의 … 가 너무 큼")으로 센다. 견줄 XML 조각(저장본에도 있는 것)만 들고, 그 밖의 조각(그림, rhwp 가 버리는
+//!   조각)은 풀며 크기만 센다 — 원본에만 있는 큰 조각이 메모리를 쓰지 않는다. 저장본도 같은 상한.
+//! - 11단계 S4: 원본 zip 에 같은 이름(대소문자까지)의 항목이 둘 이상이면 그 이름을 `duplicate`("원본의 … 가 둘 이상")로 센다 —
+//!   rhwp 는 한 사본만 쓰고, 어느 것인지 알 수 없어 견주지 않는다. zip 상자는 이름으로 항목을 모으므로 가운데 목록을 직접 걷는다.
+//!   HWP(CFB)는 같은 저장소 안 같은 이름을 엄격한 읽기가 거절해 관대한 읽기로 견주고 `sourceWeak` 를 단다(R1 로 block 이 막는다).
 //!
 //! ## 허용 목록 — rhwp 의 정상 정규화(잃음이 아님)
 //!
@@ -58,7 +65,9 @@ pub(crate) struct Shrink {
     /// `part`(조각·스트림이 없음) · `element`(요소 수) · `text`(`hp:t` 글자 합) · `record`(레코드 태그 수) · `header`(머리 비트) ·
     /// `outline`(개요 8~10 수준을 쓰는 문단의 개요 번호) · `unreadable`(원본은 읽히는 XML·레코드 조각을 저장본에서 읽지 못함, 또는
     /// 10단계 R1 — 원본의 조각·레코드 스트림을 읽지 못해 견주지 못함: `name` 이 [`SOURCE_SIDE`]) ·
-    /// `emptied`(XML 이 아닌 조각·스트림 — 그림 등 — 이 원본에는 내용이 있는데 저장본에서 비었음, 9단계 P2 "BinData 도 원본 기준")
+    /// `emptied`(XML 이 아닌 조각·스트림 — 그림 등 — 이 원본에는 내용이 있는데 저장본에서 비었음, 9단계 P2 "BinData 도 원본 기준") ·
+    /// `toobig`(11단계 S1 — 푸는 크기가 [`Limits`] 를 넘어 끝까지 풀지 않음) · `duplicate`(11단계 S4 — 같은 이름의 zip 항목이 둘 이상).
+    /// `unreadable`·`toobig`·`duplicate` 는 `name` 이 [`SOURCE_SIDE`] 면 원본 쪽, 빈 문자열이면 저장본 쪽이다
     pub what: &'static str,
     /// 조각 이름·스트림 경로(`header` 는 `FileHeader`)
     pub part: String,
@@ -84,6 +93,10 @@ impl Shrink {
             "part" if s.part.starts_with('/') => format!("스트림 {}", s.part),
             "part" => format!("조각 {}", s.part),
             "unreadable" if s.name == SOURCE_SIDE => format!("원본의 {} 를 읽지 못함", s.part),
+            "toobig" if s.name == SOURCE_SIDE => format!("원본의 {} 가 너무 큼", s.part),
+            "toobig" => format!("{} 가 너무 큼(저장본)", s.part),
+            "duplicate" if s.name == SOURCE_SIDE => format!("원본의 {} 가 둘 이상", s.part),
+            "duplicate" => format!("{} 가 둘 이상(저장본)", s.part),
             "unreadable" => format!("{} 를 읽지 못함", s.part),
             "emptied" => format!("{} 의 내용이 비었음({}바이트 → 0)", s.part, s.before),
             "header" => format!("머리 비트 {}", s.name),
@@ -108,8 +121,13 @@ pub(crate) struct Compared {
 /// 두 바이트를 견준다. 원본을 읽지 못하면 Err(까닭).
 /// 줄어든 것은 안내에서 무거운 것부터 — 머리 비트(배포용 등), 없어진 조각·스트림, 개요, 글자, 그다음 요소·레코드 수.
 pub(crate) fn compare(orig: &[u8], out: &[u8], hwpx: bool) -> Result<Compared, String> {
-    let mut c = if hwpx { hwpx_shrinks(orig, out)? } else { hwp_shrinks(orig, out)? };
-    let rank = |s: &Shrink| ["header", "part", "emptied", "unreadable", "outline", "text"].iter().position(|w| *w == s.what).unwrap_or(6);
+    compare_with(orig, out, hwpx, &Limits::DEFAULT)
+}
+
+/// [`compare`] 를 주어진 상한으로(시험이 작은 상한을 넣는다)
+pub(crate) fn compare_with(orig: &[u8], out: &[u8], hwpx: bool, limits: &Limits) -> Result<Compared, String> {
+    let mut c = if hwpx { hwpx_shrinks(orig, out, limits)? } else { hwp_shrinks(orig, out, limits)? };
+    let rank = |s: &Shrink| ["header", "part", "emptied", "duplicate", "toobig", "unreadable", "outline", "text"].iter().position(|w| *w == s.what).unwrap_or(8);
     c.shrinks.sort_by_key(rank);
     Ok(c)
 }
@@ -133,18 +151,137 @@ const LABEL_DEFAULT: [(&str, &str); 11] = [
 
 const HWPML: &str = "http://www.hancom.co.kr/hwpml/";
 
-/// zip 의 조각들: 이름 → 내용(디렉터리 항목은 뺀다)과, 항목은 있는데 내용을 읽지 못한 조각 이름(CRC 가 틀림·모르는 압축 방식 등).
+/// 11단계 S1: 원본 대조가 조각을 풀 때의 상한 — rhwp 의 문서 열기 상한과 같거나 낮게. 선언 크기를 믿지 않고 읽는 쪽에서 끊는다
+/// (상한 + 1 바이트를 읽으면 멈춘다). 넘는 조각은 끝까지 풀지 않고 "… 가 너무 큼"으로 센다. 원본·저장본 양쪽에 같게 쓴다.
+/// 값을 정한 까닭(업스트림 samples 485 를 잰 것)은 docs/collab-stage11.md S1 기록.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Limits {
+    /// XML 조각 하나 — rhwp HWPX 읽기의 `MAX_XML_SIZE`(256 MiB)와 같다
+    pub xml_part: usize,
+    /// XML 이 아닌 조각 하나 — rhwp 의 `MAX_BINDATA_SIZE`(512 MiB)와 같다. 이런 조각은 풀며 세기만 하고 들지 않는다
+    pub other_part: usize,
+    /// 한쪽이 메모리에 드는 XML 의 합 — rhwp 의 `MAX_TOTAL_XML_BYTES`(512 MiB)와 같다
+    pub xml_total: usize,
+    /// 한쪽이 푸는 모든 조각의 합(푸는 데 드는 시간의 상한). rhwp 는 그림 등의 합에 상한이 없다
+    pub total: usize,
+    /// HWP 레코드 스트림 하나의 압축 해제 — rhwp HWP5 문서 열기의 스트림당 상한(256 MiB)과 같다
+    pub record_stream: usize,
+    /// HWP 레코드 스트림 압축 해제의 합 — rhwp HWP5 문서 열기의 누적 상한(512 MiB)과 같다
+    pub record_total: usize,
+}
+
+impl Limits {
+    pub(crate) const DEFAULT: Self = Self {
+        xml_part: crate::parser::hwpx::reader::MAX_XML_SIZE,
+        other_part: crate::parser::hwpx::reader::MAX_BINDATA_SIZE,
+        xml_total: crate::parser::hwpx::reader::MAX_TOTAL_XML_BYTES,
+        total: 1024 * 1024 * 1024,
+        record_stream: 256 * 1024 * 1024,
+        record_total: 512 * 1024 * 1024,
+    };
+}
+
+/// 한 조각을 읽은 결과가 아닌 것
+enum PartRead {
+    /// 상한을 넘었다(끝까지 풀지 않았다)
+    TooBig,
+    /// 읽지 못했다(CRC 가 틀림·모르는 압축 방식 등)
+    Unreadable,
+}
+
+/// 상한까지 읽어 든다 — 버퍼도 상한 + 1 바이트 넘게 키우지 않는다
+fn read_capped<R: Read>(r: &mut R, cap: usize) -> Result<Vec<u8>, PartRead> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = r.read(&mut chunk).map_err(|_| PartRead::Unreadable)?;
+        if n == 0 {
+            return Ok(buf);
+        }
+        if buf.len() + n > cap {
+            return Err(PartRead::TooBig);
+        }
+        if buf.len() + n > buf.capacity() {
+            let want = (buf.capacity() * 2).max(buf.len() + n).min(cap);
+            buf.reserve_exact(want - buf.len());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+/// 상한까지 풀며 크기만 센다(들지 않는다)
+fn drain_capped<R: Read>(r: &mut R, cap: usize) -> Result<u64, PartRead> {
+    let mut chunk = [0u8; 64 * 1024];
+    let mut total = 0usize;
+    loop {
+        let n = r.read(&mut chunk).map_err(|_| PartRead::Unreadable)?;
+        if n == 0 {
+            return Ok(total as u64);
+        }
+        total += n;
+        if total > cap {
+            return Err(PartRead::TooBig);
+        }
+    }
+}
+
+/// zip 의 조각들(디렉터리 항목은 뺀다).
 #[derive(Default)]
 struct ZipParts {
-    parts: BTreeMap<String, Vec<u8>>,
+    /// 읽은 조각 이름 → 푼 크기
+    sizes: BTreeMap<String, u64>,
+    /// 든 XML 조각의 내용 — [`zip_parts`] 의 `keep` 에 든 것만
+    xml: BTreeMap<String, Vec<u8>>,
+    /// 항목은 있는데 내용을 읽지 못한 조각(10단계 R1)
     unreadable: BTreeSet<String>,
+    /// 상한을 넘어 끝까지 풀지 않은 조각(11단계 S1)
+    too_big: BTreeSet<String>,
+    /// 같은 이름(대소문자까지)의 항목이 둘 이상인 조각(11단계 S4) — 어느 사본인지 알 수 없어 견주지 않는다
+    duplicate: BTreeSet<String>,
+}
+
+/// 11단계 S4: zip 가운데 목록의 항목 이름 가운데 둘 이상 나오는 것. zip 상자는 이름으로 항목을 모아 같은 이름의 앞 사본을 보여
+/// 주지 않으므로 가운데 목록을 직접 걷는다(ZIP64 끝 기록도). 가운데 목록의 자리는 끝 기록 바로 앞으로 잡는다(앞에 군더더기가 붙어도).
+/// 걷지 못하면 Err.
+fn duplicate_names(bytes: &[u8]) -> Result<BTreeSet<String>, String> {
+    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]) as usize);
+    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as u64);
+    let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap()));
+    let broken = || "가운데 목록을 걷지 못함".to_string();
+    let eocd = bytes.windows(4).rposition(|w| w == [0x50, 0x4b, 5, 6]).ok_or_else(broken)?;
+    let (mut count, mut cd_size) = (u16_at(eocd + 10).ok_or_else(broken)? as u64, u32_at(eocd + 12).ok_or_else(broken)?);
+    let mut cd_end = eocd;
+    // ZIP64: 끝 기록의 수·크기가 가득 찼으면 ZIP64 끝 기록(그 위치는 바로 앞 locator 가 알려 준다 — 여기서는 locator 바로 앞을 찾는다)
+    if count == 0xffff || cd_size == 0xffff_ffff {
+        let z64 = bytes[..eocd].windows(4).rposition(|w| w == [0x50, 0x4b, 6, 6]).ok_or_else(broken)?;
+        count = u64_at(z64 + 32).ok_or_else(broken)?;
+        cd_size = u64_at(z64 + 40).ok_or_else(broken)?;
+        cd_end = z64;
+    }
+    let mut p = cd_end.checked_sub(cd_size as usize).ok_or_else(broken)?;
+    let (mut seen, mut dup) = (BTreeSet::new(), BTreeSet::new());
+    for _ in 0..count {
+        if u32_at(p) != Some(0x0201_4b50) {
+            return Err(broken());
+        }
+        let (nl, xl, cl) = (u16_at(p + 28).ok_or_else(broken)?, u16_at(p + 30).ok_or_else(broken)?, u16_at(p + 32).ok_or_else(broken)?);
+        let name = String::from_utf8_lossy(bytes.get(p + 46..p + 46 + nl).ok_or_else(broken)?).into_owned();
+        if !name.ends_with('/') && !seen.insert(name.clone()) {
+            dup.insert(name);
+        }
+        p += 46 + nl + xl + cl;
+    }
+    Ok(dup)
 }
 
 /// zip 조각을 읽는다. 10단계 R1: 한 조각을 읽지 못해도 원본 대조 전체를 버리지 않는다 — 그 조각은 [`ZipParts::unreadable`] 에
-/// 두고 나머지를 읽는다. zip 자체(가운데 목록)나 항목 이름을 읽지 못하면 Err(견주지 못함).
-fn zip_parts(bytes: &[u8]) -> Result<ZipParts, String> {
+/// 두고 나머지를 읽는다. zip 자체(가운데 목록)나 항목 이름을 읽지 못하면 Err(견주지 못함). 11단계 S1: 견줄 XML 조각(`keep`)만
+/// 들고, 그 밖의 조각은 풀며 크기만 센다 — 조각마다·합에 [`Limits`] 상한. S4: 같은 이름이 다시 나오면 [`ZipParts::duplicate`].
+fn zip_parts(bytes: &[u8], keep: &dyn Fn(&str) -> bool, limits: &Limits) -> Result<ZipParts, String> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("zip 을 열지 못함: {e}"))?;
-    let mut out = ZipParts::default();
+    let mut out = ZipParts { duplicate: duplicate_names(bytes)?, ..Default::default() };
+    let mut seen = BTreeSet::new();
+    let (mut total, mut xml_total) = (0usize, 0usize);
     for i in 0..zip.len() {
         let name = match zip.name_for_index(i) {
             Some(Ok(name)) => name.to_string(),
@@ -154,20 +291,42 @@ fn zip_parts(bytes: &[u8]) -> Result<ZipParts, String> {
         if name.ends_with('/') {
             continue;
         }
-        let read = zip.by_index(i).map_err(|e| e.to_string()).and_then(|mut f| {
-            let mut data = Vec::new();
-            f.read_to_end(&mut data).map(|_| data).map_err(|e| e.to_string())
-        });
+        if !seen.insert(name.clone()) {
+            out.duplicate.insert(name);
+            continue;
+        }
+        let xml = is_xml_part(&name);
+        let held = xml && keep(&name);
+        let cap = if xml { limits.xml_part } else { limits.other_part }.min(limits.total - total);
+        let cap = if held { cap.min(limits.xml_total - xml_total) } else { cap };
+        let read = match zip.by_index(i) {
+            Err(_) => Err(PartRead::Unreadable),
+            Ok(mut f) if held => read_capped(&mut f, cap).map(|d| (d.len() as u64, Some(d))),
+            Ok(mut f) => drain_capped(&mut f, cap).map(|n| (n, None)),
+        };
         match read {
-            Ok(data) => {
-                out.unreadable.remove(&name);
-                out.parts.insert(name, data);
+            Ok((n, data)) => {
+                total += n as usize;
+                if let Some(d) = data {
+                    xml_total += d.len();
+                    out.xml.insert(name.clone(), d);
+                }
+                out.sizes.insert(name, n);
             }
-            Err(_) if !out.parts.contains_key(&name) => {
+            Err(PartRead::TooBig) => {
+                out.too_big.insert(name);
+            }
+            Err(PartRead::Unreadable) => {
                 out.unreadable.insert(name);
             }
-            Err(_) => {}
         }
+    }
+    // 같은 이름이 둘 이상이면 앞에 읽은 사본도 견주지 않는다(rhwp 는 한 사본만 쓴다 — 어느 것인지 알 수 없다)
+    for name in &out.duplicate {
+        out.sizes.remove(name);
+        out.xml.remove(name);
+        out.unreadable.remove(name);
+        out.too_big.remove(name);
     }
     Ok(out)
 }
@@ -368,14 +527,19 @@ fn element_counts(doc: &roxmltree::Document) -> BTreeMap<(String, String), (Stri
     m
 }
 
-fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
-    let ZipParts { parts: a, unreadable: a_unreadable } = zip_parts(orig).map_err(|e| format!("원본: {e}"))?;
-    let ZipParts { parts: b, unreadable: b_unreadable } = zip_parts(out).map_err(|e| format!("저장본: {e}"))?;
+fn hwpx_shrinks(orig: &[u8], out: &[u8], limits: &Limits) -> Result<Compared, String> {
+    // 저장본을 먼저 읽는다 — 원본의 XML 조각은 저장본에도 있는 것만 들고(견준다), 저장본에 없는 조각은 풀며 크기만 센다(11단계 S1)
+    let out_parts = zip_parts(out, &|_| true, limits).map_err(|e| format!("저장본: {e}"))?;
+    let src_parts = zip_parts(orig, &|n| out_parts.xml.contains_key(n), limits).map_err(|e| format!("원본: {e}"))?;
+    let (a, b) = (&src_parts.xml, &out_parts.xml);
     let mut found = Vec::new();
     let mut lenient_xml_parts = Vec::new();
-    // 10단계 R1: 원본에서 읽지 못한 조각 — 견주지 못한 것을 말없이 넘기지 않고 그 조각만 줄어든 것으로 센다
-    for name in a_unreadable.iter().filter(|n| !rhwp_part(n)) {
-        found.push(Shrink::new("unreadable", name, SOURCE_SIDE, 1, 0));
+    // 10단계 R1·11단계 S1·S4: 원본에서 읽지 못한 조각·상한을 넘은 조각·같은 이름이 둘 이상인 조각 — 견주지 못한 것을 말없이 넘기지
+    // 않고 그 조각만 줄어든 것으로 센다
+    for (what, names) in [("duplicate", &src_parts.duplicate), ("toobig", &src_parts.too_big), ("unreadable", &src_parts.unreadable)] {
+        for name in names.iter().filter(|n| !rhwp_part(n)) {
+            found.push(Shrink::new(what, name, SOURCE_SIDE, 1, 0));
+        }
     }
     // 개요 8~10 수준: 저장본에 같은 꼴이 남지 않은 문단 모양 중, 원본 문단이 쓰는 것
     // (R2 관대한 읽기로도 — 맞은편 조각이 이름공간을 알려 준다)
@@ -406,18 +570,27 @@ fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
             found.push(Shrink::new("outline", "Contents/header.xml", "개요 8~10", used.len(), 0));
         }
     }
-    for (name, data) in a.iter().filter(|(n, _)| !rhwp_part(n)) {
-        let Some(saved) = b.get(name) else {
-            let what = if b_unreadable.contains(name) { "unreadable" } else { "part" };
+    for (name, &size) in src_parts.sizes.iter().filter(|(n, _)| !rhwp_part(n)) {
+        let Some(&saved_size) = out_parts.sizes.get(name) else {
+            let what = if out_parts.duplicate.contains(name) {
+                "duplicate"
+            } else if out_parts.too_big.contains(name) {
+                "toobig"
+            } else if out_parts.unreadable.contains(name) {
+                "unreadable"
+            } else {
+                "part"
+            };
             found.push(Shrink::new(what, name, "", 1, 0));
             continue;
         };
         if !is_xml_part(name) {
-            if !data.is_empty() && saved.is_empty() {
-                found.push(Shrink::new("emptied", name, "", data.len(), 0));
+            if size > 0 && saved_size == 0 {
+                found.push(Shrink::new("emptied", name, "", size as usize, 0));
             }
             continue;
         }
+        let (Some(data), Some(saved)) = (a.get(name), b.get(name)) else { continue };
         // 10단계 R2: 엄격한 읽기가 거절한 원본 조각을 말없이 건너뛰지 않는다 — 선언하지 않은 이름공간 접두어 때문이면 rhwp 처럼
         // 관대하게 읽어 세고(lenient_xml 에 남김), 그래도 못 읽으면 그 조각을 원본 쪽 unreadable 로 센다
         let Some((before, relaxed)) = read_xml(data, Some(saved), element_counts) else {
@@ -508,6 +681,8 @@ enum Unread {
     Missing,
     /// 압축을 풀지 못하거나 레코드로 읽히지 않음
     Undecodable,
+    /// 11단계 S1: 압축 해제가 상한(스트림 하나·합 — [`Limits`])을 넘었다(끝까지 풀지 않았다)
+    TooBig,
 }
 
 /// 엄격한 읽기(cfb 상자) 또는 rhwp 의 관대한 읽기
@@ -576,9 +751,19 @@ impl Cfb {
 
     /// 스트림 → 레코드 태그별 수. 스트림을 읽지 못하면 `Err(Unread::Missing)`, 압축을 풀지 못하거나(배포용 ViewText 는 암호)
     /// 레코드로 읽히지 않으면 `Err(Unread::Undecodable)`.
-    fn record_counts(&mut self, path: &str, compressed: bool) -> Result<BTreeMap<u16, usize>, Unread> {
+    /// 11단계 S1: 압축 해제는 스트림 하나 `limits.record_stream`, 이 쪽의 합 `budget`(남은 몫 — 푼 만큼 줄인다)까지.
+    fn record_counts(&mut self, path: &str, compressed: bool, limits: &Limits, budget: &mut usize) -> Result<BTreeMap<u16, usize>, Unread> {
+        use crate::parser::cfb_reader::{decompress_stream_limited, CfbError};
         let raw = self.read(path).ok_or(Unread::Missing)?;
-        let data = if compressed { crate::parser::cfb_reader::decompress_stream(&raw).map_err(|_| Unread::Undecodable)? } else { raw };
+        let cap = limits.record_stream.min(*budget);
+        let data = if compressed {
+            decompress_stream_limited(&raw, cap).map_err(|e| if matches!(e, CfbError::LimitExceeded(_)) { Unread::TooBig } else { Unread::Undecodable })?
+        } else if raw.len() > cap {
+            return Err(Unread::TooBig);
+        } else {
+            raw
+        };
+        *budget -= data.len();
         let mut m = BTreeMap::new();
         for r in crate::parser::record::Record::read_all(&data).map_err(|_| Unread::Undecodable)? {
             *m.entry(r.tag_id).or_default() += 1;
@@ -602,9 +787,10 @@ fn tag_name(tag: u16) -> String {
     }
 }
 
-fn hwp_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
+fn hwp_shrinks(orig: &[u8], out: &[u8], limits: &Limits) -> Result<Compared, String> {
     let mut a = Cfb::open(orig).map_err(|e| format!("원본 {e}"))?;
     let mut b = Cfb::open(out).map_err(|e| format!("저장본 {e}"))?;
+    let (mut budget_a, mut budget_b) = (limits.record_total, limits.record_total);
     let lenient = matches!(a, Cfb::Lenient(_));
     let (flags_a, lic_a) = a.header_words().ok_or("원본 FileHeader 를 읽지 못함")?;
     let (flags_b, lic_b) = b.header_words().unwrap_or((0, 0));
@@ -651,19 +837,27 @@ fn hwp_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
             }
             continue;
         }
-        let before = match a.record_counts(&path, flags_a & 1 != 0) {
+        let before = match a.record_counts(&path, flags_a & 1 != 0, limits, &mut budget_a) {
             Ok(m) => m,
             // 관대한 읽기는 저장본의 경로로 원본을 찾으므로 없을 수 있다(약한 대조 — sourceWeak 가 알린다)
             Err(Unread::Missing) if lenient => continue,
+            // 11단계 S1: 상한을 넘은 원본 스트림 — 끝까지 풀지 않고 그 스트림만 줄어든 것으로 센다
+            Err(Unread::TooBig) => {
+                found.push(Shrink::new("toobig", &path, SOURCE_SIDE, 1, 0));
+                continue;
+            }
             // 10단계 R1: 원본의 레코드 스트림을 세지 못했다 — 말없이 넘기지 않고 그 스트림만 줄어든 것으로 센다
             Err(_) => {
                 found.push(Shrink::new("unreadable", &path, SOURCE_SIDE, 1, 0));
                 continue;
             }
         };
-        let Ok(after) = b.record_counts(&path, flags_b & 1 != 0) else {
-            found.push(Shrink::new("unreadable", &path, "", 1, 0));
-            continue;
+        let after = match b.record_counts(&path, flags_b & 1 != 0, limits, &mut budget_b) {
+            Ok(m) => m,
+            Err(why) => {
+                found.push(Shrink::new(if matches!(why, Unread::TooBig) { "toobig" } else { "unreadable" }, &path, "", 1, 0));
+                continue;
+            }
         };
         for (tag, n) in &before {
             let have = after.get(tag).copied().unwrap_or(0);
@@ -727,6 +921,56 @@ mod tests {
             lines.push(line.to_string());
         }
         crate::collab::set_managed_line_cache_off(prev);
+        std::fs::write(out_path, lines.join("\n") + "\n").unwrap();
+    }
+
+    /// 11단계 S1 상한을 정할 때 잰 것(저장소 밖): `COLLAB_SOURCE_SIZES=<결과 JSONL>` 이면 업스트림 samples(또는
+    /// `COLLAB_SOURCE_SURVEY_DIR`)마다 푼 크기를 쓴다 — HWPX 는 가장 큰 XML 조각·그 밖의 조각·XML 합·전체 합, HWP 는 가장 큰 레코드
+    /// 스트림 압축 해제·그 합. 문서 내용은 쓰지 않는다.
+    #[test]
+    #[ignore]
+    fn survey_part_sizes() {
+        let Ok(out_path) = std::env::var("COLLAB_SOURCE_SIZES") else { return };
+        let root = std::env::var("COLLAB_SOURCE_SURVEY_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples"));
+        let mut files = Vec::new();
+        let mut stack = vec![root.clone()];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).unwrap().flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("hwp") || x.eq_ignore_ascii_case("hwpx")) {
+                    files.push(p);
+                }
+            }
+        }
+        files.sort();
+        let mut lines = Vec::new();
+        for p in files {
+            let rel = p.strip_prefix(&root).unwrap().to_string_lossy().to_string();
+            let bytes = std::fs::read(&p).unwrap();
+            let line = if let Ok(z) = zip_parts(&bytes, &|_| false, &Limits::DEFAULT) {
+                let max = |xml: bool| z.sizes.iter().filter(|(n, _)| is_xml_part(n) == xml).map(|(_, s)| *s).max().unwrap_or(0);
+                let sum = |xml: Option<bool>| z.sizes.iter().filter(|(n, _)| xml.is_none_or(|x| is_xml_part(n) == x)).map(|(_, s)| *s).sum::<u64>();
+                serde_json::json!({ "file": rel, "xmlPart": max(true), "otherPart": max(false), "xmlTotal": sum(Some(true)), "total": sum(None), "tooBig": z.too_big.len(), "duplicate": z.duplicate.len() })
+            } else if let Ok(mut c) = Cfb::open(&bytes) {
+                let compressed = c.header_words().is_some_and(|(f, _)| f & 1 != 0);
+                let paths: Vec<String> = c.streams().unwrap_or_default().into_iter().filter(|p| is_record_stream(p)).collect();
+                let (mut max, mut sum) = (0usize, 0usize);
+                for path in paths {
+                    let Some(raw) = c.read(&path) else { continue };
+                    let n = if compressed { crate::parser::cfb_reader::decompress_stream_limited(&raw, usize::MAX >> 1).map(|d| d.len()).unwrap_or(0) } else { raw.len() };
+                    max = max.max(n);
+                    sum += n;
+                }
+                serde_json::json!({ "file": rel, "recordStream": max, "recordTotal": sum })
+            } else {
+                serde_json::json!({ "file": rel, "skipped": true })
+            };
+            lines.push(line.to_string());
+        }
         std::fs::write(out_path, lines.join("\n") + "\n").unwrap();
     }
 

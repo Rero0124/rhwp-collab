@@ -421,3 +421,151 @@ fn source_check_reports_binary_parts_that_come_out_empty() {
     assert_eq!(labels(&with(b"\x89PNG-data"), &with(b"")), vec!["BinData/image1.png 의 내용이 비었음(9바이트 → 0)"]);
     assert_eq!(labels(&with(b""), &with(b"")), Vec::<String>::new());
 }
+
+
+// ── 11단계 S1: 푸는 크기의 상한 · S4: 같은 이름 조각 ──────────────────────────────────────
+
+/// 주어진 항목을 그대로(같은 이름도) 무압축으로 담은 zip — ZipWriter 는 같은 이름을 받지 않는다
+fn raw_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let (mut out, mut central) = (Vec::new(), Vec::new());
+    for (name, data) in entries {
+        let mut crc = flate2::Crc::new();
+        crc.update(data);
+        let (offset, crc, len, nl) = (out.len() as u32, crc.sum(), data.len() as u32, name.len() as u16);
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        for v in [20u16, 0, 0, 0, 0x21] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [crc, len, len] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&nl.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        for v in [20u16, 20, 0, 0, 0, 0x21] {
+            central.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [crc, len, len] {
+            central.extend_from_slice(&v.to_le_bytes());
+        }
+        for v in [nl, 0, 0, 0, 0] {
+            central.extend_from_slice(&v.to_le_bytes());
+        }
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name.as_bytes());
+    }
+    let (cd_offset, cd_len, n) = (out.len() as u32, central.len() as u32, entries.len() as u16);
+    out.extend_from_slice(&central);
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    for v in [0u16, 0, n, n] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&cd_len.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+/// 첫 저장(같은 형식)과 주어진 상한으로 견준 안내 토막
+fn labels_with(orig: &[u8], limits: &Limits) -> Vec<String> {
+    let core = DocumentCore::from_bytes(orig).unwrap();
+    let first = if orig.starts_with(b"PK") { core.export_hwpx_native().unwrap() } else { core.export_hwp_native().unwrap() };
+    compare_with(orig, &first, orig.starts_with(b"PK"), limits).unwrap().shrinks.iter().map(Shrink::label).collect()
+}
+
+#[test]
+fn source_check_stops_unpacking_parts_over_the_limits_and_counts_them() {
+    let small = |f: &dyn Fn(&mut Limits)| {
+        let mut l = Limits::DEFAULT;
+        f(&mut l);
+        l
+    };
+    // rhwp 가 읽지 않고 버리는 큰 조각 — 끝까지 풀지 않고 "너무 큼"으로 하나만 센다(없어진 조각으로 또 세지 않는다)
+    let biggest = unzip(&base()).iter().filter(|(n, _)| !is_xml_part(n)).map(|(_, d)| d.len()).max().unwrap();
+    let junk = "0".repeat(biggest * 2 + 4096);
+    let doc = variant(&[("Contents/junk.bin", junk.as_str())], |_, d| d);
+    assert_eq!(labels_with(&doc, &Limits::DEFAULT), ["조각 Contents/junk.bin"], "기본 상한 안이면 지금처럼");
+    let got = labels_with(&doc, &small(&|l| l.other_part = biggest + 1));
+    assert_eq!(got, ["원본의 Contents/junk.bin 가 너무 큼"]);
+    // XML 조각 하나의 상한 — 원본·저장본 양쪽에 같게 쓴다(구역 조각은 저장본에서도 넘으므로 원본 쪽 하나로 센다)
+    let section = unzip(&doc).into_iter().find(|(n, _)| n == "Contents/section0.xml").unwrap().1.len();
+    let got = labels_with(&doc, &small(&|l| l.xml_part = section - 1));
+    assert!(got.contains(&"원본의 Contents/section0.xml 가 너무 큼".to_string()), "{got:?}");
+    // 모든 조각의 합 — 넘은 뒤의 조각은 풀지 않고 센다
+    let got = labels_with(&doc, &small(&|l| l.total = 2048));
+    assert!(got.iter().any(|l| l.ends_with("가 너무 큼")) && !got.iter().any(|l| l.contains("읽지 못함")), "{got:?}");
+    // 든 XML 의 합 — 저장본을 먼저 읽으므로 저장본 쪽이 먼저 넘을 수 있다(어느 쪽이든 견주지 않고 센다)
+    let got = labels_with(&doc, &small(&|l| l.xml_total = section));
+    assert!(got.iter().any(|l| l.contains(".xml 가 너무 큼")), "{got:?}");
+    // HWP 레코드 스트림의 압축 해제 — 스트림 하나·합
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    core.insert_text_native(0, 0, 0, &"긴 글 ".repeat(2000)).unwrap();
+    let hwp = core.export_hwp_native().unwrap();
+    assert!(labels_with(&hwp, &Limits::DEFAULT).is_empty());
+    let got = labels_with(&hwp, &small(&|l| l.record_stream = 1024));
+    assert!(got.contains(&"원본의 /BodyText/Section0 가 너무 큼".to_string()), "{got:?}");
+    let got = labels_with(&hwp, &small(&|l| l.record_total = 1024));
+    assert!(got.iter().any(|l| l.starts_with("원본의 /") && l.ends_with("가 너무 큼")), "{got:?}");
+}
+
+#[test]
+fn source_check_capped_readers_stop_at_the_limit() {
+    // 읽는 쪽에서 끊는다 — 선언 크기를 보지 않는다. 버퍼는 상한 + 1 바이트 넘게 키우지 않는다
+    let mut zeros = std::io::repeat(0).take(10 * 1024 * 1024);
+    assert!(matches!(read_capped(&mut zeros, 1024 * 1024), Err(PartRead::TooBig)));
+    let mut zeros = std::io::repeat(0).take(10 * 1024 * 1024);
+    assert!(matches!(drain_capped(&mut zeros, 1024 * 1024), Err(PartRead::TooBig)));
+    let mut small = std::io::repeat(7).take(5000);
+    let got = read_capped(&mut small, 5000).ok().unwrap();
+    assert!(got.len() == 5000 && got.capacity() <= 5000);
+    assert_eq!(drain_capped(&mut std::io::repeat(7).take(5000), 5000).ok(), Some(5000));
+}
+
+#[test]
+fn source_check_counts_duplicate_part_names_in_the_source() {
+    // 같은 이름(대소문자까지) 조각 둘 — rhwp 는 한 사본만 읽고 쓴다. 어느 사본인지 알 수 없어 그 이름을 "둘 이상"으로 센다
+    let parts = unzip(&base());
+    let section = parts.iter().find(|(n, _)| n == "Contents/section0.xml").unwrap().1.clone();
+    let first = String::from_utf8(section.clone()).unwrap().replacen("</hs:sec>", "<hp:p><hp:run><hp:t>FIRSTCOPY</hp:t></hp:run></hp:p></hs:sec>", 1);
+    let mut entries: Vec<(&str, &[u8])> = Vec::new();
+    for (n, d) in &parts {
+        if n == "Contents/section0.xml" {
+            entries.push((n, first.as_bytes()));
+        }
+        entries.push((n, d));
+    }
+    let dup = raw_zip(&entries);
+    let v = check(&dup);
+    assert_eq!(v["ok"], false, "{v}");
+    let detail = source_entry(&v).unwrap_or_else(|| panic!("source 잃음이 없다 {v}"))["detail"].as_str().unwrap().to_string();
+    assert_eq!(detail, "원본의 Contents/section0.xml 가 둘 이상");
+    // 대소문자가 다르면 다른 이름이다(그 조각은 rhwp 가 모르는 조각 — 지금처럼 없어진 조각)
+    let mut entries: Vec<(&str, &[u8])> = parts.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    entries.push(("Contents/Section0.xml", section.as_slice()));
+    assert_eq!(source_entry(&check(&raw_zip(&entries))).unwrap()["detail"], "조각 Contents/Section0.xml");
+    // 같은 바탕을 그대로 다시 담으면(같은 이름 없음) 잃음 없음 — 시험의 zip 짓기가 바른지
+    let same: Vec<(&str, &[u8])> = parts.iter().map(|(n, d)| (n.as_str(), d.as_slice())).collect();
+    assert_eq!(source_entry(&check(&raw_zip(&same))), None);
+}
+
+#[test]
+fn source_check_hwp_duplicate_stream_names_fall_back_to_a_weak_comparison() {
+    // HWP(CFB): 같은 저장소 안 같은 이름은 엄격한 읽기가 거절한다(디렉터리 이름 순서). rhwp 처럼 관대한 읽기로 견주고 sourceWeak 를
+    // 단다(10단계 R1 — block 이 막는다). 관대한 읽기는 이름으로 세므로 둘이던 이름이 하나로 줄어든 것도 잃음으로 든다
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    core.insert_text_native(0, 0, 0, "rhwp 가 쓴 글").unwrap();
+    let mut hwp = core.export_hwp_native().unwrap();
+    let utf16 = |s: &str| s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect::<Vec<u8>>();
+    let from = utf16("JScriptVersion");
+    let at = hwp.windows(from.len()).position(|w| w == from.as_slice()).expect("JScriptVersion 항목");
+    hwp[at..at + from.len()].copy_from_slice(&utf16("DefaultJScript"));
+    assert!(crate::parser::cfb_reader::CfbReader::open(&hwp).is_err(), "엄격한 읽기는 거절한다");
+    let v = check(&hwp);
+    assert_eq!(v["sourceWeak"], "lenient-cfb", "{v}");
+    assert!(source_entry(&v).unwrap()["detail"].as_str().unwrap().contains("스트림 /…/DefaultJScript"), "{v}");
+}

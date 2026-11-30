@@ -12,6 +12,8 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 studio="${root}/upstream/rhwp/rhwp-studio"
 out="${STUDIO_OUT_DIR:-${root}/target/studio}"
+# 상대 경로는 저장소 뿌리 기준(아래에서 studio 폴더로 옮겨 빌드하므로, 그대로 두면 그 안에 생긴다)
+case "${out}" in /*) ;; *) out="${root}/${out}" ;; esac
 
 die() { echo "build-studio: $*" >&2; exit 1; }
 

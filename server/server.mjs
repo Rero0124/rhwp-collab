@@ -37,7 +37,7 @@ import { LocalDocStore, formatOf, isHwp3 } from './doc-store.mjs';
 import { Canonical, DEFAULT_PKG } from './canonical.mjs';
 import { AuthError, JOIN_SCOPES, adminKeyFromEnv, adminKeyMatches, authFromEnv, editPermission, noneAuth, normalizeUser, parseDuration } from './auth.mjs';
 import { createHttpHandler, HttpError, UPLOAD_PAGE } from './http.mjs';
-import { editorCsp, embedSources, uploadCsp } from './csp.mjs';
+import { RECOMMENDED_EXTERNAL_ORIGINS, editorCsp, embedSources, uploadCsp } from './csp.mjs';
 import { PROFILES, checkProfile } from './profile.mjs';
 import { CheckSlots, parseRoundtripWorkers } from './check-slots.mjs';
 import { createWebhook, webhookFromEnv } from './webhook.mjs';
@@ -446,6 +446,11 @@ export function startServer({
   const embedSrc = embedSources(embedOrigins, { embedOnly });
   const htmlCsp = editorCsp({ csp, sources: embedSrc });
   const uploadPageCsp = uploadCsp(readFileSync(UPLOAD_PAGE, 'utf8'), { csp, sources: embedSrc });
+  // 11단계 S5: 운영 꼴에서 recommended 는 바깥 출처(외부 웹폰트)를 허용한다는 것을 알린다 — 받아들인 위험은 아니다(그 출처는 글꼴·
+  // 스타일만 받는다). 웹폰트를 끈 빌드면 recommended-local 을 쓴다
+  if (profile === 'production' && csp === 'recommended') {
+    log(`알림(운영 꼴): COLLAB_CSP=recommended 는 바깥 출처 ${RECOMMENDED_EXTERNAL_ORIGINS.join(' ')}(외부 웹폰트)를 허용한다 — 웹폰트를 끈 빌드(RHWP_DISABLE_EXTERNAL_WEBFONTS=1)면 COLLAB_CSP=recommended-local`);
+  }
   // 9단계 P4: 운영 꼴은 빠진 설정이 있으면 시작하지 않고, 개발 꼴은 열린 설정을 한 줄로 알린다(server/profile.mjs)
   if (!PROFILES.includes(profile)) throw new Error(`COLLAB_PROFILE 은 ${PROFILES.join(' | ')} 중 하나다 (지금 ${profile})`);
   if (!['on', 'off'].includes(invites)) throw new Error(`COLLAB_INVITES 는 on | off 중 하나다 (지금 ${invites})`);

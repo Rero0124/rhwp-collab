@@ -221,7 +221,7 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `HOST` | `127.0.0.1` | 서버가 받을 주소. 루프백이 아니면 `COLLAB_AUTH` 를 정해야 시작합니다 |
 | `COLLAB_AUTH` | 루프백이면 `none` | 접속 확인 방식: `hs256`(JWT 공유 비밀키), `url`(바깥 인증 서버), `none`(확인 안 함). 루프백이 아닌 주소에 `none` 을 주면 경고를 남기고 뜹니다 |
 | `COLLAB_AUTH_SECRET` | 없음 | `hs256` 비밀키(32바이트 이상). `COLLAB_AUTH_SECRET_FILE` 로 파일에서 읽을 수도 있습니다 |
-| `COLLAB_AUTH_URL` | 없음 | `url` 방식에서 `{token, room}` 을 POST 할 주소. `{ok, sub, name, scope}` 를 돌려줘야 합니다. `exp`(초)를 함께 주면 그 시각에 연결을 끊습니다 |
+| `COLLAB_AUTH_URL` | 없음 | `url` 방식에서 `{token, room}` 을 POST 할 주소. `{ok, sub, name, scope}` 를 2xx 로 돌려줘야 합니다. `exp`(초)를 함께 주면 그 시각에 연결을 끊습니다. 넘겨주기(3xx)는 따르지 않습니다(닿지 못함으로 봄) — 주소를 옮겼으면 이 값을 바꿉니다 |
 | `COLLAB_AUTH_URL_TIMEOUT_MS` | `5000` | `url` 방식에서 인증 서버의 답을 기다리는 시간(100~60000). 넘으면 "인증 서버에 닿지 못함"으로 보고 편집기는 조금 뒤 다시 연결합니다 |
 | `COLLAB_AUTH_URL_SECRET` | 없음 | `url` 방식에서 인증 서버가 이 서버의 호출인지 가리는 공유 비밀(32바이트 이상, `COLLAB_ADMIN_KEY` 와 달라야 함). 호출마다 `Authorization: Bearer <비밀>` 로 싣습니다. `COLLAB_AUTH_URL_SECRET_FILE` 로 파일에서 읽을 수도 있습니다 |
 | `COLLAB_AUTH_URL_HEADER` | `authorization` | 위 비밀을 실을 머리 이름. `authorization` 이 아니면 비밀을 그대로 싣습니다(예: `X-Collab-Server-Key`) |

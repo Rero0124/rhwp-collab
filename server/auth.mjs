@@ -258,6 +258,7 @@ export function tlsFetch(tls) {
 /**
  * 바깥 시스템에 묻는다: POST url {token, room} → {ok: true, sub, name?, scope?, roles?, exp?} | {ok: false, reason}.
  * 닿지 못하거나(네트워크·시간 초과·5xx) 답이 형식에 맞지 않으면 unavailable — 클라이언트는 다시 붙는다.
+ * 10단계 R7: 넘겨주기(3xx)는 따르지 않고 unavailable 로 본다. 통과(ok: true)는 2xx 답에서만 받는다.
  * 9단계 P3: 연결 중에도 서버가 주기적으로 다시 묻는다(recheck). 답의 exp(초)가 있으면 그 시각에 연결을 끊는다.
  * 9단계 Q5 자기 증명: headers(공유 비밀 머리 등)를 호출마다 싣고, tls({cert, key, ca?})면 클라이언트 인증서로 부른다(https 만).
  * timeoutMs 는 URL_AUTH_TIMEOUT_RANGE 안.
@@ -294,15 +295,25 @@ export function urlAuth(url, { timeoutMs = 5000, fetchImpl, roleMap = null, stri
           method: 'POST',
           headers: { ...extra, 'content-type': 'application/json' },
           body: JSON.stringify({ token, room: room ?? null }),
+          // 10단계 R7: 넘겨주기(3xx)를 따르지 않는다 — 따르면 토큰과 자기 증명 머리가 넘겨준 곳으로 가고, 그곳의 답으로 통과한다
+          redirect: 'error',
           signal: AbortSignal.timeout(timeoutMs),
         });
-        body = await res.json();
       } catch (error) {
         throw new AuthError('unavailable', `인증 서버에 닿지 못함: ${error?.message ?? error}`);
+      }
+      // 따르지 않는 호출(mTLS·CA 의 tlsFetch, 끼운 fetch)도 넘겨주기 답의 본문은 보지 않는다
+      if (res.status >= 300 && res.status < 400) throw new AuthError('unavailable', `인증 서버가 넘겨주기(${res.status})로 답함 — 따르지 않는다`);
+      try {
+        body = await res.json();
+      } catch (error) {
+        throw new AuthError('unavailable', `인증 서버 답을 읽지 못함: ${error?.message ?? error}`);
       }
       if (res.status >= 500) throw new AuthError('unavailable', `인증 서버 오류 ${res.status}`);
       if (!body || typeof body !== 'object') throw new AuthError('unavailable', '인증 서버 답이 객체가 아니다');
       if (body.ok !== true) throw new AuthError(typeof body.reason === 'string' ? body.reason : 'invalid', '인증 서버가 거절함');
+      // 통과는 2xx 답에서만(R7)
+      if (!(res.status >= 200 && res.status < 300)) throw new AuthError('unavailable', `인증 서버의 통과 답이 2xx 가 아니다(${res.status})`);
       const user = normalizeUser(body, roleMap, { strict });
       if (!user.sub) throw new AuthError('unavailable', '인증 서버 답에 sub 가 없다');
       return user;

@@ -289,6 +289,46 @@ fn source_check_counts_an_unreadable_source_part_and_still_compares_the_rest() {
     }
 }
 
+// ── 10단계 R2: 엄격한 읽기가 거절한 원본 XML 조각 ─────────────────────────────────────────
+
+/// 뿌리 요소의 `xmlns:{prefix}="…"` 선언 하나를 뺀다
+fn drop_decl(data: Vec<u8>, prefix: &str) -> Vec<u8> {
+    let s = String::from_utf8(data).unwrap();
+    let at = s.find(&format!(" xmlns:{prefix}=\"")).unwrap_or_else(|| panic!("xmlns:{prefix} 가 없다"));
+    let end = at + s[at..].find("\" ").or_else(|| s[at..].find("\">")).unwrap() + 1;
+    format!("{}{}", &s[..at], &s[end..]).into_bytes()
+}
+
+#[test]
+fn source_check_reads_undeclared_prefixes_like_rhwp_and_counts_unreadable_source_xml() {
+    // 선언하지 않은 접두어의 요소(검토 쪽 꼴) — 엄격한 읽기는 거절하지만 rhwp 는 연다. 관대하게 읽어 세면 rhwp 가 버린 그 요소가
+    // 보이고, 결과에 관대하게 읽은 조각이 남는다
+    let undeclared = variant(&[], |n, d| if n == "Contents/section0.xml" { replace_once(d, "</hs:sec>", "<zz:note/></hs:sec>") } else { d });
+    let v = check(&undeclared);
+    assert_eq!(v["sourceLenient"], serde_json::json!(["Contents/section0.xml"]), "{v}");
+    let detail = source_entry(&v).unwrap_or_else(|| panic!("source 잃음이 없다 {v}"))["detail"].as_str().unwrap().to_string();
+    assert!(detail.contains("Contents/section0.xml 의 zz:note 1→0"), "{detail}");
+    assert_eq!(v["ok"], false);
+    // 머리 조각의 선언하지 않은 요소는 rhwp 가 선언 없이 그대로 다시 쓴다 — 저장본도 관대하게 읽어(저장본을 못 읽음으로 세지
+    // 않고) 남은 것은 잃음이 아니다
+    let header = variant(&[], |n, d| if n == "Contents/header.xml" { replace_once(d, "</hh:head>", "<zz:note/></hh:head>") } else { d });
+    let v = check(&header);
+    assert_eq!(v["sourceLenient"], serde_json::json!(["Contents/header.xml"]), "{v}");
+    assert_eq!(source_entry(&v), None, "{v}");
+    // 한컴 접두어의 선언이 빠진 것 — rhwp 는 로컬 이름으로 읽으므로 그대로 다룬다. 저장본이 그 접두어에 묶은 이름공간으로 읽어
+    // 요소가 같은 열쇠로 세지므로 거짓 잃음이 없다
+    let no_hp = variant(&[], |n, d| if n == "Contents/section0.xml" { drop_decl(d, "hp") } else { d });
+    let v = check(&no_hp);
+    assert_eq!(v["sourceLenient"], serde_json::json!(["Contents/section0.xml"]), "{v}");
+    assert_eq!(source_entry(&v), None, "{v}");
+    // 이름공간이 아닌 까닭으로 못 읽는 원본 조각(같은 속성 둘)은 그 조각을 "원본의 … 를 읽지 못함"으로 센다
+    let broken = variant(&[], |n, d| if n == "version.xml" { replace_once(d, "<hv:HCFVersion ", r#"<hv:HCFVersion dup="1" dup="2" "#) } else { d });
+    let v = check(&broken);
+    let detail = source_entry(&v).unwrap_or_else(|| panic!("source 잃음이 없다 {v}"))["detail"].as_str().unwrap().to_string();
+    assert!(detail.contains("원본의 version.xml 를 읽지 못함"), "{detail}");
+    assert!(v.get("sourceLenient").is_none(), "{v}");
+}
+
 // ── 9단계 P2: 저장할 때의 손실 보고 ─────────────────────────────────────────────────────
 
 #[test]

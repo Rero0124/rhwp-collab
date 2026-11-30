@@ -99,6 +99,18 @@ test('10단계 R1: 원본의 한 조각을 읽지 못하면(CRC 틀림·모르�
   });
 });
 
+test('10단계 R2: 원본 XML 조각에 선언하지 않은 접두어가 있으면 rhwp 처럼 관대하게 읽어 센다 — 버려지는 요소는 source 잃음(block 422), 결과에 sourceLenient', { skip: !HAS_SOURCE && '원본 대조가 없는 빌드' }, async () => {
+  const doc = zipEntries(unzipEntries(BASE).map(([n, d]) => [n, n === 'Contents/section0.xml' ? Buffer.from(String(d).replace('</hs:sec>', '<zz:note/></hs:sec>')) : d]));
+  await withServer({ roundtripMode: 'block' }, async (server) => {
+    const res = await post(server.port, doc);
+    const body = await res.json();
+    assert.equal(res.status, 422, JSON.stringify(body));
+    assert.equal(body.reason, 'roundtrip');
+    assert.deepEqual(body.roundtrip.sourceLenient, ['Contents/section0.xml']);
+    assert.match(body.roundtrip.lost[0].detail, /Contents\/section0\.xml 의 zz:note 1→0/);
+  });
+});
+
 test('원래 암호 문서는 원본과 견주지 않는다(sourceSkipped: encrypted — 기준점이 rhwp 가 풀어 낸 저장본)', { skip: !HAS_SOURCE && '원본 대조가 없는 빌드' }, async () => {
   await withServer({ allowEncrypted: true }, async (server) => {
     const res = await post(server.port, sample('HWP5-password-123456.hwpx'), { 'x-collab-document-password': '123456' });

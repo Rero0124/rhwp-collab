@@ -13,6 +13,9 @@
 //! - 10단계 R1: 원본의 한 조각(zip 항목의 CRC 가 틀림·모르는 압축 방식)이나 레코드 스트림(압축을 풀지 못함·레코드로 읽히지
 //!   않음)을 읽지 못해도 원본 대조 전체를 버리지 않는다. 그 조각만 `unreadable`(원본 쪽, [`SOURCE_SIDE`])로 세고 나머지를
 //!   견준다. zip 의 가운데 목록·CFB 자체를 읽지 못할 때만 견주지 못함(Err)이다.
+//! - 10단계 R2: 원본 XML 조각을 엄격한 읽기(이름공간까지 본다)가 거절해도 건너뛰지 않는다. 선언하지 않은 이름공간 접두어
+//!   때문이면 rhwp 처럼 관대하게 읽어 센다([`lenient_xml`] — 결과의 `sourceLenient`), 다른 까닭이면 그 조각을 `unreadable`(원본
+//!   쪽)로 센다. 업스트림 samples 에는 그런 원본 조각이 없다(암호 HWPX 의 조각 셋 밖 — 그 문서는 견주지 않는다).
 //!
 //! ## 허용 목록 — rhwp 의 정상 정규화(잃음이 아님)
 //!
@@ -97,12 +100,15 @@ pub(crate) struct Compared {
     pub shrinks: Vec<Shrink>,
     /// 원본 CFB 를 엄격한 읽기로 열지 못해 관대한 읽기로 견줬다(스트림 경로를 이름으로 되찾는다 — 약한 대조)
     pub lenient: bool,
+    /// 10단계 R2: 엄격한 읽기가 거절해 관대한 읽기([`lenient_xml`] — 선언하지 않은 이름공간 접두어를 선언해 다시 읽음)로 센 원본
+    /// XML 조각. 요소는 모두 셌다(약한 대조가 아니다) — "원본은 읽혔는가"를 결과에 남기려는 것
+    pub lenient_xml: Vec<String>,
 }
 
 /// 두 바이트를 견준다. 원본을 읽지 못하면 Err(까닭).
 /// 줄어든 것은 안내에서 무거운 것부터 — 머리 비트(배포용 등), 없어진 조각·스트림, 개요, 글자, 그다음 요소·레코드 수.
 pub(crate) fn compare(orig: &[u8], out: &[u8], hwpx: bool) -> Result<Compared, String> {
-    let mut c = if hwpx { Compared { shrinks: hwpx_shrinks(orig, out)?, lenient: false } } else { hwp_shrinks(orig, out)? };
+    let mut c = if hwpx { hwpx_shrinks(orig, out)? } else { hwp_shrinks(orig, out)? };
     let rank = |s: &Shrink| ["header", "part", "emptied", "unreadable", "outline", "text"].iter().position(|w| *w == s.what).unwrap_or(6);
     c.shrinks.sort_by_key(rank);
     Ok(c)
@@ -171,11 +177,125 @@ fn is_xml_part(name: &str) -> bool {
     [".xml", ".hpf", ".rdf"].iter().any(|ext| lower.ends_with(ext))
 }
 
-fn parse_xml(data: &[u8]) -> Option<roxmltree::Document<'_>> {
+/// XML 조각의 글(UTF-8, 앞의 BOM 은 뺀다)
+fn xml_text(data: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(data).ok()?;
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    Some(text.strip_prefix('\u{feff}').unwrap_or(text))
+}
+
+fn parse_text(text: &str) -> Result<roxmltree::Document<'_>, roxmltree::Error> {
     let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
-    roxmltree::Document::parse_with_options(text, opts).ok()
+    roxmltree::Document::parse_with_options(text, opts)
+}
+
+/// 10단계 R2: 원본 XML 조각에서 선언하지 않은 이름공간 접두어에 줄 자리표시 이름공간의 머리
+const UNDECLARED_NS: &str = "urn:rhwp-collab:undeclared:";
+
+/// 뿌리 요소 여는 태그가 선언한 접두어 → 이름공간. 여는 태그만 보므로 조각 전체를 엄격하게 읽지 못해도 된다. 값에 문자
+/// 참조(`&…;`)가 든 선언은 뺀다(알려 주는 데만 쓴다).
+fn root_decls(text: &str) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    let Some(mut i) = root_name_end(text) else { return m };
+    let b = text.as_bytes();
+    let skip_ws = |i: &mut usize| {
+        while *i < b.len() && b[*i].is_ascii_whitespace() {
+            *i += 1;
+        }
+    };
+    loop {
+        skip_ws(&mut i);
+        if i >= b.len() || b[i] == b'>' || b[i] == b'/' {
+            break;
+        }
+        let name_start = i;
+        while i < b.len() && b[i] != b'=' && b[i] != b'>' && !b[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name = &text[name_start..i];
+        skip_ws(&mut i);
+        if i >= b.len() || b[i] != b'=' {
+            break;
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= b.len() || (b[i] != b'"' && b[i] != b'\'') {
+            break;
+        }
+        let quote = b[i];
+        let value_start = i + 1;
+        let Some(len) = b[value_start..].iter().position(|c| *c == quote) else { break };
+        let value = &text[value_start..value_start + len];
+        i = value_start + len + 1;
+        if let Some(prefix) = name.strip_prefix("xmlns:").filter(|_| !value.contains('&')) {
+            m.insert(prefix.to_string(), value.to_string());
+        }
+    }
+    m
+}
+
+/// 뿌리 요소 여는 태그에서 이름이 끝나는 자리(XML 선언·처리 지시·주석·DOCTYPE 은 건너뛴다)
+fn root_name_end(text: &str) -> Option<usize> {
+    let b = text.as_bytes();
+    let mut i = 0;
+    loop {
+        let lt = i + text[i..].find('<')?;
+        let rest = &text[lt..];
+        if rest.starts_with("<?") {
+            i = lt + rest.find("?>")? + 2;
+        } else if rest.starts_with("<!--") {
+            i = lt + rest.find("-->")? + 3;
+        } else if rest.starts_with("<!") {
+            // DOCTYPE — 안쪽 부분집합 [...] 안의 > 는 건너뛴다
+            let (mut depth, mut j) = (0i32, lt + 2);
+            while j < b.len() && !(b[j] == b'>' && depth <= 0) {
+                depth += match b[j] {
+                    b'[' => 1,
+                    b']' => -1,
+                    _ => 0,
+                };
+                j += 1;
+            }
+            i = j + 1;
+        } else {
+            let start = lt + 1;
+            return Some(start + text[start..].find(|c: char| c.is_whitespace() || c == '>' || c == '/')?);
+        }
+    }
+}
+
+/// 10단계 R2 관대한 읽기: 엄격한 읽기(roxmltree — 이름공간까지 본다)가 선언하지 않은 접두어로만 거절하면, 그 접두어를 뿌리
+/// 요소에 선언해 다시 읽는다. rhwp 의 HWPX 읽기는 요소를 이름공간 없이 로컬 이름으로 보므로 rhwp 는 이 조각을 연다. 접두어에
+/// 줄 이름공간은 `hints`(저장본의 같은 조각이 그 접두어에 묶은 것 — rhwp 가 알아본 요소가 저장본과 같은 열쇠로 세진다), 없으면
+/// 자리표시 [`UNDECLARED_NS`]`<접두어>`. 다른 까닭으로 거절되면 None(못 읽음).
+fn lenient_xml(text: &str, hints: &BTreeMap<String, String>) -> Option<String> {
+    let mut fixed = text.to_string();
+    for _ in 0..64 {
+        match parse_text(&fixed) {
+            Ok(_) => return Some(fixed),
+            Err(roxmltree::Error::UnknownNamespace(prefix, _)) if !prefix.is_empty() && prefix != "xmlns" => {
+                let uri = hints.get(&prefix).cloned().unwrap_or_else(|| format!("{UNDECLARED_NS}{prefix}"));
+                let uri = uri.replace('&', "&amp;").replace('<', "&lt;").replace('"', "&quot;");
+                let at = root_name_end(&fixed)?;
+                fixed.insert_str(at, &format!(" xmlns:{prefix}=\"{uri}\""));
+            }
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// XML 조각을 읽어 `f` 에 넘긴다 → `Some((f 의 답, 관대한 읽기였나))`, 못 읽으면 None. 엄격한 읽기로 안 되면 [`lenient_xml`]
+/// — 맞은편 조각 `other`(원본이면 저장본의 같은 조각, 저장본이면 원본의 것)의 뿌리 선언이 접두어의 이름공간을 알려 준다. 저장본도
+/// 이렇게 읽는다: rhwp 는 원본에서 알아보지 못한 요소를 접두어 선언 없이 그대로 쓰는 일이 있다(머리 조각의 선언하지 않은 요소).
+fn read_xml<T>(data: &[u8], other: Option<&[u8]>, f: impl FnOnce(&roxmltree::Document) -> T) -> Option<(T, bool)> {
+    let text = xml_text(data)?;
+    if let Ok(doc) = parse_text(text) {
+        return Some((f(&doc), false));
+    }
+    let hints = other.and_then(xml_text).map(root_decls).unwrap_or_default();
+    let fixed = lenient_xml(text, &hints)?;
+    let doc = parse_text(&fixed).ok()?;
+    Some((f(&doc), true))
 }
 
 fn is_hwpml(ns: &str) -> bool {
@@ -248,29 +368,39 @@ fn element_counts(doc: &roxmltree::Document) -> BTreeMap<(String, String), (Stri
     m
 }
 
-fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Vec<Shrink>, String> {
+fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
     let ZipParts { parts: a, unreadable: a_unreadable } = zip_parts(orig).map_err(|e| format!("원본: {e}"))?;
     let ZipParts { parts: b, unreadable: b_unreadable } = zip_parts(out).map_err(|e| format!("저장본: {e}"))?;
     let mut found = Vec::new();
+    let mut lenient_xml_parts = Vec::new();
     // 10단계 R1: 원본에서 읽지 못한 조각 — 견주지 못한 것을 말없이 넘기지 않고 그 조각만 줄어든 것으로 센다
     for name in a_unreadable.iter().filter(|n| !n.starts_with(RHWP_PART_PREFIX)) {
         found.push(Shrink::new("unreadable", name, SOURCE_SIDE, 1, 0));
     }
     // 개요 8~10 수준: 저장본에 같은 꼴이 남지 않은 문단 모양 중, 원본 문단이 쓰는 것
-    let switch_ids = |parts: &BTreeMap<String, Vec<u8>>| {
-        parts.iter().filter(|(n, _)| n.ends_with("header.xml")).filter_map(|(_, d)| parse_xml(d)).flat_map(|d| outline_switch_ids(&d)).collect::<BTreeSet<_>>()
+    // (R2 관대한 읽기로도 — 맞은편 조각이 이름공간을 알려 준다)
+    let source_doc = |name: &String, data: &[u8], f: &mut dyn FnMut(&roxmltree::Document)| {
+        read_xml(data, b.get(name).map(Vec::as_slice), |d| f(d));
     };
-    let dropped: BTreeSet<String> = switch_ids(&a).difference(&switch_ids(&b)).cloned().collect();
+    let mut switch_a = BTreeSet::new();
+    for (name, data) in a.iter().filter(|(n, _)| n.ends_with("header.xml")) {
+        source_doc(name, data, &mut |d| switch_a.extend(outline_switch_ids(d)));
+    }
+    let mut switch_b = BTreeSet::new();
+    for (name, data) in b.iter().filter(|(n, _)| n.ends_with("header.xml")) {
+        read_xml(data, a.get(name).map(Vec::as_slice), |d| switch_b.extend(outline_switch_ids(d)));
+    }
+    let dropped: BTreeSet<String> = switch_a.difference(&switch_b).cloned().collect();
     if !dropped.is_empty() {
         let mut used = BTreeSet::new();
         for (name, data) in a.iter().filter(|(n, _)| is_xml_part(n) && !n.ends_with("header.xml")) {
-            let _ = name;
-            let Some(doc) = parse_xml(data) else { continue };
-            for p in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "p") {
-                if let Some(id) = p.attribute("paraPrIDRef").filter(|id| dropped.contains(*id)) {
-                    used.insert(id.to_string());
+            source_doc(name, data, &mut |doc| {
+                for p in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "p") {
+                    if let Some(id) = p.attribute("paraPrIDRef").filter(|id| dropped.contains(*id)) {
+                        used.insert(id.to_string());
+                    }
                 }
-            }
+            });
         }
         if !used.is_empty() {
             found.push(Shrink::new("outline", "Contents/header.xml", "개요 8~10", used.len(), 0));
@@ -288,8 +418,16 @@ fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Vec<Shrink>, String> {
             }
             continue;
         }
-        let Some(before) = parse_xml(data).map(|d| element_counts(&d)) else { continue };
-        let Some(after) = parse_xml(saved).map(|d| element_counts(&d)) else {
+        // 10단계 R2: 엄격한 읽기가 거절한 원본 조각을 말없이 건너뛰지 않는다 — 선언하지 않은 이름공간 접두어 때문이면 rhwp 처럼
+        // 관대하게 읽어 세고(lenient_xml 에 남김), 그래도 못 읽으면 그 조각을 원본 쪽 unreadable 로 센다
+        let Some((before, relaxed)) = read_xml(data, Some(saved), element_counts) else {
+            found.push(Shrink::new("unreadable", name, SOURCE_SIDE, 1, 0));
+            continue;
+        };
+        if relaxed {
+            lenient_xml_parts.push(name.clone());
+        }
+        let Some((after, _)) = read_xml(saved, Some(data), element_counts) else {
             found.push(Shrink::new("unreadable", name, "", 1, 0));
             continue;
         };
@@ -301,7 +439,7 @@ fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Vec<Shrink>, String> {
             }
         }
     }
-    Ok(found)
+    Ok(Compared { shrinks: found, lenient: false, lenient_xml: lenient_xml_parts })
 }
 
 // ── HWP ──────────────────────────────────────────────────────────────────────────────
@@ -506,7 +644,7 @@ fn hwp_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
             }
         }
     }
-    Ok(Compared { shrinks: found, lenient })
+    Ok(Compared { shrinks: found, lenient, lenient_xml: Vec::new() })
 }
 
 #[cfg(test)]

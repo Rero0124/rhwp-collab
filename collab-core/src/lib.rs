@@ -1503,6 +1503,8 @@ impl CollabCore {
     /// `{kind:"source", count: 줄어든 항목 수, detail: 앞의 몇 개}`. 견주지 못했으면 `skipped`: `"format"`(원본과 첫 저장의 형식이
     /// 다름 — HWP3·HWPML 은 HWP5 로 저장한다) · `"unreadable"`(원본 zip·CFB 를 읽지 못함, `reason`). `weak: "lenient-cfb"` 는
     /// 원본 CFB 가 엄격한 읽기로 열리지 않아 rhwp 처럼 관대한 읽기로 견줬다는 것(스트림 경로를 이름으로 되찾는다).
+    /// `lenient: [조각 이름…]`(10단계 R2, 앞의 8개)은 엄격한 읽기(이름공간까지 봄)가 거절해 rhwp 처럼 관대하게 읽어 센 원본 XML
+    /// 조각이다(선언하지 않은 이름공간 접두어 — 요소는 모두 셌다). 그렇게도 못 읽은 조각은 `entry` 에 "원본의 … 를 읽지 못함"으로 든다.
     pub fn source_check(&self, source: &[u8]) -> Result<Value, HwpError> {
         let first = self.roundtrip_export(&self.inner)?;
         Ok(self.source_compare(source, &first))
@@ -1535,13 +1537,18 @@ impl CollabCore {
                 if c.lenient {
                     v["weak"] = json!("lenient-cfb");
                 }
+                // 10단계 R2: 엄격한 읽기가 거절해 관대한 읽기로 센 원본 XML 조각(앞의 8개) — "원본은 읽혔는가"
+                if !c.lenient_xml.is_empty() {
+                    v["lenient"] = json!(c.lenient_xml.iter().take(8).collect::<Vec<_>>());
+                }
                 v
             }
         }
     }
 
     /// [`Self::roundtrip_check`] 에 원본 대조([`Self::source_check`])를 더한다(`source` 가 있을 때). 원본 대조의 잃음은 `lost` 에
-    /// `kind: "source"` 로 들고, 견주지 못했으면 결과에 `sourceSkipped`(+`sourceReason`), 약하게 견줬으면 `sourceWeak` 를 단다.
+    /// `kind: "source"` 로 들고, 견주지 못했으면 결과에 `sourceSkipped`(+`sourceReason`), 약하게 견줬으면 `sourceWeak`, 관대한
+    /// 읽기로 센 원본 XML 조각이 있으면 `sourceLenient`(10단계 R2) 를 단다.
     /// `source` 가 없으면 `sourceSkipped: "no-source"` — 원본 대조를 하지 않았다는 표시다(`ok` 는 그대로 — 잃음이 아니라 못 본
     /// 것). 엔진을 직접 부르는 쪽이 원본 없이 부른 "통과"를 원본까지 견준 통과로 읽지 않게 한다.
     pub fn roundtrip_check_with_source(&self, source: Option<&[u8]>) -> Result<Value, HwpError> {
@@ -1618,6 +1625,9 @@ impl CollabCore {
             }
             if let Some(weak) = src.get("weak") {
                 extra.insert("sourceWeak".into(), weak.clone());
+            }
+            if let Some(lenient) = src.get("lenient") {
+                extra.insert("sourceLenient".into(), lenient.clone());
             }
         } else {
             extra.insert("sourceSkipped".into(), json!("no-source"));

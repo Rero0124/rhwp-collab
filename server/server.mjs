@@ -176,6 +176,8 @@ function summarizeRoundtrip(r) {
     ...(word(r?.sourceSkipped) ? { sourceSkipped: word(r.sourceSkipped) } : {}),
     ...(typeof r?.sourceReason === 'string' && r.sourceReason ? { sourceReason: r.sourceReason.slice(0, 200) } : {}),
     ...(word(r?.sourceWeak) ? { sourceWeak: word(r.sourceWeak) } : {}),
+    // 10단계 R2: 엄격한 읽기가 거절해 관대하게 읽어 센 원본 XML 조각 — "원본은 읽혔는가"
+    ...(Array.isArray(r?.sourceLenient) && r.sourceLenient.length ? { sourceLenient: r.sourceLenient.slice(0, 8).map((n) => String(n).slice(0, 200)) } : {}),
   };
   return { ok: r?.ok === true && lost.length === 0, lost, irDiff, ...source };
 }

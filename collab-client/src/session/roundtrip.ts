@@ -17,9 +17,10 @@ export interface RoundtripResult {
   ok: boolean | null; lost: RoundtripLost[]; irDiff: number; reason?: string; layoutUnknown?: 'timeout' | 'error';
   /**
    * 9단계 P1: 올린 원본과 첫 저장을 견주지 못한 까닭(format·encrypted·unreadable·unsupported, 엔진을 원본 없이 부르면
-   * no-source) · 약하게 견줌(lenient-cfb)
+   * no-source) · 약하게 견줌(lenient-cfb) · 10단계 R2: 엄격한 읽기가 거절해 rhwp 처럼 관대하게 읽어 센 원본 XML 조각(sourceLenient —
+   * 선언하지 않은 이름공간 접두어, 요소는 모두 셌다. 안내하지 않는다)
    */
-  sourceSkipped?: string; sourceReason?: string; sourceWeak?: string;
+  sourceSkipped?: string; sourceReason?: string; sourceWeak?: string; sourceLenient?: string[];
 }
 /** POST /rooms 응답(warn): 점검이 뒤에서 도는 중 — 결과는 방에 들어가면 welcome·roundtrip 알림으로 온다 */
 export interface RoundtripPending { pending: true }

@@ -37,8 +37,9 @@ import { LocalDocStore, formatOf, isHwp3 } from './doc-store.mjs';
 import { Canonical, DEFAULT_PKG } from './canonical.mjs';
 import { AuthError, JOIN_SCOPES, adminKeyFromEnv, adminKeyMatches, authFromEnv, editPermission, noneAuth, normalizeUser, parseDuration } from './auth.mjs';
 import { createHttpHandler, HttpError, UPLOAD_PAGE } from './http.mjs';
-import { editorCsp, embedSources, uploadCsp } from './csp.mjs';
+import { RECOMMENDED_EXTERNAL_ORIGINS, editorCsp, embedSources, uploadCsp } from './csp.mjs';
 import { PROFILES, checkProfile } from './profile.mjs';
+import { CheckSlots, parseRoundtripWorkers } from './check-slots.mjs';
 import { createWebhook, webhookFromEnv } from './webhook.mjs';
 import { createLogIds, logIdsFromEnv } from './log-ids.mjs';
 import {
@@ -367,6 +368,11 @@ export function startServer({
   /** 6단계 S2: 왕복 점검 시간 상한(ms). 넘으면 점검 워커를 버리고 {ok: null, reason: 'timeout'} */
   roundtripTimeoutMs = Number(process.env.COLLAB_ROUNDTRIP_TIMEOUT_MS ?? 15_000),
   /**
+   * 11단계 S1: 왕복 점검 워커를 동시에 몇 개까지 돌릴지 "실행[,기다림]" — 운영 꼴 기본 2, 개발 꼴 기본 4, 기다림은 주지 않으면 실행의
+   * 네 배. 넘으면 차례대로 기다리고, 기다림도 차면 POST /rooms 는 503 busy(Retry-After). server/check-slots.mjs
+   */
+  roundtripWorkers = process.env.COLLAB_ROUNDTRIP_WORKERS || (profile === 'production' ? '2' : '4'),
+  /**
    * 7단계 B: 왕복 점검 다음에 배치 점검(모델에서 다시 쓴 뒤 쪽 수·문단·개체 위치가 같은가)도 할지 — on(기본) | off. 같은 시간
    * 상한 안에서. 기본 on 의 근거(업스트림 샘플 441개): 더하는 시간 p90 0.65초, 새 시간 초과 0, 경고 2.3% 모두 실제 차이
    */
@@ -426,6 +432,9 @@ export function startServer({
   if (!['warn', 'block'].includes(contentLossMode)) throw new Error(`COLLAB_CONTENT_LOSS 는 warn | block 중 하나다 (지금 ${contentLossMode})`);
   if (!['warn', 'block', 'off'].includes(roundtripMode)) throw new Error(`COLLAB_ROUNDTRIP 은 warn | block | off 중 하나다 (지금 ${roundtripMode})`);
   if (!(Number.isFinite(roundtripTimeoutMs) && roundtripTimeoutMs > 0)) throw new Error(`COLLAB_ROUNDTRIP_TIMEOUT_MS 는 양수(ms)다 (지금 ${roundtripTimeoutMs})`);
+  const checkSlots = new CheckSlots(typeof roundtripWorkers === 'object' ? roundtripWorkers : parseRoundtripWorkers(roundtripWorkers));
+  /** 11단계 S1: 붐빌 때 다시 해 볼 때까지(초) — 점검 하나가 걸릴 수 있는 가장 긴 시간, 1~60 */
+  const busyRetryAfterSec = Math.min(60, Math.max(1, Math.ceil(roundtripTimeoutMs / 1000)));
   if (!['on', 'off'].includes(roundtripLayout)) throw new Error(`COLLAB_ROUNDTRIP_LAYOUT 은 on | off 중 하나다 (지금 ${roundtripLayout})`);
   if (process.env.COLLAB_ALLOW_HWP3 && !['0', '1'].includes(process.env.COLLAB_ALLOW_HWP3)) throw new Error(`COLLAB_ALLOW_HWP3 은 1 | 0 중 하나다 (지금 ${process.env.COLLAB_ALLOW_HWP3})`);
   if (!['require', 'optional'].includes(roundtripSource)) throw new Error(`COLLAB_ROUNDTRIP_SOURCE 는 require | optional 중 하나다 (지금 ${roundtripSource})`);
@@ -437,6 +446,11 @@ export function startServer({
   const embedSrc = embedSources(embedOrigins, { embedOnly });
   const htmlCsp = editorCsp({ csp, sources: embedSrc });
   const uploadPageCsp = uploadCsp(readFileSync(UPLOAD_PAGE, 'utf8'), { csp, sources: embedSrc });
+  // 11단계 S5: 운영 꼴에서 recommended 는 바깥 출처(외부 웹폰트)를 허용한다는 것을 알린다 — 받아들인 위험은 아니다(그 출처는 글꼴·
+  // 스타일만 받는다). 웹폰트를 끈 빌드면 recommended-local 을 쓴다
+  if (profile === 'production' && csp === 'recommended') {
+    log(`알림(운영 꼴): COLLAB_CSP=recommended 는 바깥 출처 ${RECOMMENDED_EXTERNAL_ORIGINS.join(' ')}(외부 웹폰트)를 허용한다 — 웹폰트를 끈 빌드(RHWP_DISABLE_EXTERNAL_WEBFONTS=1)면 COLLAB_CSP=recommended-local`);
+  }
   // 9단계 P4: 운영 꼴은 빠진 설정이 있으면 시작하지 않고, 개발 꼴은 열린 설정을 한 줄로 알린다(server/profile.mjs)
   if (!PROFILES.includes(profile)) throw new Error(`COLLAB_PROFILE 은 ${PROFILES.join(' | ')} 중 하나다 (지금 ${profile})`);
   if (!['on', 'off'].includes(invites)) throw new Error(`COLLAB_INVITES 는 on | off 중 하나다 (지금 ${invites})`);
@@ -1573,11 +1587,35 @@ export function startServer({
   };
   /** 돌고 있는 점검 워커(서버를 닫을 때 버린다) */
   const roundtripCheckers = new Set();
+  /** 11단계 S1: 점검 표를 줄 수 없다(실행·기다림이 모두 참) — 503 busy */
+  const roundtripBusy = () => {
+    const s = checkSlots.stats();
+    log(`왕복 점검이 붐벼 방 만들기를 받지 않음(실행 ${s.running}/${s.workers}, 기다림 ${s.waiting}/${s.queue}) — 503, ${busyRetryAfterSec}초 뒤`);
+    return new HttpError(503, 'busy', `왕복 점검이 붐빈다 — 잠시 뒤 다시 만든다(서버 설정 COLLAB_ROUNDTRIP_WORKERS)`, { reason: 'busy', retryAfter: busyRetryAfterSec });
+  };
+  /**
+   * 11단계 S1: 표(ticket)가 있으면 실행 차례를 기다린 뒤 점검하고, 끝나면 표를 돌려준다. 시간 상한은 차례가 온 뒤부터 잰다.
+   * 기다리는 동안 서버를 닫으면 점검하지 않는다.
+   */
+  const checkRoundtrip = async (name, packed, { encrypted = false, ticket = null } = {}) => {
+    try {
+      if (ticket) {
+        const s = checkSlots.stats();
+        const turn = ticket.start();
+        if (ticket.waited) log(`[${ids.room(name)}] 왕복 점검 차례를 기다림(실행 ${s.running}/${s.workers}, 기다림 ${s.waiting}/${s.queue})`);
+        await turn;
+      }
+      if (closed) return roundtripUnknown('error');
+      return await runRoundtripCheck(name, packed, { encrypted });
+    } finally {
+      ticket?.release();
+    }
+  };
   /**
    * 왕복 점검을 따로 둔 워커에서 돌린다 — 방의 정본 워커는 붙잡지 않는다(큰 표 문서는 수십 초 걸린다). 열기 + 점검이 상한
    * (roundtripTimeoutMs)을 넘으면 그 워커를 버리고 {ok: null, reason: 'timeout'}, 워커가 실패하면 {ok: null, reason: 'error'}.
    */
-  const checkRoundtrip = async (name, packed, { encrypted = false } = {}) => {
+  const runRoundtripCheck = async (name, packed, { encrypted = false } = {}) => {
     const t0 = Date.now();
     // 워커 자체의 호출 시간 제한은 상한보다 길게 — 상한은 아래 deadline 이 지킨다
     const checker = new Canonical({ pkg, timeoutMs: roundtripTimeoutMs + 60_000, log: (m) => log(`[${ids.room(name)}] 점검 워커: ${m}`) });
@@ -1626,7 +1664,7 @@ export function startServer({
    * `roundtrip` 알림을 한 번 보낸다 — 그 뒤 들어오는 참여자는 welcome 에서 받는다. 그 사이 방을 메모리에서 내렸다 다시
    * 올렸어도 지금 방에 반영한다.
    */
-  const roundtripInBackground = (room, packed) => checkRoundtrip(room.name, packed, { encrypted: room.encryptedSource }).then((result) => enqueue(room, async () => {
+  const roundtripInBackground = (room, packed, ticket = null) => checkRoundtrip(room.name, packed, { encrypted: room.encryptedSource, ticket }).then((result) => enqueue(room, async () => {
     room.roundtripCheck = null;
     // 9단계 P6: 점검이 도는 동안 방을 지웠으면 결과를 남기지 않는다(지운 폴더를 meta 로 되살리지 않게)
     if (!result || closed || room.deleted) return;
@@ -1648,12 +1686,28 @@ export function startServer({
     if (editorStart === 'off' && fromEditor(req)) throw new HttpError(422, 'editor-start', '편집기에서 다시 쓴 문서로는 방을 만들지 않는다 — 원본 파일을 올린다(서버 설정 COLLAB_EDITOR_START)', { reason: 'editor-start' });
     if (!canonical) throw new HttpError(501, 'no-canonical', '정본(COLLAB_CANONICAL)이 꺼져 있어 파일을 검사할 수 없다');
     if (closed) throw new HttpError(503, 'closing', '서버를 닫는 중이다');
+    // 11단계 S1: 점검이 붐비면 본문을 읽기 전에 돌려보낸다(표는 본문을 읽은 뒤 받는다 — 그 사이 바뀌면 거기서 다시 본다)
+    if (roundtripMode !== 'off' && checkSlots.full) throw roundtripBusy();
     if (draining) throw new HttpError(503, 'draining', '서버를 새 판으로 올리려고 새 방을 받지 않는다 — 잠시 뒤 다시 만든다');
     return user;
   };
 
   /** POST /rooms: 정본으로 열어 검사한 뒤 새 방(0세대 기준점 = 올린 바이트 그대로)을 만든다. user = beforeCreateRoom 의 답 */
   const createRoomFromFile = async (req, raw, user) => {
+    // 11단계 S1: 문서를 열기 전에 점검 표를 받는다(붐비면 열지도 않는다). 점검이 끝나면 돌려주고, warn 이면 뒤의 점검으로 넘긴다.
+    // 그 전에 실패하면 여기서 돌려준다.
+    const slot = { ticket: null };
+    if (roundtripMode !== 'off') {
+      slot.ticket = checkSlots.reserve();
+      if (!slot.ticket) throw roundtripBusy();
+    }
+    try {
+      return await createRoomFromFileWith(req, raw, user, slot);
+    } finally {
+      slot.ticket?.release();
+    }
+  };
+  const createRoomFromFileWith = async (req, raw, user, slot) => {
     if (closed) throw new HttpError(503, 'closing', '서버를 닫는 중이다');
     try { formatOf(raw); } catch { throw new HttpError(415, 'not-hwp', 'HWP·HWPX 파일이 아니다'); }
     // 10단계 R3: HWP3 는 rhwp 가 HWP5 로 저장해 올린 원본과 견주지 못한다 — 받지 않기로 했으면(운영 꼴 기본) 열기 전에 거절
@@ -1709,7 +1763,8 @@ export function startServer({
     // 못 했으면(layoutUnknown) 막지 않는다 — 내용은 그대로이고 모양만 달라진다. 경고는 응답·welcome 에 그대로 실린다.
     const roundtripLater = roundtripMode === 'warn' && await roundtripAvailable(room);
     if (roundtripMode === 'block' && await roundtripAvailable(room)) {
-      room.roundtrip = await checkRoundtrip(name, packed, { encrypted: room.encryptedSource });
+      room.roundtrip = await checkRoundtrip(name, packed, { encrypted: room.encryptedSource, ticket: slot.ticket });
+      slot.ticket = null;
       const reason = roundtripBlockReason(room.roundtrip, { roundtripSource, allowEncrypted, allowHwp3 });
       if (reason) {
         await room.canonical.terminate();
@@ -1732,7 +1787,10 @@ export function startServer({
     rooms.set(name, room);
     scheduleUnload(room);
     log(`[${ids.room(name)}] 방 생성(파일 ${raw.length}B, ${formatOf(raw)})${user.sub ? ` by ${ids.sub(user.sub)}` : ''} 정본 ${res.digest.slice(0, 12)}${store ? ' (저장)' : ''}${room.encryptedSource ? ' — 경고: 원래 암호 문서, 암호 없이 보관' : ''}${fromEditor(req) ? ' — 편집기에서 시작(다시 쓴 바이트라 원본 대조 없음)' : ''}`);
-    if (roundtripLater) room.roundtripCheck = roundtripInBackground(room, packed);
+    if (roundtripLater) {
+      room.roundtripCheck = roundtripInBackground(room, packed, slot.ticket);
+      slot.ticket = null;
+    }
     return { room: name, ...makeInvites(name), ...(roundtripLater ? { roundtrip: { pending: true } } : room.roundtrip ? { roundtrip: room.roundtrip } : {}),
       // 7단계 C: 원래 암호 문서였던 방 — 업로드 페이지가 내려받기에 암호 칸을 보인다
       ...(room.encryptedSource ? { encryptedSource: true } : {}) };
@@ -1934,6 +1992,8 @@ export function startServer({
     /** 실제로 열린 포트 (port: 0 으로 띄웠을 때) */
     get port() { return httpServer.address().port; },
     /** 9단계 P3: 방·sub 가 맞는 열린 연결을 끊는다(서버를 직접 띄우는 바깥 시스템용, 관리 API 와 같음) → 끊은 수 */
+    /** 11단계 S1: 왕복 점검 표 — {workers, queue, running, waiting} */
+    roundtripSlots: () => checkSlots.stats(),
     /** 관리 API 와 같다(R4: sub 를 주면 거둔다) → 끊은 연결 수 */
     disconnect: ({ room = null, sub = null, until = null } = {}, reason = 'revoked') => disconnectPeople({ room, sub, until }, reason).disconnected,
     /** 9단계 P6: 방을 지운다(관리 API 와 같음) → {deleted, disconnected} | {changed} | null */

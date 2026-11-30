@@ -520,7 +520,14 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   하나씩 준다: `{edit, view, form, comment}`. 초대 토큰은 `room` = 새 방, `scope` = 그 권한, `sub: "invite"`, `name` 없음,
   수명 `COLLAB_INVITE_TTL`(기본 24시간)이다. `url` 방식과 초대 토큰을 끈 서버(`COLLAB_INVITES=off`, 운영 꼴의 기본)는
   `{room}` 만 주고, 토큰은 바깥 시스템이 발급한다.
-- 실패: 415(HWP·HWPX 가 아님), 422(정본이 열지 못함 — `invalid-document`; 여는 데 정본 워커 시간 제한 `COLLAB_CANONICAL_TIMEOUT_MS` 를 넘기면 `{error: "too-slow", reason: "too-slow"}` — 대개 문서가 커서다, 업로드 페이지·launcher 는 "문서가 커서 여는 데 너무 오래 걸립니다"로 알린다), 413(메시지 상한을 넘음 — `welcome` 에 실을 수 있어야 한다), 501(정본이 꺼짐).
+- 실패: 415(HWP·HWPX 가 아님), 422(정본이 열지 못함 — `invalid-document`; 여는 데 정본 워커 시간 제한 `COLLAB_CANONICAL_TIMEOUT_MS` 를 넘기면 `{error: "too-slow", reason: "too-slow"}` — 대개 문서가 커서다, 업로드 페이지·launcher 는 "문서가 커서 여는 데 너무 오래 걸립니다"로 알린다), 413(메시지 상한을 넘음 — `welcome` 에 실을 수 있어야 한다), 501(정본이 꺼짐), 503(왕복 점검이 붐빔 — 아래).
+- **왕복 점검 워커 상한(11단계 S1):** 방 만들기마다 왕복 점검 워커(정본과 같은 rhwp WASM 을 띄우는 작업자)가 하나씩 뜨고, 그 메모리는
+  서버 프로세스의 메모리다. 서버는 그 워커를 동시에 `COLLAB_ROUNDTRIP_WORKERS` 의 실행 상한까지만 돌린다(운영 꼴 기본 2, 개발 꼴
+  기본 4). 넘으면 들어온 차례대로 기다리고(그 동안 응답을 붙잡는다 — warn 이면 방은 먼저 만들고 뒤의 점검이 기다린다), 기다림
+  상한(기본 실행 상한의 네 배)도 차면 `503 {error: "busy", reason: "busy", retryAfter}` 와 머리 `Retry-After: <초>`(점검 시간 상한
+  `COLLAB_ROUNDTRIP_TIMEOUT_MS` 를 올림한 초, 1~60)로 답한다. 자리는 문서를 열기 전에 잡으므로 붐비면 문서를 열지 않고, 머리만으로
+  붐빔을 알 수 있으면 본문도 읽지 않는다. 시간 상한은 차례가 온 뒤부터 잰다. `COLLAB_ROUNDTRIP=off` 면 상한을 쓰지 않는다.
+  업로드 페이지·launcher 는 "서버가 붐빕니다. 잠시 뒤 다시 만들어 주세요"로 알린다.
 - **암호 문서:** 기본으로 받지 않는다 — `400 {error: "encrypted", reason: "encrypted", allowed: false}`(rhwp 의 "암호 필요"
   오류를 일반 오류 422 와 구분한다). 서버가 `COLLAB_ALLOW_ENCRYPTED=1` 이면 `allowed: true` 로 답하고, 요청 머리
   `X-Collab-Document-Password` 로 문서 암호를 주면 그 암호로 열어 **암호 없는 바이트**를 방의 처음 기준점으로 쓴다(틀리면
@@ -837,6 +844,12 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   정책으로 공동편집에 들어가 편집·찾기를 하는 동안 브라우저의 CSP 위반이 없음을 시험으로 본다. AI 도우미를 쓰거나 다른 주소에서
   글꼴을 받는다면 그 주소를 더한 정책 문자열을 `COLLAB_CSP` 로 준다. 업로드 페이지는 그 페이지의 인라인 스크립트·스타일 해시로
   만든 정책을 받는다. 정책 문자열에 `frame-ancestors` 를 직접 쓰면 서버가 시작하지 않는다(목록으로만 정한다).
+  - **바깥 출처가 없는 꼴(11단계 S5):** `COLLAB_CSP=recommended-local` 은 위 정책에서 바깥 출처(외부 웹폰트)만 뺀 것이다
+    (`RECOMMENDED_LOCAL_CSP` — 같은 정책에서 지어 둘이 어긋나지 않는다). 글꼴·스타일·연결이 같은 출처(와 `blob:`·`data:`)뿐이다.
+    웹폰트를 끈 편집기 빌드(`RHWP_DISABLE_EXTERNAL_WEBFONTS=1`)와 짝지어 쓴다. 그 짝으로 공동편집에 들어가 편집·찾기를 하는 동안
+    CSP 위반도, 다른 출처로 가는 요청도 없음을 브라우저 시험으로 본다. 웹폰트를 쓰는 빌드에 주면 브라우저가 그 웹폰트를 막는다
+    (편집·저장은 그대로, 대체 글꼴). 운영 꼴에서 `recommended` 를 고르면 바깥 출처를 허용한다는 것을 시작 줄 하나(`알림(운영
+    꼴): …`)로 알린다 — 받아들인 위험은 아니다(그 출처에서는 글꼴·스타일만 받는다).
 - **편집기 빌드 손잡이(9단계 P7, 0002):** `CC_RHWP_NO_FORM_ACTIONS=1` 로 빌드하면 문서 양식 단추의 명령 실행이 처음부터 꺼지고,
   호스트 API `rhwpStudio.forms.setActionsEnabled(true)` 는 `FORM_ACTION_DISABLED_BY_BUILD` 로 던진다. `CC_RHWP_NO_BROWSER_STORAGE=1`
   로 빌드하면 studio 가 IndexedDB(되살리기 초안·문서 이력·최근 문서·AI 키)를 열지 않고, 그 기능은 IndexedDB 를 쓸 수 없는 창과 같이

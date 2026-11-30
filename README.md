@@ -89,6 +89,18 @@ COLLAB_STATIC_DIR=target/studio COLLAB_DATA_DIR=./data \
 node server/server.mjs
 ```
 
+**바깥 출처 없이 띄우기.** 편집기는 문서에 쓰인 글꼴이 이 컴퓨터에 없으면 외부 웹폰트(`https://cdn.jsdelivr.net`)를 받습니다.
+편집기가 이 서버 밖으로 아무 요청도 보내지 않게 하려면 웹폰트를 끈 빌드와 바깥 출처가 없는 정책을 짝지어 씁니다.
+
+```sh
+RHWP_DISABLE_EXTERNAL_WEBFONTS=1 scripts/build-studio.sh         # 외부 웹폰트를 받지 않는 편집기 → target/studio
+COLLAB_CSP=recommended-local … COLLAB_STATIC_DIR=target/studio node server/server.mjs
+```
+
+웹폰트를 쓰는 빌드(기본)에 `recommended-local` 을 주면 브라우저가 그 웹폰트를 막고(콘솔에 CSP 위반이 남습니다) 편집기는 대체
+글꼴로 보입니다. 편집·저장은 그대로 됩니다. 반대로 웹폰트를 끈 빌드에는 `recommended` 도 되지만 쓰지 않는 바깥 출처를 열어 두게
+됩니다.
+
 `COLLAB_PROFILE=production`(운영 꼴)이면 빠진 설정이 있을 때 서버가 시작하지 않고 그 까닭을 알립니다.
 
 - 인증(`COLLAB_AUTH=hs256` 또는 `url`)과 출처 목록(`COLLAB_ALLOWED_ORIGINS` — 같은 출처로만 쓰면 이 서버의 주소)이 있어야 합니다.
@@ -240,9 +252,10 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_ROLE_MAP` | 없음 | 바깥 시스템의 역할 이름 → 권한 매핑표(JSON 파일, 예: `{"작성자":"edit","검토자":"comment","열람자":"view"}`). 표에 모르는 권한 이름이 있으면 시작하지 않습니다 |
 | `COLLAB_EMBED_ONLY` | 없음 | `1` 이면 부품 전용 모드: 편집기는 `COLLAB_EMBED_ORIGINS` 의 페이지 안(iframe)에서만 열리고, 업로드 페이지와 "공동편집 시작" 메뉴는 꺼집니다 |
 | `COLLAB_EMBED_ORIGINS` | 없음 | 편집기를 iframe 으로 넣을 수 있는 페이지 출처(쉼표로 구분, 예: `https://docs.example.com`). `self`(같은 출처만), `none`(어디에도 넣지 못함)도 됩니다. 주면 편집기·업로드 페이지에 `frame-ancestors` 로 실어 그 밖의 페이지가 넣는 것을 브라우저가 막습니다(부품 전용이 아니어도). 운영 꼴에서는 꼭 줍니다 |
-| `COLLAB_CSP` | 없음 | 편집기 HTML 의 전체 Content-Security-Policy. `recommended` 면 빌드한 편집기가 쓰는 것만 허용하는 정책(규약 §6), 그 밖의 값이면 그 문자열 그대로. `frame-ancestors` 는 `COLLAB_EMBED_ORIGINS` 로 덧붙이므로 직접 쓰지 않습니다. `recommended` 면 업로드 페이지에도 그 페이지만 허용하는 정책을 겁니다 |
+| `COLLAB_CSP` | 없음 | 편집기 HTML 의 전체 Content-Security-Policy. `recommended` 면 빌드한 편집기가 쓰는 것만 허용하는 정책(규약 §6 — 외부 웹폰트 출처 `https://cdn.jsdelivr.net` 포함), `recommended-local` 이면 거기서 바깥 출처를 뺀 정책(아래 "바깥 출처 없이 띄우기"), 그 밖의 값이면 그 문자열 그대로. `frame-ancestors` 는 `COLLAB_EMBED_ORIGINS` 로 덧붙이므로 직접 쓰지 않습니다. `recommended`·`recommended-local` 이면 업로드 페이지에도 그 페이지만 허용하는 정책을 겁니다. 운영 꼴에서 `recommended` 면 바깥 출처를 허용한다는 알림 한 줄을 남깁니다 |
 | `COLLAB_ROUNDTRIP` | 개발 꼴 `warn`, 운영 꼴 `block` | 파일로 방을 만들 때 rhwp 가 문서의 모든 부분을 다룰 수 있는지 점검합니다. 두 가지를 봅니다: 올린 원본과 rhwp 가 처음 저장한 것을 견줘 **rhwp 로 저장하면 편집하지 않아도 사라지는 것**(모르는 조각·변경 추적·이력·서명 등)과, 모든 부분을 rhwp 의 모델에서 다시 써서 **그 부분을 편집하면 사라질 수 있는 것**입니다. 안내도 둘을 나눠 보입니다. `warn` 은 방을 먼저 만들고 뒤에서 점검해 결과를 방에 알리고, `block` 은 점검이 끝날 때까지 기다려 통과하지 못한(또는 시간 안에 끝나지 않은) 문서로 방을 만들지 않고, `off` 는 점검하지 않습니다. `block` 은 내용 손실만 막고, 배치(`COLLAB_ROUNDTRIP_LAYOUT`) 경고는 경고로만 알립니다. 올린 원본의 한 조각을 읽지 못하면(파일이 일부 망가짐) 그 조각을 "저장하면 사라지는 부분"으로 셉니다 |
 | `COLLAB_ROUNDTRIP_TIMEOUT_MS` | `15000` | 왕복 점검 시간 상한(ms). 점검은 따로 둔 작업자에서 돌고, 넘으면 "점검 못 함(시간 초과)"으로 둡니다 |
+| `COLLAB_ROUNDTRIP_WORKERS` | 개발 꼴 `4`, 운영 꼴 `2` | 왕복 점검 작업자를 동시에 몇 개까지 돌릴지(`실행` 또는 `실행,기다림`). 작업자마다 문서를 따로 열어 메모리를 쓰므로, 한꺼번에 많은 방을 만들 때 서버가 버티도록 둡니다. 넘으면 차례를 기다리고, 기다림(주지 않으면 실행의 네 배)도 차면 방 만들기를 `503`(`Retry-After`)로 돌려보냅니다. 메모리가 넉넉한 서버는 늘리고, 작은 서버는 `1` 로 둡니다 |
 | `COLLAB_ROUNDTRIP_LAYOUT` | `on` | 왕복 점검 다음에 배치(쪽 수·문단·개체 위치)도 같은지 봅니다. 같은 시간 상한 안에서 돌고, 시간이 모자라면 배치만 "점검 못 함"으로 둡니다. `off` 는 배치를 보지 않습니다 |
 | `COLLAB_ROUNDTRIP_SOURCE` | `require` | `COLLAB_ROUNDTRIP=block` 일 때 올린 원본과 견주지 못했거나(파일 구조를 읽지 못함 등) 일부만 견준 문서로도 방을 만들지 않습니다. `optional` 은 안내만 하고 만듭니다(운영 꼴에서는 받아들인 위험으로 경고). 따로 받기로 한 원래 암호 문서(`COLLAB_ALLOW_ENCRYPTED`)는 견줄 원본이 없어 막지 않습니다 |
 | `COLLAB_RANGE_CHECK` | `live` | 되돌리기 등이 보낸 "이 범위만 바꿈" 표시를 서버가 확인하는 방식. `live` 는 결과를 읽기 전에 지금 문서에서 비교 기준을 만들어 큰 문서에서 빠르고, `reload` 는 예전 방식(기준을 다시 읽어 만듦)입니다. 판정은 같습니다. 문제가 보일 때 `reload` 로 되돌리세요 |

@@ -3,12 +3,13 @@
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { startServer } from '../server.mjs';
 import { UPLOAD_PAGE } from '../http.mjs';
-import { RECOMMENDED_CSP, editorCsp, embedSources, uploadCsp } from '../csp.mjs';
+import { RECOMMENDED_CSP, RECOMMENDED_EXTERNAL_ORIGINS, RECOMMENDED_LOCAL_CSP, editorCsp, embedSources, uploadCsp } from '../csp.mjs';
+import { hs256Auth } from '../auth.mjs';
 
 const dirs = [];
 const servers = [];
@@ -89,4 +90,39 @@ test('HTTP: COLLAB_CSP=recommended 면 편집기 HTML 에 권장 정책 + frame-
   assert.equal(await cspOf(`${custom}/index.html`), "default-src 'self'");
   assert.throws(() => startServer({ port: 0, log: () => {}, canonical: false, csp: "frame-ancestors 'none'" }), /COLLAB_EMBED_ORIGINS/);
   assert.throws(() => startServer({ port: 0, log: () => {}, canonical: false, embedOrigins: ['https://x.example/a'] }), /출처/);
+});
+
+test('11단계 S5 recommended-local: recommended 에서 바깥 출처만 뺀 것, 업로드 페이지도 해시 정책, HTTP 로 싣는다', async () => {
+  assert.doesNotMatch(RECOMMENDED_LOCAL_CSP, /https?:/, '바깥 출처 없음');
+  assert.deepEqual(RECOMMENDED_EXTERNAL_ORIGINS, ['https://cdn.jsdelivr.net']);
+  // 바깥 출처를 빼면 recommended 와 같다(같은 정책에서 짓는다)
+  assert.equal(RECOMMENDED_LOCAL_CSP, RECOMMENDED_CSP.replace(/ https:\/\/cdn\.jsdelivr\.net/g, ''));
+  assert.match(RECOMMENDED_LOCAL_CSP, /font-src 'self' data: blob:;/);
+  assert.match(RECOMMENDED_LOCAL_CSP, /connect-src 'self';/);
+  assert.equal(editorCsp({ csp: 'recommended-local', sources: ["'self'"] }), `${RECOMMENDED_LOCAL_CSP}; frame-ancestors 'self'`);
+  const html = readFileSync(UPLOAD_PAGE, 'utf8');
+  assert.equal(uploadCsp(html, { csp: 'recommended-local' }), uploadCsp(html, { csp: 'recommended' }), '업로드 페이지 정책에는 원래 바깥 출처가 없다');
+  const site = fakeStudio();
+  const base = await serve({ staticDir: site, csp: 'recommended-local' });
+  assert.equal(await cspOf(`${base}/`), RECOMMENDED_LOCAL_CSP);
+  assert.match(await cspOf(`${base}/upload`), /^default-src 'none'; script-src 'sha256-/);
+});
+
+test('11단계 S5 시작 줄: 운영 꼴에서 recommended 면 바깥 출처를 허용한다고 알림(받아들인 위험 줄 아님), recommended-local·개발 꼴은 알리지 않음', async () => {
+  const auth = hs256Auth(randomBytes(32).toString('base64url'), { strict: true });
+  const linesOf = async (opts) => {
+    const lines = [];
+    const s = startServer({ port: 0, log: (m) => lines.push(String(m)), canonical: false, roundtripMode: 'off', ...opts });
+    await s.ready;
+    await s.close();
+    return lines;
+  };
+  const prod = { profile: 'production', auth, allowedOrigins: ['https://docs.example.com'], embedOrigins: ['none'] };
+  const rec = await linesOf({ ...prod, csp: 'recommended' });
+  const note = rec.filter((l) => l.startsWith('알림(운영 꼴): COLLAB_CSP=recommended'));
+  assert.equal(note.length, 1, rec.join('\n'));
+  assert.match(note[0], /https:\/\/cdn\.jsdelivr\.net.*recommended-local/);
+  assert.ok(!rec.some((l) => l.startsWith('경고(운영 꼴)') && l.includes('COLLAB_CSP')), '받아들인 위험 줄에는 넣지 않는다');
+  assert.ok(!(await linesOf({ ...prod, csp: 'recommended-local' })).some((l) => l.includes('COLLAB_CSP=recommended')));
+  assert.ok(!(await linesOf({ csp: 'recommended' })).some((l) => l.startsWith('알림(운영 꼴)')), '개발 꼴은 알리지 않는다');
 });

@@ -692,6 +692,35 @@ export function startServer({
     if (draining !== was) log(`판 올리기 준비 ${draining ? '켬(새 입장·새 방을 막음)' : '끔'} — 방 ${out.rooms}, 참여자 ${out.participants}`);
     return out;
   };
+  /**
+   * 10단계 R12: GET /admin/rooms(관리 키만) — 저장 알림을 놓쳤을 때 맞춰 볼 방 목록. 메모리의 방과 저장소에만 있는 방.
+   * → {rooms: [{room, loaded, seq, generation, savedSeq, docLoss?, participants?}]}. savedSeq 는 받아 갈 수 있는 사용자 저장본의 seq
+   * (저장소가 없으면 그 방에서 마지막으로 내보낸 판), docLoss 는 마지막 저장의 잃음 보고 {seq, count}(block 이면 그 seq 의 저장본은
+   * 없다 — savedSeq 보다 크다).
+   */
+  const adminRooms = async () => {
+    const out = [];
+    for (const room of rooms.values()) {
+      const lossSeq = room.contentLoss?.seq ?? (room.docLossSeq ?? null);
+      out.push({
+        room: room.name, loaded: true, seq: room.seq, generation: room.generation ?? 0,
+        savedSeq: store ? (Number.isInteger(room.docSeq) ? room.docSeq : null) : (room.lastDoc?.seq ?? null),
+        ...(room.contentLoss?.count && Number.isInteger(lossSeq) ? { docLoss: { seq: lossSeq, count: room.contentLoss.count } } : {}),
+        participants: room.clients.size,
+      });
+    }
+    if (store && typeof store.rooms === 'function' && typeof store.summary === 'function') {
+      for (const name of await store.rooms()) {
+        if (rooms.has(name)) continue;
+        const s = await store.summary(name).catch(() => null);
+        if (!s) continue;
+        out.push({ room: name, loaded: false, seq: s.seq, generation: s.generation, savedSeq: s.docSeq, ...(s.docLoss ? { docLoss: s.docLoss } : {}) });
+      }
+    }
+    out.sort((a, b) => (a.room < b.room ? -1 : a.room > b.room ? 1 : 0));
+    return { rooms: out };
+  };
+
   /** POST /admin/drain 본문 {on: true|false}(관리 키만) → {draining, rooms, participants} */
   const adminDrain = async (req, raw) => {
     let body;
@@ -1741,7 +1770,7 @@ export function startServer({
     api: {
       beforeCreate: beforeCreateRoom, createRoom: createRoomFromFile, download: downloadDocument, contentLoss: documentContentLoss,
       // 9단계 P3: 관리 API — 본문을 읽기 전에 관리 키를 본다
-      beforeAdmin: (req) => authorizeManage(req, null), disconnect: adminDisconnect, drain: adminDrain,
+      beforeAdmin: (req) => authorizeManage(req, null), disconnect: adminDisconnect, drain: adminDrain, rooms: adminRooms,
       // 9단계 P6: 방 지우기·받아 간 뒤 지우기(관리 키만)
       deleteRoom: adminDeleteRoom, taken: adminTaken,
     },

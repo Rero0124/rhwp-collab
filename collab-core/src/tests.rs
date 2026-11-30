@@ -1025,7 +1025,8 @@ fn doc_with_stale_reply_link() -> CollabCore {
 fn new_memo_does_not_inherit_the_reply_link_of_a_memo_deleted_with_its_text() {
     // 9단계 Q11(R5 메모 섞기에서 찾음, 업스트림 이슈 #9623): 새 메모는 "가장 큰 번호 + 1" 을 받는다. 글 지우기로 사라진 메모 2·3 의
     // 번호를 새 메모 둘이 다시 받으면 남은 (3, 2) 가 살아나 따로 단 메모가 답글이 되고, 저장되어 다시 읽은 문서에도 남는다. 패치
-    // 0001 이 새 번호를 정한 뒤 그 번호가 든 관계를 지운다(그 번호의 메모는 아직 없으므로 죽은 관계뿐이다).
+    // 0001 이 새 메모를 넣은 뒤 그 번호가 든 관계를 지운다(그 번호의 메모는 방금 생겼으므로 죽은 관계뿐이다. 거절된 넣기는
+    // 관계를 건드리지 않는다 — `rejected_new_memo_leaves_stale_reply_links_untouched`).
     let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);
     let mut c = doc_with_stale_reply_link();
     c.insert_memo_json_native(0, 3, 0, 2, &m("새 메모")).unwrap();
@@ -1091,6 +1092,54 @@ fn failed_memo_removal_leaves_the_document_unchanged() {
     assert_eq!(c.document.memo_parents, vec![(reply, parent)], "실패한 지우기는 답글 관계를 바꾸지 않는다");
     assert_eq!(c.get_memo_list_json(), before_list, "메모도 그대로");
     assert_eq!(c.digest(), before, "문서 전체가 그대로");
+}
+
+#[test]
+fn memo_removal_failing_after_a_removed_reply_restores_the_reply_and_layout() {
+    // 9단계(업스트림 이슈 #9624, 업스트림 PR 과 같은 꼴): 메모 지우기는 답글부터 지운다. 답글을 지운 뒤 부모에서 실패하면 앞서
+    // 지운 답글과 그 재배치·조판까지 되돌려야 한다(첫 메모에서 실패하면 문서만 되돌린다 — 위
+    // `failed_memo_removal_leaves_the_document_unchanged`). 답글을 덧말 없는 다른 문단에 두려고 관계를 직접 잇는다(API 로 단
+    // 답글은 부모와 같은 자리에 들어가므로 부모보다 먼저 실패한다). 파생 상태 다시 만들기는 되돌리기 스냅샷 복원과 같은 안전
+    // 장치라, 이 문서의 SVG·digest 로는 그 유무가 드러나지 않는다(업스트림 PR 의 시험도 같다).
+    let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);
+    let id = |r: String| serde_json::from_str::<Value>(&r).unwrap()["id"].as_u64().unwrap() as u32;
+    let mut c = CollabCore::new(blank());
+    c.insert_text_native(0, 0, 0, "부모 메모와 덧말이 함께 있는 문단").unwrap();
+    let end = c.document.sections[0].paragraphs[0].text.chars().count();
+    c.split_paragraph_native(0, 0, end, None).unwrap();
+    c.insert_text_native(0, 1, 0, "답글만 있는 문단").unwrap();
+    let parent = id(c.insert_memo_json_native(0, 0, 0, 2, &m("부모")).unwrap());
+    let reply = id(c.insert_memo_json_native(0, 1, 0, 2, &m("답글")).unwrap());
+    c.document.memo_parents.push((reply, parent));
+    c.insert_ruby_native(0, 0, 8, r#"{"mainText":"덧말","rubyText":"ㄱ","below":false,"styleId":null}"#).unwrap();
+    let before_list = c.get_memo_list_json();
+    let before = c.digest();
+    let before_svg = c.render_page_svg_native(0).unwrap();
+    let err = c.remove_memo(parent).expect_err("시험의 전제: 덧말이 있는 문단의 부모 메모는 지우지 못한다");
+    assert!(format!("{err:?}").contains("원시 위치"), "{err:?}");
+    assert_eq!(c.document.memo_parents, vec![(reply, parent)], "답글 관계가 돌아온다");
+    assert_eq!(c.get_memo_list_json(), before_list, "앞서 지운 답글도 돌아온다");
+    assert_eq!(c.digest(), before, "문서 전체가 그대로");
+    assert_eq!(c.render_page_svg_native(0).unwrap(), before_svg, "쪽 SVG 도 그대로");
+    // 되돌린 문서에서 이어지는 편집도 그대로 된다 — 답글만 지우면 관계와 그 메모만 사라진다
+    c.remove_memo(reply).unwrap();
+    assert!(c.document.memo_parents.is_empty());
+    let ids: Vec<u64> = serde_json::from_str::<Value>(&c.get_memo_list_json()).unwrap().as_array().unwrap().iter().map(|x| x["id"].as_u64().unwrap()).collect();
+    assert_eq!(ids, vec![parent as u64]);
+}
+
+#[test]
+fn rejected_new_memo_leaves_stale_reply_links_untouched() {
+    // 9단계(업스트림 이슈 #9623, 업스트림 PR 과 같은 꼴): 죽은 답글 관계는 새 메모 넣기가 성공한 뒤에만 지운다. 거절된 넣기는
+    // 문서를 바꾸지 않는다 — 공동편집은 거절된 호출을 기록하지 않으므로, 거절된 호출이 관계를 지우면 그 클라이언트만 갈라진다.
+    // 이 문서의 새 메모 번호는 2 라서, 넣기 전에 지우면 죽은 관계 (3, 2) 가 거절된 넣기에서도 사라진다.
+    let m = |t: &str| format!(r#"{{"author":"C","text":"{t}"}}"#);
+    let mut c = doc_with_stale_reply_link();
+    let err = c.insert_memo_json_native(0, 3, 0, 999, &m("범위 밖")).expect_err("시험의 전제: 문단 끝을 넘는 범위는 거절");
+    assert!(format!("{err:?}").contains("문단 끝"), "{err:?}");
+    assert_eq!(c.document.memo_parents, vec![(3, 2)], "거절된 넣기는 관계를 건드리지 않는다");
+    c.insert_memo_json_native(0, 3, 0, 2, &m("새 메모")).unwrap();
+    assert!(c.document.memo_parents.is_empty(), "성공한 넣기는 새 번호(2)가 든 죽은 관계를 지운다");
 }
 
 #[test]

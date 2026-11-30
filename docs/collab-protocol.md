@@ -520,7 +520,14 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   하나씩 준다: `{edit, view, form, comment}`. 초대 토큰은 `room` = 새 방, `scope` = 그 권한, `sub: "invite"`, `name` 없음,
   수명 `COLLAB_INVITE_TTL`(기본 24시간)이다. `url` 방식과 초대 토큰을 끈 서버(`COLLAB_INVITES=off`, 운영 꼴의 기본)는
   `{room}` 만 주고, 토큰은 바깥 시스템이 발급한다.
-- 실패: 415(HWP·HWPX 가 아님), 422(정본이 열지 못함 — `invalid-document`; 여는 데 정본 워커 시간 제한 `COLLAB_CANONICAL_TIMEOUT_MS` 를 넘기면 `{error: "too-slow", reason: "too-slow"}` — 대개 문서가 커서다, 업로드 페이지·launcher 는 "문서가 커서 여는 데 너무 오래 걸립니다"로 알린다), 413(메시지 상한을 넘음 — `welcome` 에 실을 수 있어야 한다), 501(정본이 꺼짐).
+- 실패: 415(HWP·HWPX 가 아님), 422(정본이 열지 못함 — `invalid-document`; 여는 데 정본 워커 시간 제한 `COLLAB_CANONICAL_TIMEOUT_MS` 를 넘기면 `{error: "too-slow", reason: "too-slow"}` — 대개 문서가 커서다, 업로드 페이지·launcher 는 "문서가 커서 여는 데 너무 오래 걸립니다"로 알린다), 413(메시지 상한을 넘음 — `welcome` 에 실을 수 있어야 한다), 501(정본이 꺼짐), 503(왕복 점검이 붐빔 — 아래).
+- **왕복 점검 워커 상한(11단계 S1):** 방 만들기마다 왕복 점검 워커(정본과 같은 rhwp WASM 을 띄우는 작업자)가 하나씩 뜨고, 그 메모리는
+  서버 프로세스의 메모리다. 서버는 그 워커를 동시에 `COLLAB_ROUNDTRIP_WORKERS` 의 실행 상한까지만 돌린다(운영 꼴 기본 2, 개발 꼴
+  기본 4). 넘으면 들어온 차례대로 기다리고(그 동안 응답을 붙잡는다 — warn 이면 방은 먼저 만들고 뒤의 점검이 기다린다), 기다림
+  상한(기본 실행 상한의 네 배)도 차면 `503 {error: "busy", reason: "busy", retryAfter}` 와 머리 `Retry-After: <초>`(점검 시간 상한
+  `COLLAB_ROUNDTRIP_TIMEOUT_MS` 를 올림한 초, 1~60)로 답한다. 자리는 문서를 열기 전에 잡으므로 붐비면 문서를 열지 않고, 머리만으로
+  붐빔을 알 수 있으면 본문도 읽지 않는다. 시간 상한은 차례가 온 뒤부터 잰다. `COLLAB_ROUNDTRIP=off` 면 상한을 쓰지 않는다.
+  업로드 페이지·launcher 는 "서버가 붐빕니다. 잠시 뒤 다시 만들어 주세요"로 알린다.
 - **암호 문서:** 기본으로 받지 않는다 — `400 {error: "encrypted", reason: "encrypted", allowed: false}`(rhwp 의 "암호 필요"
   오류를 일반 오류 422 와 구분한다). 서버가 `COLLAB_ALLOW_ENCRYPTED=1` 이면 `allowed: true` 로 답하고, 요청 머리
   `X-Collab-Document-Password` 로 문서 암호를 주면 그 암호로 열어 **암호 없는 바이트**를 방의 처음 기준점으로 쓴다(틀리면

@@ -52,6 +52,8 @@ export const EDITOR_START_TEXT = '이 서버는 편집기에서 고친 문서로
 /** 10단계 R9: 연 뒤 고친 문서로 시작(서버가 받을 때) — 원본과 견주지 못한다는 안내 */
 export const EDITED_NOTE_TEXT = '연 뒤 고친 문서라 서버가 원본 파일과 견주지 못합니다. 원본에만 있던 것이 있다면 방에는 없습니다';
 export const WRONG_PASSWORD_TEXT = '문서 암호가 맞지 않습니다';
+/** 11단계 S1: 서버의 왕복 점검이 붐빈다(`503 {error: 'busy'}`) */
+export const BUSY_TEXT = '서버가 붐빕니다. 잠시 뒤 다시 만들어 주세요';
 /** 6단계: 서버가 문서를 여는 데 시간 제한을 넘겼다(`422 {error: 'too-slow'}`) */
 export const TOO_SLOW_TEXT = '문서가 커서 여는 데 너무 오래 걸립니다. 공동편집으로 쓰기 어렵습니다';
 /** 업로드 페이지와 같은 이름·설명 */
@@ -178,6 +180,8 @@ export function createErrorText(status: number, body: { error?: string; reason?:
   if (body?.error === 'hwp3') return HWP3_TEXT;
   // 9단계 Q7: 서버가 판 올리기를 준비한다
   if (body?.error === 'draining') return '곧 공동편집 서버를 새 판으로 올립니다. 잠시 뒤 다시 만들어 주세요';
+  // 11단계 S1: 서버의 왕복 점검이 붐빈다(503 busy, Retry-After)
+  if (body?.error === 'busy') return BUSY_TEXT;
   // 6단계 S2: COLLAB_ROUNDTRIP=block 서버는 rhwp 가 다 다루지 못하는 문서로 방을 만들지 않는다
   if (body?.error === 'roundtrip') return roundtripBlockedText(body.roundtrip);
   if (status === 413) return '문서가 너무 커서 방을 만들 수 없습니다';

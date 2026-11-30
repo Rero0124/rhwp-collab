@@ -64,7 +64,8 @@ const sendError = (res, error, headers = {}) => {
   if (error instanceof AuthError) {
     return sendJson(res, AUTH_STATUS[error.reason] ?? 401, { error: 'unauthorized', reason: error.reason, ...(error.hint ? { hint: error.hint } : {}) }, { ...(error.reason === 'missing' ? { 'www-authenticate': 'Bearer' } : {}), ...headers });
   }
-  if (error instanceof HttpError) return sendJson(res, error.status, { error: error.code, message: error.message, ...error.extra }, headers);
+  // 11단계 S1: 붐빔(503 busy)은 다시 해 볼 때를 머리로도
+  if (error instanceof HttpError) return sendJson(res, error.status, { error: error.code, message: error.message, ...error.extra }, { ...(Number.isInteger(error.extra?.retryAfter) ? { 'retry-after': String(error.extra.retryAfter) } : {}), ...headers });
   return sendJson(res, 500, { error: 'internal', message: '서버 오류' }, headers);
 };
 

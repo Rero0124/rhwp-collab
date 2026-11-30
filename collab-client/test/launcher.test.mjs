@@ -4,7 +4,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   collabLauncherPlugin, createErrorText, HWP3_TEXT, createRoom, documentPasswordHeaders, EDITED_TEXT, EDITOR_START_HEADERS, EDITOR_START_TEXT, ENCRYPTED_TEXT, inviteLinks, LAUNCHER_COMMAND,
-  parseHealth, planStart, probeServer, takeCreateToken, TOO_SLOW_TEXT, WRONG_PASSWORD_TEXT,
+  BUSY_TEXT, parseHealth, planStart, probeServer, takeCreateToken, TOO_SLOW_TEXT, WRONG_PASSWORD_TEXT,
 } from '../src/launcher.ts';
 
 const json = (status, body, type = 'application/json') => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': type } });
@@ -186,4 +186,5 @@ test('10단계 R9 방 만들기 머리: 원본은 암호 머리만, 다시 쓴 �
   assert.equal(createErrorText(422, { error: 'editor-start', reason: 'editor-start' }), EDITOR_START_TEXT);
   assert.equal(createErrorText(400, { error: 'wrong-password', reason: 'wrong-password', allowed: true }), WRONG_PASSWORD_TEXT);
   assert.match(createErrorText(400, { error: 'bad-password', reason: 'bad-password' }), /문서 암호를 보낼 수 없습니다/);
+  assert.equal(createErrorText(503, { error: 'busy', reason: 'busy', retryAfter: 15 }), BUSY_TEXT, '11단계 S1: 왕복 점검이 붐빔');
 });

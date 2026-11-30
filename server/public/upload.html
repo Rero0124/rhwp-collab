@@ -253,6 +253,11 @@
         status($('status'), '배포용 문서는 공동편집할 수 없습니다. rhwp 로 저장하면 복사·인쇄 제한이 풀립니다', 'err');
         return;
       }
+      // 10단계 R3: HWP 3.0 문서(서버 설정 COLLAB_ALLOW_HWP3 이 꺼져 있음 — 운영 꼴 기본)
+      if (body.error === 'hwp3') {
+        status($('status'), 'HWP 3.0 문서는 이 서버에서 공동편집할 수 없습니다. 한글에서 HWP 나 HWPX 로 다시 저장한 파일을 올리세요', 'err');
+        return;
+      }
       if (body.error === 'roundtrip') {
         status($('status'), roundtripBlockedText(body.roundtrip), 'err');
         return;

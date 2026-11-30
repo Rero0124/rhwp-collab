@@ -72,7 +72,7 @@ test('정적 파일: index.html·assets 캐시·wasm MIME·ETag, 경로 탈출�
     assert.equal(res.status, 200);
     assert.match(await res.text(), /공동편집 방 만들기/);
     res = await fetch(`${base}/healthz`);
-    assert.deepEqual(await res.json(), { ok: true, auth: 'none', encryptedAllowed: false, distributionAllowed: false, editorStart: 'on' });
+    assert.deepEqual(await res.json(), { ok: true, auth: 'none', encryptedAllowed: false, distributionAllowed: false, hwp3Allowed: true, editorStart: 'on' });
     res = await fetch(`${base}/`, { method: 'DELETE' });
     assert.equal(res.status, 405);
 
@@ -144,7 +144,7 @@ test('/healthz: 확인 방식과 암호 문서 허용 여부(비밀이 아닌 �
   await server.ready;
   try {
     const res = await fetch(`http://127.0.0.1:${server.port}/healthz`);
-    assert.deepEqual(await res.json(), { ok: true, auth: 'hs256', encryptedAllowed: true, distributionAllowed: false, editorStart: 'on' });
+    assert.deepEqual(await res.json(), { ok: true, auth: 'hs256', encryptedAllowed: true, distributionAllowed: false, hwp3Allowed: true, editorStart: 'on' });
   } finally {
     await server.close();
   }
@@ -170,7 +170,7 @@ test('부품 전용 모드(6단계 S3): 편집기 HTML 에 frame-ancestors, 최�
     assert.equal(res.status, 200);
     assert.equal(res.headers.get('content-security-policy'), null, 'HTML 이 아닌 파일에는 싣지 않음');
     assert.equal((await fetch(`${base}/upload`)).status, 404, '업로드 페이지 끔');
-    assert.deepEqual(await (await fetch(`${base}/healthz`)).json(), { ok: true, auth: 'none', encryptedAllowed: false, distributionAllowed: false, editorStart: 'on', embedOnly: true, embedOrigins: origins });
+    assert.deepEqual(await (await fetch(`${base}/healthz`)).json(), { ok: true, auth: 'none', encryptedAllowed: false, distributionAllowed: false, hwp3Allowed: true, editorStart: 'on', embedOnly: true, embedOrigins: origins });
   } finally {
     await server.close();
   }

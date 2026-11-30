@@ -131,7 +131,7 @@ test('원래 암호 문서는 원본과 견주지 않는다(sourceSkipped: encry
 test('배포용 문서: 기본은 422 distribution(block·warn 상관없이), COLLAB_ALLOW_DISTRIBUTION 이면 만들고 원본 대조가 배포용 비트를 알린다', { skip: !HAS_SOURCE && '원본 대조가 없는 빌드' }, async () => {
   const doc = sample('20250130-hongbo-no.hwp');
   await withServer({}, async (server) => {
-    assert.deepEqual(await (await fetch(`http://127.0.0.1:${server.port}/healthz`)).json(), { ok: true, auth: 'hs256', encryptedAllowed: false, distributionAllowed: false, editorStart: 'on' });
+    assert.deepEqual(await (await fetch(`http://127.0.0.1:${server.port}/healthz`)).json(), { ok: true, auth: 'hs256', encryptedAllowed: false, distributionAllowed: false, hwp3Allowed: true, editorStart: 'on' });
     const res = await post(server.port, doc);
     assert.equal(res.status, 422);
     assert.deepEqual(await res.json(), { error: 'distribution', reason: 'distribution', message: '배포용 문서는 공동편집할 수 없다 — rhwp 로 저장하면 복사·인쇄 제한이 풀린다(서버 설정 COLLAB_ALLOW_DISTRIBUTION)' });

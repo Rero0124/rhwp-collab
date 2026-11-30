@@ -592,6 +592,12 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
     "distribution"}`(왕복 점검 전에, 모드와 상관없이). 허용해도 원본 대조가 `source` 로 알린다("머리 비트 배포용(복사·인쇄
     제한)", ViewText 스트림). `GET /healthz` 는 `distributionAllowed` 를 싣는다. 편집기의 "공동편집 시작"은 지금 문서가
     배포용이면(`collabIsDistribution`) 서버가 허용하지 않는 한 방을 만들지 않는다.
+  - **HWP 3.0 문서(10단계 R3):** rhwp 는 HWP3 를 HWP5 로 저장하므로 올린 원본과 첫 저장을 견주지 못한다(`sourceSkipped:
+    "format"`). `COLLAB_ALLOW_HWP3=1|0` — 주지 않으면 운영 꼴은 `0`, 개발 꼴은 `1`. `0` 이면 HWP3 로는 방을 만들지 않는다 —
+    `422 {error: "hwp3", reason: "hwp3"}`(문서를 열기 전에, 모드와 상관없이). `1` 이면 만들고, block 이어도 `format` 으로는 막지
+    않는다(받기로 한 것이므로 — 운영 꼴에서는 받아들인 위험 경고). `GET /healthz` 는 `hwp3Allowed` 를 싣는다. 편집기의 "공동편집
+    시작"은 지금 문서가 HWP3 로 연 것이면(`collabIsHwp3` — 연 뒤 고친 문서는 rhwp 가 HWP5 로 다시 쓴 바이트라 서버가 알 수 없다)
+    서버가 허용하지 않는 한 방을 만들지 않는다.
   - **배치 점검(7단계 B, `COLLAB_ROUNDTRIP_LAYOUT=on|off`, 기본 `on` — 업스트림 샘플 441개에서 더하는 시간 p90 0.65초, 새 시간
     초과 0, 경고 2.3% 모두 실제 차이 — 그 경고는 모두 `/RhwpLineSegTags` 관리 구역의 표 칸 줄을 다시 잰 것이었고, 8단계 E2-b (2′)
     부터는 관리 줄 캐시를 꺼 사라진다. 다시 잰 수는 stage8 §기록):** 왕복 점검 다음에 같은 워커·같은 시간 상한(남은 시간)
@@ -756,8 +762,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 ### 그 밖
 
 - `GET /upload`: 업로드 페이지(`#token=<create 토큰>` 으로 연다). 방을 만들고 권한별 링크를 보여 준다.
-- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed, editorStart, draining?}`(`draining: true` 는 판 올리기 준비 중 — 9단계 Q7). `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
-  암호 문서를 받는지(`COLLAB_ALLOW_ENCRYPTED`), `distributionAllowed` 는 배포용 문서를 받는지(`COLLAB_ALLOW_DISTRIBUTION`, 9단계), `editorStart` 는 편집기에서 고친 문서로 방을 만들 수 있는지(`on`·`off` — `COLLAB_EDITOR_START`, 10단계 R9). 인증 없이 누구나 볼 수 있으므로 비밀이 아닌 설정만 싣는다. 편집기는 이것으로
+- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed, hwp3Allowed, editorStart, draining?}`(`draining: true` 는 판 올리기 준비 중 — 9단계 Q7). `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
+  암호 문서를 받는지(`COLLAB_ALLOW_ENCRYPTED`), `distributionAllowed` 는 배포용 문서를 받는지(`COLLAB_ALLOW_DISTRIBUTION`, 9단계), `hwp3Allowed` 는 HWP 3.0 문서를 받는지(`COLLAB_ALLOW_HWP3`, 10단계 R3), `editorStart` 는 편집기에서 고친 문서로 방을 만들 수 있는지(`on`·`off` — `COLLAB_EDITOR_START`, 10단계 R9). 인증 없이 누구나 볼 수 있으므로 비밀이 아닌 설정만 싣는다. 편집기는 이것으로
   "공동편집 시작" 메뉴를 보일지, 토큰이 필요한지 정한다.
 - 그 밖의 `GET`: `COLLAB_STATIC_DIR` 의 정적 파일(빌드한 편집기). 같은 출처로 띄우면 편집기 주소는
   `https://호스트/?collab#token=…&room=…` 이다(값이 빈 `collab` = 같은 출처 `wss://호스트/` — 서버가 웹소켓 경로를 정했으면
@@ -802,7 +808,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   (`COLLAB_ALLOWED_ORIGINS`)이 없거나, url 확인인데 다시 묻기(`COLLAB_AUTH_RECHECK`)를 껐거나, `COLLAB_ROUNDTRIP=block` 인데
   정본이 꺼졌거나 빌드에 점검 보조가 없으면 서버가 시작하지 않는다(까닭을 모아 알린다). 왕복 점검(`COLLAB_ROUNDTRIP`)과 잃음
   보고(`COLLAB_CONTENT_LOSS`)의 기본은 `block` 이다(10단계 R6 — `warn`·`off` 를 고르면 받아들인 위험 경고). 편집기에서 고친
-  문서로 방을 시작하지 않는다(`COLLAB_EDITOR_START=off`, 10단계 R9 — §5 `POST /rooms`, `on` 을 고르면 받아들인 위험 경고). 권한(`scope`)도 역할(`roles`)도 없는
+  문서로 방을 시작하지 않는다(`COLLAB_EDITOR_START=off`, 10단계 R9 — §5 `POST /rooms`, `on` 을 고르면 받아들인 위험 경고). HWP 3.0
+  문서로 방을 만들지 않는다(`COLLAB_ALLOW_HWP3=0`, 10단계 R3 — §5, `1` 을 고르면 받아들인 위험 경고). 권한(`scope`)도 역할(`roles`)도 없는
   토큰·확인 답은 아무 권한도 없다(§2.2). 모든 방 토큰(`room: "*"`)은 방 만들기에만 받는다(`COLLAB_WILDCARD_ROOM=create`, §2.2 —
 `any` 로 켜면 받아들인 위험 경고). 초대 토큰은 기본으로 만들지 않는다(`COLLAB_INVITES=on` 으로 켠다). 서버를 직접
   띄우며 확인 방식을 넘기면 `hs256Auth`·`urlAuth` 를 `{strict: true}` 로 만든다(아니면 시작하지 않는다). 암호 문서·배포용 문서

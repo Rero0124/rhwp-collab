@@ -230,7 +230,7 @@ test('10단계 R1: block 은 원본 대조를 못 했거나(sourceSkipped — no
   const result = (extra) => JSON.stringify({ ok: true, lost: [], irDiff: 0, ...extra });
   for (const extra of [{ sourceSkipped: 'unreadable', sourceReason: '원본: zip 을 열지 못함' }, { sourceSkipped: 'format' }, { sourceWeak: 'lenient-cfb' }]) {
     await withFake({ result: result(extra) }, async () => {
-      await withServer({ pkg, roundtripMode: 'block' }, async (server) => {
+      await withServer({ pkg, roundtripMode: 'block', allowHwp3: false }, async (server) => {
         const res = await create(server);
         assert.equal(res.status, 422, JSON.stringify(extra));
         const body = await res.json();
@@ -249,6 +249,8 @@ test('10단계 R1: block 은 원본 대조를 못 했거나(sourceSkipped — no
       await withServer({ pkg }, async (server) => assert.equal((await create(server)).status, 201));
     });
   }
+  // 10단계 R3: format(서버에 오는 것은 HWP3 뿐)은 HWP3 를 받기로 했으면(개발 꼴 기본) 막지 않는다
+  await withFake({ result: result({ sourceSkipped: 'format' }) }, () => withServer({ pkg, roundtripMode: 'block' }, async (server) => assert.equal((await create(server)).status, 201)));
   // 원본 없이 부른 표시(no-source)는 서버가 내지 않는다 — 막지 않는다
   await withFake({ result: result({ sourceSkipped: 'no-source' }) }, () => withServer({ pkg, roundtripMode: 'block' }, async (server) => assert.equal((await create(server)).status, 201)));
   assert.throws(() => startServer({ port: 0, log: () => {}, roundtripSource: 'maybe' }), /COLLAB_ROUNDTRIP_SOURCE/);
@@ -266,6 +268,9 @@ test('10단계 R1: block 판정(roundtripBlockReason) — 잃음·점검 못 함
   assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'encrypted' }, { allowEncrypted: true }), null, '따로 받기로 한 암호 문서');
   assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'unreadable' }, { roundtripSource: 'optional' }), null);
   assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'no-source' }), null);
+  assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'format' }), 'roundtrip-uncompared');
+  assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'format' }, { allowHwp3: true }), null, '10단계 R3: 받기로 한 HWP3');
+  assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'encrypted' }, { allowHwp3: true }), 'roundtrip-uncompared', '서로 다른 허용');
 });
 
 test('10단계 R1: 운영 꼴에서 block 인데 COLLAB_ROUNDTRIP_SOURCE=optional 이면 받아들인 위험 한 줄(warn·off 면 그 줄로 충분)', () => {

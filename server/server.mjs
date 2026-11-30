@@ -7,7 +7,7 @@
 //   POST /rooms        파일로 방 만들기 (scope create)
 //   GET  /rooms/{room}/document   방의 최신 문서 파일 (room 이 맞는 토큰)
 //   GET  /upload       업로드 페이지(server/public/upload.html)
-//   GET  /healthz      {ok, auth: 확인 방식, encryptedAllowed, distributionAllowed}
+//   GET  /healthz      {ok, auth: 확인 방식, encryptedAllowed, distributionAllowed, hwp3Allowed}
 //   GET  그 밖          COLLAB_STATIC_DIR 의 정적 파일(빌드한 studio)
 // 접속 인증(5단계 D1)은 hello 에서 `auth.verify(token, room)`(server/auth.mjs)로 하고, 실패하면 unauthorized 후 닫는다.
 // 권한(scope)이 view 인 연결은 편집(ops·base)을 보낼 수 없다 — forbidden 으로 거절하고 연결은 둔다. form·comment 연결은
@@ -33,7 +33,7 @@ import { readFileSync } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import { gzipSync, gunzipSync } from 'node:zlib';
-import { LocalDocStore, formatOf } from './doc-store.mjs';
+import { LocalDocStore, formatOf, isHwp3 } from './doc-store.mjs';
 import { Canonical, DEFAULT_PKG } from './canonical.mjs';
 import { AuthError, JOIN_SCOPES, adminKeyFromEnv, adminKeyMatches, authFromEnv, editPermission, noneAuth, normalizeUser, parseDuration } from './auth.mjs';
 import { createHttpHandler, HttpError, UPLOAD_PAGE } from './http.mjs';
@@ -154,15 +154,17 @@ function layoutFields(l) {
  * COLLAB_ROUNDTRIP=block 이 방을 만들지 않는 까닭(만들면 null): 점검을 끝내지 못함(`roundtrip-<reason>`), 배치(layout) 말고
  * 잃음이 있음(`roundtrip`), 10단계 R1 — 올린 원본과 견주지 못했거나(sourceSkipped, 원본 없이 부른 no-source 밖) 일부만
  * 견줌(sourceWeak)(`roundtrip-uncompared`). 원본 대조의 빈틈은 roundtripSource 가 optional 이거나, 따로 받기로 한 원래 암호
- * 문서(allowEncrypted 일 때의 encrypted — 기준점이 rhwp 가 풀어 낸 저장본이라 견줄 원본이 없다)면 막지 않는다.
+ * 문서(allowEncrypted 일 때의 encrypted — 기준점이 rhwp 가 풀어 낸 저장본이라 견줄 원본이 없다)·HWP3(10단계 R3 — allowHwp3 일 때의
+ * format, 서버에 오는 format 은 HWP3 뿐이다)면 막지 않는다.
  */
-export function roundtripBlockReason(rt, { roundtripSource = 'require', allowEncrypted = false } = {}) {
+export function roundtripBlockReason(rt, { roundtripSource = 'require', allowEncrypted = false, allowHwp3 = false } = {}) {
   if (!rt) return null;
   if (rt.ok === null) return `roundtrip-${rt.reason}`;
   if ((rt.lost ?? []).some((l) => l.kind !== 'layout')) return 'roundtrip';
   if (roundtripSource === 'optional') return null;
   const skipped = rt.sourceSkipped;
-  if (skipped && skipped !== 'no-source' && !(skipped === 'encrypted' && allowEncrypted)) return 'roundtrip-uncompared';
+  const allowed = (skipped === 'encrypted' && allowEncrypted) || (skipped === 'format' && allowHwp3);
+  if (skipped && skipped !== 'no-source' && !allowed) return 'roundtrip-uncompared';
   if (rt.sourceWeak) return 'roundtrip-uncompared';
   return null;
 }
@@ -327,6 +329,12 @@ export function startServer({
   // 풀어 일반 문서로 쓴다(문서 주인이 건 제한이 사라진다)
   allowDistribution = process.env.COLLAB_ALLOW_DISTRIBUTION === '1',
   /**
+   * 10단계 R3: HWP 3.0 문서를 받을지(COLLAB_ALLOW_HWP3=1|0). 주지 않으면 운영 꼴은 받지 않고(POST /rooms 422 hwp3 — 열기 전에),
+   * 개발 꼴은 받는다. rhwp 는 HWP3 를 HWP5 로 저장하므로 올린 원본과 견주지 못한다(sourceSkipped: format) — 받기로 했으면
+   * block 도 이것으로 막지 않는다
+   */
+  allowHwp3 = process.env.COLLAB_ALLOW_HWP3 ? process.env.COLLAB_ALLOW_HWP3 === '1' : profile !== 'production',
+  /**
    * 9단계 P2: 정본이 사용자 저장본(doc.*)을 쓸 때와 GET …/document 때 rhwp 의 내용 손실 보고를 본다 — warn(개발 꼴 기본: 쓰고
    * 알린다 — 응답 머리 X-Collab-Content-Loss, GET …/document/content-loss, meta.docLoss) | block(운영 꼴 기본 — 10단계 R6: 잃음이
    * 있으면 doc.* 를 쓰지 않고 내려받기는 422 content-loss). rhwp 가 곁 자료로 왕복 보존하는 보고는 잃음이 아니다(collab-core
@@ -406,6 +414,7 @@ export function startServer({
   if (!['warn', 'block', 'off'].includes(roundtripMode)) throw new Error(`COLLAB_ROUNDTRIP 은 warn | block | off 중 하나다 (지금 ${roundtripMode})`);
   if (!(Number.isFinite(roundtripTimeoutMs) && roundtripTimeoutMs > 0)) throw new Error(`COLLAB_ROUNDTRIP_TIMEOUT_MS 는 양수(ms)다 (지금 ${roundtripTimeoutMs})`);
   if (!['on', 'off'].includes(roundtripLayout)) throw new Error(`COLLAB_ROUNDTRIP_LAYOUT 은 on | off 중 하나다 (지금 ${roundtripLayout})`);
+  if (process.env.COLLAB_ALLOW_HWP3 && !['0', '1'].includes(process.env.COLLAB_ALLOW_HWP3)) throw new Error(`COLLAB_ALLOW_HWP3 은 1 | 0 중 하나다 (지금 ${process.env.COLLAB_ALLOW_HWP3})`);
   if (!['require', 'optional'].includes(roundtripSource)) throw new Error(`COLLAB_ROUNDTRIP_SOURCE 는 require | optional 중 하나다 (지금 ${roundtripSource})`);
   if (!['live', 'reload'].includes(rangeCheck)) throw new Error(`COLLAB_RANGE_CHECK 는 live | reload 중 하나다 (지금 ${rangeCheck})`);
   if (!['require', 'optional'].includes(encryptedDownload)) throw new Error(`COLLAB_ENCRYPTED_DOWNLOAD 는 require | optional 중 하나다 (지금 ${encryptedDownload})`);
@@ -423,7 +432,7 @@ export function startServer({
   /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
   const strictScope = production || auth.strict === true;
   {
-    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode, roundtripSource, editorStart });
+    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode, roundtripSource, editorStart, allowHwp3 });
     if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
     if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
     else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);
@@ -1620,6 +1629,8 @@ export function startServer({
   const createRoomFromFile = async (req, raw, user) => {
     if (closed) throw new HttpError(503, 'closing', '서버를 닫는 중이다');
     try { formatOf(raw); } catch { throw new HttpError(415, 'not-hwp', 'HWP·HWPX 파일이 아니다'); }
+    // 10단계 R3: HWP3 는 rhwp 가 HWP5 로 저장해 올린 원본과 견주지 못한다 — 받지 않기로 했으면(운영 꼴 기본) 열기 전에 거절
+    if (!allowHwp3 && isHwp3(raw)) throw new HttpError(422, 'hwp3', 'HWP 3.0 문서는 공동편집할 수 없다 — rhwp 는 HWP5 로 저장해 올린 원본과 견주지 못한다(서버 설정 COLLAB_ALLOW_HWP3)', { reason: 'hwp3' });
     let packed = gzipSync(raw).toString('base64');
     // WebSocket base 와 같은 규칙: welcome 에 실을 수 있어야 한다.
     const fits = (b64) => b64.length + 64 <= maxMessageBytes;
@@ -1672,7 +1683,7 @@ export function startServer({
     const roundtripLater = roundtripMode === 'warn' && await roundtripAvailable(room);
     if (roundtripMode === 'block' && await roundtripAvailable(room)) {
       room.roundtrip = await checkRoundtrip(name, packed, { encrypted: room.encryptedSource });
-      const reason = roundtripBlockReason(room.roundtrip, { roundtripSource, allowEncrypted });
+      const reason = roundtripBlockReason(room.roundtrip, { roundtripSource, allowEncrypted, allowHwp3 });
       if (reason) {
         await room.canonical.terminate();
         const why = room.roundtrip.ok === null ? `왕복 점검을 끝내지 못해(${room.roundtrip.reason})`
@@ -1802,7 +1813,7 @@ export function startServer({
       deleteRoom: adminDeleteRoom, taken: adminTaken,
     },
     staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log, logPath: ids.path,
-    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, editorStart, ...(draining ? { draining: true } : {}), ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
+    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, hwp3Allowed: allowHwp3, editorStart, ...(draining ? { draining: true } : {}), ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
     embedOnly: embedOnly ? { origins: embedOrigins } : null,
     // 9단계 P7: 편집기 HTML·업로드 페이지의 Content-Security-Policy
     htmlCsp, uploadCsp: uploadPageCsp,

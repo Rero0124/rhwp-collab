@@ -38,6 +38,11 @@ export const ENCRYPTED_ALLOWED_TEXT = '원래 암호가 걸린 문서입니다. 
  */
 export const DISTRIBUTION_TEXT = '배포용 문서는 공동편집할 수 없습니다. rhwp 로 저장하면 복사·인쇄 제한이 풀립니다';
 /**
+ * 10단계 R3: HWP 3.0 문서 — rhwp 는 HWP5 로 저장해 올린 원본과 견주지 못한다. 서버(`COLLAB_ALLOW_HWP3`, 운영 꼴 기본 꺼짐)가 받지
+ * 않으면 `422 {error: 'hwp3'}`. 연 뒤 고친 문서는 rhwp 가 다시 쓴 HWP5 바이트로 올라가 서버가 알 수 없어, 이 대화상자가 먼저 본다.
+ */
+export const HWP3_TEXT = 'HWP 3.0 문서는 이 서버에서 공동편집할 수 없습니다. 한글에서 HWP 나 HWPX 로 다시 저장한 파일로 시작하세요';
+/**
  * 10단계 R9: 연 뒤 고친 문서 — 서버가 편집기에서 다시 쓴 바이트를 받지 않는다(`editorStart: off`). 고치기 전의 원본이 있어야
  * 서버가 원본에만 있던 것을 견줄 수 있다.
  */
@@ -60,6 +65,8 @@ export const SCOPE_LABELS: Record<string, [string, string]> = {
 export type ServerAuth = 'none' | 'hs256' | 'url';
 export interface ServerHealth {
   auth: ServerAuth; encryptedAllowed: boolean; distributionAllowed: boolean;
+  /** 10단계 R3: HWP 3.0 문서로 방을 만들 수 있는가(옛 서버는 받았다 — true) */
+  hwp3Allowed: boolean;
   /** 10단계 R9: 편집기에서 다시 쓴 바이트로 방을 만들 수 있는가(옛 서버는 on) */
   editorStart: 'on' | 'off';
   /** 9단계 P5: 서버가 정한 웹소켓 경로(없으면 아무 경로나) */ wsPath?: string;
@@ -68,11 +75,11 @@ export interface ServerHealth {
 /** `/healthz` 답 → 서버 정보. 공동편집 서버의 답이 아니거나 모르는 인증 방식이면 `null`. */
 export function parseHealth(body: unknown): ServerHealth | null {
   if (!body || typeof body !== 'object') return null;
-  const b = body as { ok?: unknown; auth?: unknown; encryptedAllowed?: unknown; distributionAllowed?: unknown; embedOnly?: unknown; wsPath?: unknown; editorStart?: unknown };
+  const b = body as { ok?: unknown; auth?: unknown; encryptedAllowed?: unknown; distributionAllowed?: unknown; hwp3Allowed?: unknown; embedOnly?: unknown; wsPath?: unknown; editorStart?: unknown };
   if (b.ok !== true || (b.auth !== 'none' && b.auth !== 'hs256' && b.auth !== 'url')) return null;
   // 6단계 S3: 부품 전용 서버는 방을 바깥 시스템이 만든다 — 메뉴를 내지 않는다
   if (b.embedOnly === true) return null;
-  return { auth: b.auth, encryptedAllowed: b.encryptedAllowed === true, distributionAllowed: b.distributionAllowed === true, editorStart: b.editorStart === 'off' ? 'off' : 'on', ...(typeof b.wsPath === 'string' && b.wsPath.startsWith('/') ? { wsPath: b.wsPath } : {}) };
+  return { auth: b.auth, encryptedAllowed: b.encryptedAllowed === true, distributionAllowed: b.distributionAllowed === true, hwp3Allowed: b.hwp3Allowed !== false, editorStart: b.editorStart === 'off' ? 'off' : 'on', ...(typeof b.wsPath === 'string' && b.wsPath.startsWith('/') ? { wsPath: b.wsPath } : {}) };
 }
 
 /** 9단계 P5: 같은 출처 서버가 웹소켓 경로를 정했으면 그 ws 주소(링크에 싣는다), 아니면 ''(`?collab` 빈 값 = 같은 출처 `/`) */
@@ -168,6 +175,7 @@ export function createErrorText(status: number, body: { error?: string; reason?:
   if (body?.error === 'encrypted' || body?.reason === 'encrypted') return ENCRYPTED_TEXT;
   if (body?.error === 'editor-start') return EDITOR_START_TEXT;
   if (body?.error === 'distribution') return DISTRIBUTION_TEXT;
+  if (body?.error === 'hwp3') return HWP3_TEXT;
   // 9단계 Q7: 서버가 판 올리기를 준비한다
   if (body?.error === 'draining') return '곧 공동편집 서버를 새 판으로 올립니다. 잠시 뒤 다시 만들어 주세요';
   // 6단계 S2: COLLAB_ROUNDTRIP=block 서버는 rhwp 가 다 다루지 못하는 문서로 방을 만들지 않는다
@@ -287,6 +295,17 @@ export const collabLauncherPlugin = {
       } catch { distributionDoc = false; }
       if (distributionDoc && !health.distributionAllowed) {
         body.append(el('p', { 'data-collab': 'launcher-distribution' }, DISTRIBUTION_TEXT));
+        actions.append(cancel);
+        focusInput(cancel);
+        return;
+      }
+      // 10단계 R3: HWP 3.0 문서(연 원본을 올리면 서버도 알지만, 연 뒤 고친 문서는 HWP5 로 다시 쓴 바이트라 서버가 모른다)
+      let hwp3Doc = false;
+      try {
+        hwp3Doc = (host.borrowDocument()?.handle as { collabIsHwp3?(): boolean } | undefined)?.collabIsHwp3?.() === true;
+      } catch { hwp3Doc = false; }
+      if (hwp3Doc && !health.hwp3Allowed) {
+        body.append(el('p', { 'data-collab': 'launcher-hwp3' }, HWP3_TEXT));
         actions.append(cancel);
         focusInput(cancel);
         return;

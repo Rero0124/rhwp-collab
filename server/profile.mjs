@@ -14,13 +14,13 @@
 //   운영 꼴의 기본값: 초대 토큰 끔(COLLAB_INVITES, 켜려면 on), 모든 방 토큰(room: *)은 방 만들기에만(COLLAB_WILDCARD_ROOM=create
 //     — hs256 만, 9단계 Q13), 왕복 점검·잃음 보고가 막음(COLLAB_ROUNDTRIP=block·COLLAB_CONTENT_LOSS=block — 10단계 R6, warn·off 를
 //     고르면 받아들인 위험으로 경고), 편집기에서 다시 쓴 바이트로 방을 시작하지 않음(COLLAB_EDITOR_START=off — 10단계 R9, on 을 고르면
-//     받아들인 위험으로 경고)
+//     받아들인 위험으로 경고), HWP3 받지 않음(COLLAB_ALLOW_HWP3=0 — 10단계 R3, 1 을 고르면 받아들인 위험으로 경고)
 //   운영 꼴에서도 경고만 하는 것(받아들인 위험): 암호 문서·배포용 문서 받기, 원래 암호 문서를 암호 없이 내려받기,
 //     url 확인 호출에 자기 증명(공유 비밀 머리·클라이언트 인증서) 없음, url 확인을 루프백이 아닌 http 로 부름(9단계 Q5), 저장소를 쓰는데
 //     보존 기한이 없음(COLLAB_RETENTION_DAYS — 9단계 P6, 방을 지우는 것은 바깥 시스템의 DELETE /rooms 에 맡긴다는 뜻),
 //     저장 알림 주소가 https 가 아님(COLLAB_WEBHOOK_URL — 9단계 Q1, 이 컴퓨터 안의 주소는 뺀다), 로그에 방 이름·sub·표시 이름을
 //     그대로 남김(COLLAB_LOG_IDS=plain — 9단계 Q8, 운영 꼴 기본은 hash), 모든 방 토큰으로 방에 들어감(COLLAB_WILDCARD_ROOM=any — 9단계 Q13),
-//     block 이 올린 원본과 견주지 못한 문서도 만듦(COLLAB_ROUNDTRIP_SOURCE=optional — 10단계 R1)
+//     block 이 올린 원본과 견주지 못한 문서도 만듦(COLLAB_ROUNDTRIP_SOURCE=optional — 10단계 R1), HWP3 받음(COLLAB_ALLOW_HWP3=1 — 10단계 R3)
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isLoopback } from './auth.mjs';
@@ -42,7 +42,7 @@ export function pkgHasRoundtripCheck(pkg) {
  */
 export function checkProfile({
   profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, host,
-  roundtripSource = 'require',
+  roundtripSource = 'require', allowHwp3 = profile !== 'production',
   allowDistribution = false, encryptedDownload = 'require', stored = false, retentionDays = null, webhookUrl = null, logIdsMode = null, embedOrigins = [],
   contentLossMode = profile === 'production' ? 'block' : 'warn',
   editorStart = profile === 'production' ? 'off' : 'on',
@@ -72,6 +72,8 @@ export function checkProfile({
   if (profile === 'production') {
     // 10단계 R1: block 은 원본 대조의 빈틈(견주지 못함·일부만 견줌)도 막는다 — optional 은 표시만 하고 만든다
     if (roundtripMode === 'block' && roundtripSource === 'optional') risky.push('block 이 올린 원본과 견주지 못한 문서도 만듦(COLLAB_ROUNDTRIP_SOURCE=optional)');
+    // 10단계 R3: HWP3 는 rhwp 가 HWP5 로 저장해 올린 원본과 견주지 못한다 — 운영 꼴 기본은 받지 않는다
+    if (allowHwp3) risky.push('HWP3 받음(COLLAB_ALLOW_HWP3=1 — rhwp 가 HWP5 로 저장해 올린 원본과 견주지 못함)');
     if (plainWebhook) risky.push('저장 알림 주소가 https 가 아님(COLLAB_WEBHOOK_URL)');
     if (logIdsMode === 'plain') risky.push('로그에 방 이름·sub·표시 이름을 그대로 남김(COLLAB_LOG_IDS=plain)');
     if (noRetention) risky.push('보존 기한 없음(COLLAB_RETENTION_DAYS — 방 사본·편집 기록이 지울 때까지 남음)');

@@ -42,6 +42,9 @@ import path from 'node:path';
 const HWP3_SIGNATURE = Buffer.from('HWP Document File');
 
 /** 원본 바이트로 형식을 가린다 — HWPX 는 ZIP(PK), HWP 는 CFB, HWP3 는 "HWP Document File" 머리(HWP 계열로 둔다). */
+/** 10단계 R3: HWP 3.0 문서인가(머리 글자). formatOf 는 HWP3 도 'hwp' 로 본다 — rhwp 가 HWP5 로 저장하는 계열이라 */
+export const isHwp3 = (raw) => raw.length >= HWP3_SIGNATURE.length && Buffer.from(raw.buffer, raw.byteOffset, HWP3_SIGNATURE.length).equals(HWP3_SIGNATURE);
+
 export function formatOf(raw) {
   if (raw.length >= 4 && raw[0] === 0x50 && raw[1] === 0x4b) return 'hwpx';
   if (raw.length >= 8 && raw.readUInt32BE(0) === 0xd0cf11e0) return 'hwp';

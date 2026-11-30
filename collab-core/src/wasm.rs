@@ -205,7 +205,7 @@ impl HwpDocument {
     }
 
     /// 6단계 S2(서버 정본, 방을 열 때 한 번): 원본 바이트 캐시를 모두 버리고 모델에서만 쓴 결과를 지금 저장본과 견준다.
-    /// 반환 JSON 문자열 `{ok, lost: [{kind, count, detail?}], irDiff, sourceSkipped?, sourceReason?, sourceWeak?}`. 이 문서는 바꾸지
+    /// 반환 JSON 문자열 `{ok, lost: [{kind, count, detail?}], irDiff, sourceSkipped?, sourceReason?, sourceWeak?, sourceLenient?}`. 이 문서는 바꾸지
     /// 않는다. 9단계 P1: `source`(이 문서를 연 바이트 — 올린 원본)를 주면 원본과 첫 저장을 구조 단위로 견준 잃음을 `lost` 에
     /// `kind: "source"` 로 더한다(`CollabCore::source_check`). 주지 않으면 원본 대조를 하지 않고 `sourceSkipped: "no-source"` 를
     /// 단다(`ok` 는 원본 대조 없이 본 결과 — 올린 파일을 견주려면 그 바이트를 넘긴다).
@@ -219,6 +219,14 @@ impl HwpDocument {
     #[wasm_bindgen(js_name = collabIsDistribution)]
     pub fn collab_is_distribution(&self) -> bool {
         self.is_distribution()
+    }
+
+    /// 10단계 R3: HWP 3.0 문서로 열었는가 — rhwp 는 HWP5 로 저장해 올린 원본과 견주지 못한다. 서버는 `COLLAB_ALLOW_HWP3` 가
+    /// 꺼져 있으면(운영 꼴 기본) 이런 문서로 방을 만들지 않는다. 편집기에서 연 뒤 고친 문서는 rhwp 가 다시 쓴 HWP5 바이트로
+    /// 올라가 서버가 알 수 없으므로, 공동편집 시작 대화상자가 이것으로 먼저 본다.
+    #[wasm_bindgen(js_name = collabIsHwp3)]
+    pub fn collab_is_hwp3(&self) -> bool {
+        self.is_hwp3()
     }
 
     /// 7단계 B(서버 점검 워커, 방을 열 때 한 번 — 왕복 점검 다음): 모델에서만 다시 쓴 결과의 조판(쪽 수·문단·개체 위치)이

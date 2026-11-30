@@ -3,7 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  collabLauncherPlugin, createErrorText, createRoom, documentPasswordHeaders, EDITED_TEXT, EDITOR_START_HEADERS, EDITOR_START_TEXT, ENCRYPTED_TEXT, inviteLinks, LAUNCHER_COMMAND,
+  collabLauncherPlugin, createErrorText, HWP3_TEXT, createRoom, documentPasswordHeaders, EDITED_TEXT, EDITOR_START_HEADERS, EDITOR_START_TEXT, ENCRYPTED_TEXT, inviteLinks, LAUNCHER_COMMAND,
   parseHealth, planStart, probeServer, takeCreateToken, TOO_SLOW_TEXT, WRONG_PASSWORD_TEXT,
 } from '../src/launcher.ts';
 
@@ -11,13 +11,14 @@ const json = (status, body, type = 'application/json') => new Response(typeof bo
 const memoryStore = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: (k) => m.delete(k), m }; };
 
 test('서버 확인: 공동편집 서버의 답(ok + 아는 인증 방식)만 받는다, 그 밖은 조용히 null', async () => {
-  assert.deepEqual(parseHealth({ ok: true, auth: 'hs256', encryptedAllowed: true }), { auth: 'hs256', encryptedAllowed: true, distributionAllowed: false, editorStart: 'on' });
-  assert.deepEqual(parseHealth({ ok: true, auth: 'none', distributionAllowed: true }), { auth: 'none', encryptedAllowed: false, distributionAllowed: true, editorStart: 'on' });
-  assert.deepEqual(parseHealth({ ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false, distributionAllowed: false, editorStart: 'on' }, '옛 서버(editorStart 없음)는 on');
+  assert.deepEqual(parseHealth({ ok: true, auth: 'hs256', encryptedAllowed: true }), { auth: 'hs256', encryptedAllowed: true, distributionAllowed: false, hwp3Allowed: true, editorStart: 'on' });
+  assert.deepEqual(parseHealth({ ok: true, auth: 'none', distributionAllowed: true }), { auth: 'none', encryptedAllowed: false, distributionAllowed: true, hwp3Allowed: true, editorStart: 'on' });
+  assert.deepEqual(parseHealth({ ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false, distributionAllowed: false, hwp3Allowed: true, editorStart: 'on' }, '옛 서버(editorStart 없음)는 on');
   assert.equal(parseHealth({ ok: true, auth: 'hs256', editorStart: 'off' }).editorStart, 'off');
+  assert.equal(parseHealth({ ok: true, auth: 'hs256', hwp3Allowed: false }).hwp3Allowed, false, '10단계 R3: HWP3 를 받지 않는 서버(옛 서버는 받았다 — true)');
   for (const bad of [null, 'ok', { ok: true }, { ok: false, auth: 'none' }, { ok: true, auth: 'oauth' }]) assert.equal(parseHealth(bad), null, JSON.stringify(bad));
   const cases = [
-    [() => json(200, { ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false, distributionAllowed: false, editorStart: 'on' }],
+    [() => json(200, { ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false, distributionAllowed: false, hwp3Allowed: true, editorStart: 'on' }],
     [() => json(404, 'Not Found', 'text/plain'), null],
     // 개발 서버의 SPA 대체 응답(index.html, 200)
     [() => json(200, '<!doctype html>', 'text/html'), null],
@@ -82,6 +83,7 @@ test('방 만들기: 201 이면 방, 실패는 사람이 읽는 말(권한·암�
   assert.match(createErrorText(500, { message: '서버 오류' }), /500: 서버 오류/);
   assert.equal(createErrorText(422, { error: 'too-slow', reason: 'too-slow' }), TOO_SLOW_TEXT, '여는 데 너무 오래 걸림');
   assert.equal(createErrorText(422, { error: 'invalid-document' }), '문서를 열지 못해 방을 만들 수 없습니다');
+  assert.equal(createErrorText(422, { error: 'hwp3', reason: 'hwp3' }), HWP3_TEXT, '10단계 R3: HWP3 를 받지 않는 서버');
   const down = await createRoom(async () => { throw new TypeError('network'); }, 'https://h', bytes, null);
   assert.deepEqual(down, { ok: false, text: '서버에 닿지 못했습니다' });
 });

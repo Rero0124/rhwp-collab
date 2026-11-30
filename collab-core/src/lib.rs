@@ -1523,6 +1523,12 @@ impl CollabCore {
         self.inner.document.header.distribution
     }
 
+    /// 10단계 R3: HWP 3.0 문서로 열었는가. rhwp 는 HWP3 를 HWP5 로 저장하므로 올린 원본과 첫 저장을 견주지 못한다
+    /// (`sourceSkipped: "format"`). 서버는 `COLLAB_ALLOW_HWP3` 가 꺼져 있으면(운영 꼴 기본) 이런 문서로 방을 만들지 않는다.
+    pub fn is_hwp3(&self) -> bool {
+        self.inner.source_format == crate::parser::FileFormat::Hwp3
+    }
+
     fn source_compare(&self, source: &[u8], first: &[u8]) -> Value {
         use crate::parser::FileFormat;
         let hwpx = self.roundtrip_hwpx();

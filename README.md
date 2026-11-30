@@ -99,6 +99,8 @@ node server/server.mjs
   방을 만들지 않고, rhwp 가 저장하며 잃는 것이 있으면 저장본을 쓰지도 내주지도 않습니다. 그래서 정본이 켜져 있고 점검을 할 수
   있는 빌드여야 합니다. `warn`·`off` 를 고르면 시작은 하되 경고 한 줄을 남깁니다. `block` 은 올린 원본과 견주지 못했거나 일부만
   견준 문서도 막습니다(`COLLAB_ROUNDTRIP_SOURCE`).
+- HWP 3.0 문서로는 방을 만들지 않습니다(`COLLAB_ALLOW_HWP3`). rhwp 는 HWP3 를 HWP5 로 저장하므로 올린 원본과 견줄 수 없기
+  때문입니다. `1` 로 켜면 시작은 하되 경고 한 줄을 남깁니다.
 - 편집기에서 고친 문서로 공동편집을 시작하지 않습니다(`COLLAB_EDITOR_START=off`). 연 원본 파일을 그대로 올리는 "공동편집 시작"과
   업로드는 그대로 됩니다. `on` 으로 켜면 시작은 하되 경고 한 줄을 남깁니다.
 - 권한(`scope`)도 역할(`roles`)도 없는 토큰은 들어오지 못합니다(개발 꼴에서는 편집 권한으로 봅니다).
@@ -164,6 +166,8 @@ https://호스트:8443/upload#token=<위에서 만든 토큰>
   `COLLAB_ALLOW_ENCRYPTED=1` 이면 경고를 보인 뒤 만듭니다.
 - 배포용 문서(복사·인쇄 제한)도 방을 만들지 않습니다. rhwp 로 저장하면 그 제한이 풀리기 때문입니다. 서버가
   `COLLAB_ALLOW_DISTRIBUTION=1` 이면 만듭니다.
+- HWP 3.0 문서는 서버가 받지 않으면(`COLLAB_ALLOW_HWP3` — 운영 꼴 기본) 방을 만들지 않고, 한글에서 HWP·HWPX 로 다시 저장한
+  파일로 시작하라고 알립니다.
 - 연 뒤 고치지 않은 문서는 연 원본 파일을 그대로 올립니다. 업로드 페이지로 올린 것과 같아서, 서버가 원본과 견주는 점검
   (`COLLAB_ROUNDTRIP`)과 배포용·암호 판정을 그대로 합니다. 암호 문서면 대화상자가 문서 암호를 묻고 함께 보냅니다(서버가
   `COLLAB_ALLOW_ENCRYPTED=1` 일 때 — 원래 암호 문서인 방으로 남습니다).
@@ -248,6 +252,7 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_WEBHOOK_SECRET` | 없음 | 저장 알림 서명 비밀(32바이트 이상, 관리 키·`COLLAB_AUTH_SECRET` 과 달라야 함). `COLLAB_WEBHOOK_SECRET_FILE` 로 파일에서 읽을 수도 있습니다. 알림에 `X-Collab-Signature: sha256=<HMAC("<X-Collab-Timestamp>.<본문>")>` 를 답니다. 주소를 주면 반드시 있어야 합니다 |
 | `COLLAB_RETENTION_DAYS` | 없음 | 보존 기한(일). 저장소의 방이 이만큼 비어 있으면(열린 편집이 없고 마지막 활동이 그 전) 문서 사본과 편집 기록을 폴더째 지웁니다. 서버가 뜰 때와 하루에 한 번 봅니다. 없으면 지우지 않습니다 |
 | `COLLAB_CONTENT_LOSS` | 개발 꼴 `warn`, 운영 꼴 `block` | 서버가 문서를 저장할 때(내려받기, 서버에 남기는 사용자 저장본) rhwp 가 "이 저장에서 일부를 담지 못했다"(그림을 읽지 못해 빈 내용으로 저장 등)고 알리면 어떻게 할지. 저장 결과의 필드·메모 목록이 메모리와 다른 것(사라짐·범위 바뀜 — 머리말·꼬리말·각주 안 필드는 빼고)도 잃음으로 셉니다. `warn` 은 파일을 주고 응답 머리 `X-Collab-Content-Loss` 와 `GET /rooms/{room}/document/content-loss` 로 알리고, `block` 은 내주지도 저장하지도 않습니다 |
+| `COLLAB_ALLOW_HWP3` | 개발 꼴 `1`, 운영 꼴 `0` | `1` 이면 HWP 3.0 문서로도 방을 엽니다. rhwp 는 HWP3 를 HWP5 로 저장하므로 올린 원본과 견주는 점검을 하지 못합니다(`COLLAB_ROUNDTRIP=block` 이어도 이것으로는 막지 않습니다). `0` 이면 `POST /rooms` 가 문서를 열기 전에 거절합니다 |
 | `COLLAB_ALLOW_DISTRIBUTION` | 없음 | `1` 이면 배포용 문서(복사·인쇄 제한)로도 방을 엽니다. rhwp 는 저장할 때 이 제한을 풀어 일반 문서로 쓰므로, 방의 문서와 내려받은 파일에는 제한이 없습니다(기본은 거절) |
 | `COLLAB_ALLOW_ENCRYPTED` | 없음 | `1` 이면 암호 문서로도 방을 엽니다. 문서 암호는 방을 만들 때 요청 머리 `X-Collab-Document-Password` 로 한 번 받고 저장하지 않습니다. 역방향 프록시가 요청 머리를 기록하지 않게 설정하세요. 그 방의 문서는 암호가 풀린 상태로 저장되고 오갑니다(기본은 거절) |
 | `COLLAB_ENCRYPTED_DOWNLOAD` | `require` | 원래 암호 문서였던 방을 내려받을 때. `require` 는 암호를 걸어서만 내주고(내려받는 사람이 `X-Collab-Document-Password` 로 걸 암호를 줌 — 한글은 퍼센트 인코딩 + `X-Collab-Document-Password-Encoding: uri`, 저장하지 않음), `optional` 은 암호 없이도 내줍니다 |
@@ -438,7 +443,8 @@ GitHub Actions(`.github/workflows/ci.yml`)가 기본 가지(`collab/poc`)에 올
   보낼 수 없어서 이 경로가 없습니다.
 - 방을 열 때의 원본 대조는 업스트림 samples 485개로 정한 허용 목록(rhwp 가 기본값을 쓰지 않는 것, 줄 배치 캐시, 미리보기 등 —
   `collab-core/src/source_check.rs` 머리)에 든 것만 빼고 모두 알립니다. 그 견본에서 경고가 나는 문서는 7%(460 중 32)입니다(차트의
-  대체 OLE, 변경 추적, 배포용 등). 원래 암호 문서와 HWP3·HWPML 문서는 원본과 견주지 못합니다.
+  대체 OLE, 변경 추적, 배포용 등). 원래 암호 문서와 HWP3·HWPML 문서는 원본과 견주지 못합니다(HWP3 는 운영 꼴에서 기본으로 받지
+  않습니다 — `COLLAB_ALLOW_HWP3`).
 - 공동편집에서 내려받은 파일에는 rhwp 표지(`/RhwpLineSegTags`)가 남아, 공동편집 밖의 rhwp 로 열면 손대지 않은 표 칸의 줄 높이가
   공동편집 화면과 다르게 보일 수 있습니다(업스트림 #9566).
 - 이 저장소의 rhwp 빌드는 업스트림과 다르게, 여러 문단을 걸쳐 지운 뒤 바로 뒤 위아래 배치 표가 지운 높이만큼 바른 자리로 올라옵니다

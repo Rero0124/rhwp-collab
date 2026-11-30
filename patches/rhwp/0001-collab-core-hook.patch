@@ -64,7 +64,7 @@ index 589abd49..2cddb152 100644
 +    }
 +}
 diff --git a/src/document_core/commands/document.rs b/src/document_core/commands/document.rs
-index dd3e6cc5..6ef30634 100644
+index dd3e6cc5..976a7482 100644
 --- a/src/document_core/commands/document.rs
 +++ b/src/document_core/commands/document.rs
 @@ -2718,6 +2718,13 @@ impl DocumentCore {
@@ -81,6 +81,16 @@ index dd3e6cc5..6ef30634 100644
          self.effective_layout_profile()
              .hwp5_stored_pagination_layout()
              && self
+@@ -4249,7 +4256,8 @@ impl DocumentCore {
+     /// 한컴에서 메모 추가 등의 동작 시 안내문 텍스트가 필드 값으로 삽입되어,
+     /// start_char_idx != end_char_idx 상태가 된다.
+     /// compose 전에 이 텍스트를 제거하여 빈 필드(start==end)로 정규화한다.
+-    fn clear_initial_field_texts(document: &mut Document) {
++    // cc-rhwp 패치(0001): collab-core 10단계 R11 의 가벼운 다시 읽기(저장본 필드 목록 대조)가 부른다 — 업스트림은 비공개.
++    pub(crate) fn clear_initial_field_texts(document: &mut Document) {
+         initial_fields::clear(document);
+     }
+ }
 diff --git a/src/document_core/commands/text_editing.rs b/src/document_core/commands/text_editing.rs
 index a11a5300..d39661e5 100644
 --- a/src/document_core/commands/text_editing.rs

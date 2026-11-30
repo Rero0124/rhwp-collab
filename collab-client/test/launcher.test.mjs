@@ -3,19 +3,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  collabLauncherPlugin, createErrorText, createRoom, ENCRYPTED_TEXT, inviteLinks, LAUNCHER_COMMAND, parseHealth, probeServer, takeCreateToken, TOO_SLOW_TEXT,
+  collabLauncherPlugin, createErrorText, createRoom, documentPasswordHeaders, EDITED_TEXT, EDITOR_START_HEADERS, EDITOR_START_TEXT, ENCRYPTED_TEXT, inviteLinks, LAUNCHER_COMMAND,
+  parseHealth, planStart, probeServer, takeCreateToken, TOO_SLOW_TEXT, WRONG_PASSWORD_TEXT,
 } from '../src/launcher.ts';
 
 const json = (status, body, type = 'application/json') => new Response(typeof body === 'string' ? body : JSON.stringify(body), { status, headers: { 'content-type': type } });
 const memoryStore = () => { const m = new Map(); return { getItem: (k) => m.get(k) ?? null, setItem: (k, v) => m.set(k, v), removeItem: (k) => m.delete(k), m }; };
 
 test('서버 확인: 공동편집 서버의 답(ok + 아는 인증 방식)만 받는다, 그 밖은 조용히 null', async () => {
-  assert.deepEqual(parseHealth({ ok: true, auth: 'hs256', encryptedAllowed: true }), { auth: 'hs256', encryptedAllowed: true, distributionAllowed: false });
-  assert.deepEqual(parseHealth({ ok: true, auth: 'none', distributionAllowed: true }), { auth: 'none', encryptedAllowed: false, distributionAllowed: true });
-  assert.deepEqual(parseHealth({ ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false, distributionAllowed: false });
+  assert.deepEqual(parseHealth({ ok: true, auth: 'hs256', encryptedAllowed: true }), { auth: 'hs256', encryptedAllowed: true, distributionAllowed: false, editorStart: 'on' });
+  assert.deepEqual(parseHealth({ ok: true, auth: 'none', distributionAllowed: true }), { auth: 'none', encryptedAllowed: false, distributionAllowed: true, editorStart: 'on' });
+  assert.deepEqual(parseHealth({ ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false, distributionAllowed: false, editorStart: 'on' }, '옛 서버(editorStart 없음)는 on');
+  assert.equal(parseHealth({ ok: true, auth: 'hs256', editorStart: 'off' }).editorStart, 'off');
   for (const bad of [null, 'ok', { ok: true }, { ok: false, auth: 'none' }, { ok: true, auth: 'oauth' }]) assert.equal(parseHealth(bad), null, JSON.stringify(bad));
   const cases = [
-    [() => json(200, { ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false, distributionAllowed: false }],
+    [() => json(200, { ok: true, auth: 'none' }), { auth: 'none', encryptedAllowed: false, distributionAllowed: false, editorStart: 'on' }],
     [() => json(404, 'Not Found', 'text/plain'), null],
     // 개발 서버의 SPA 대체 응답(index.html, 200)
     [() => json(200, '<!doctype html>', 'text/html'), null],
@@ -148,4 +150,38 @@ test('만든 사람의 이름: hs256 만들기 토큰의 name 을 읽어 들어�
   assert.equal(withName('https://x/?collab#token=t&room=r', '김 담당'), 'https://x/?collab#token=t&room=r&name=%EA%B9%80+%EB%8B%B4%EB%8B%B9');
   assert.equal(withName('https://x/?collab', 'A'), 'https://x/?collab#name=A');
   assert.equal(new URLSearchParams(withName('https://x/#room=r&name=old', 'new').split('#')[1]).get('name'), 'new');
+});
+
+test('10단계 R9 무엇을 올릴지: 연 원본이 있으면 그것(암호 문서면 암호를 묻는다), 연 뒤 고쳤으면 서버가 받을 때만 다시 쓴 바이트, 아니면 막는다', () => {
+  const source = { bytes: new Uint8Array([0x50, 0x4b, 3, 4]), fileName: '보고서.hwpx' };
+  // 연 원본 — 서버가 편집기 시작을 받든 말든 원본을 올린다(업로드와 같은 길)
+  for (const editorStart of ['on', 'off']) {
+    const plan = planStart(source, { protectedDoc: false, editorStart });
+    assert.deepEqual(plan, { kind: 'original', bytes: source.bytes, fileName: '보고서.hwpx', needsPassword: false });
+  }
+  // 암호 문서의 연 원본: 원본(암호 걸린 바이트)을 올리고 문서 암호를 묻는다 — 서버가 원래 암호 문서로 남기도록(7단계 C)
+  assert.deepEqual(planStart(source, { protectedDoc: true, editorStart: 'off' }), { kind: 'original', bytes: source.bytes, fileName: '보고서.hwpx', needsPassword: true });
+  assert.deepEqual(documentPasswordHeaders('비밀 123'), { 'x-collab-document-password': encodeURIComponent('비밀 123'), 'x-collab-document-password-encoding': 'uri' }, '업로드 페이지와 같은 머리');
+  assert.deepEqual(documentPasswordHeaders(''), {});
+  // 연 뒤 고침(원본 없음) — 받는 서버면 다시 쓴 바이트(표시와 함께), 아니면 막고 까닭을
+  assert.deepEqual(planStart(null, { protectedDoc: false, editorStart: 'on' }), { kind: 'editor' });
+  assert.deepEqual(planStart(null, { protectedDoc: true, editorStart: 'on' }), { kind: 'editor' }, '고친 암호 문서는 지금처럼 다시 쓴 바이트(암호 없이)');
+  assert.deepEqual(planStart(null, { protectedDoc: false, editorStart: 'off' }), { kind: 'refuse', text: EDITED_TEXT });
+  assert.deepEqual(planStart({ bytes: new Uint8Array(0), fileName: 'x' }, { protectedDoc: false, editorStart: 'off' }), { kind: 'refuse', text: EDITED_TEXT }, '빈 바이트는 원본이 아니다');
+  assert.deepEqual(EDITOR_START_HEADERS, { 'x-collab-start': 'editor' });
+});
+
+test('10단계 R9 방 만들기 머리: 원본은 암호 머리만, 다시 쓴 바이트는 X-Collab-Start, 서버가 받지 않으면 사람이 읽는 말', async () => {
+  const bytes = new Uint8Array([1, 2, 3]);
+  let sent = null;
+  await createRoom(async (_u, init) => { sent = init; return json(201, { room: 'R' }); }, 'https://h', bytes, 'CT', documentPasswordHeaders('pw'));
+  assert.equal(sent.headers['x-collab-document-password'], 'pw');
+  assert.equal(sent.headers['x-collab-document-password-encoding'], 'uri');
+  assert.equal(sent.headers.authorization, 'Bearer CT');
+  assert.equal('x-collab-start' in sent.headers, false);
+  await createRoom(async (_u, init) => { sent = init; return json(201, { room: 'R' }); }, 'https://h', bytes, null, { ...EDITOR_START_HEADERS });
+  assert.equal(sent.headers['x-collab-start'], 'editor');
+  assert.equal(createErrorText(422, { error: 'editor-start', reason: 'editor-start' }), EDITOR_START_TEXT);
+  assert.equal(createErrorText(400, { error: 'wrong-password', reason: 'wrong-password', allowed: true }), WRONG_PASSWORD_TEXT);
+  assert.match(createErrorText(400, { error: 'bad-password', reason: 'bad-password' }), /문서 암호를 보낼 수 없습니다/);
 });

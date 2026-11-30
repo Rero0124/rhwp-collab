@@ -3,7 +3,7 @@
 //   POST /rooms                  본문 = HWP/HWPX 바이트 → 201 {room, invite?, inviteExpiresAt?}
 //   GET  /rooms/{room}/document  → 200 최신 문서 파일(원본 형식)
 //   GET  /upload                 업로드 페이지(server/public/upload.html)
-//   GET  /healthz                → 200 {ok, auth, encryptedAllowed}
+//   GET  /healthz                → 200 {ok, auth, encryptedAllowed, distributionAllowed, editorStart, …}
 //   POST /admin/disconnect       본문 {room?, sub?} → 200 {disconnected} — 관리 키만(9단계 P3, 서버끼리)
 //   GET  그 밖                    staticDir 의 정적 파일(빌드한 studio). 없으면 404
 //

@@ -116,6 +116,9 @@ const MAX_DOCUMENT_PASSWORD = 256;
  * (옛 클라이언트, '%' 가 든 ASCII 암호와 헷갈리지 않게). 없거나 빈 값이면 null. 잘못된 인코딩·모르는 인코딩 이름·너무 긴
  * 암호는 400 bad-password. 암호는 저장하지도 기록하지도 않는다.
  */
+/** 10단계 R9: 편집기의 "공동편집 시작"이 다시 쓴 바이트를 올린다는 표시(`X-Collab-Start: editor`) */
+const fromEditor = (req) => String(req.headers['x-collab-start'] ?? '').trim().toLowerCase() === 'editor';
+
 function documentPassword(req) {
   const raw = req.headers['x-collab-document-password'];
   if (typeof raw !== 'string' || raw === '') return null;
@@ -293,6 +296,13 @@ export function startServer({
   inviteTtlSec = parseDuration(process.env.COLLAB_INVITE_TTL, 86_400),
   // 9단계 P4: POST /rooms 가 초대 토큰을 만들지 — on | off. 운영 꼴의 기본은 off(토큰은 바깥 시스템이 발급)
   invites = process.env.COLLAB_INVITES || (profile === 'production' ? 'off' : 'on'),
+  /**
+   * 10단계 R9: 편집기에서 공동편집을 시작할지 — on(개발 꼴 기본) | off(운영 꼴 기본). 편집기가 올리는 것은 rhwp 가 이미 다시 쓴
+   * 바이트라 원본에만 있던 것을 견줄 수 없다. off 면 그 표시(`X-Collab-Start: editor`)가 붙은 POST /rooms 는 422 editor-start,
+   * 인증을 끈 서버의 hello 도 없는 방에는 no-room(인증을 켠 서버처럼 방은 POST /rooms 로만 생긴다). 편집기의 "공동편집 시작"이
+   * 연 원본 바이트를 그대로 올리는 것은 업로드와 같아 받는다
+   */
+  editorStart = process.env.COLLAB_EDITOR_START || (profile === 'production' ? 'off' : 'on'),
   // 5단계 D5: 암호 문서를 받을지. 기본은 막는다(POST /rooms 400 encrypted, 플러그인은 base 를 올리지 않음)
   allowEncrypted = process.env.COLLAB_ALLOW_ENCRYPTED === '1',
   // 9단계 P1: 배포용(복사·인쇄 제한) HWP 를 받을지. 기본은 막는다(POST /rooms 422 distribution) — rhwp 는 저장할 때 이 보호를
@@ -383,11 +393,12 @@ export function startServer({
   // 9단계 P4: 운영 꼴은 빠진 설정이 있으면 시작하지 않고, 개발 꼴은 열린 설정을 한 줄로 알린다(server/profile.mjs)
   if (!PROFILES.includes(profile)) throw new Error(`COLLAB_PROFILE 은 ${PROFILES.join(' | ')} 중 하나다 (지금 ${profile})`);
   if (!['on', 'off'].includes(invites)) throw new Error(`COLLAB_INVITES 는 on | off 중 하나다 (지금 ${invites})`);
+  if (!['on', 'off'].includes(editorStart)) throw new Error(`COLLAB_EDITOR_START 는 on | off 중 하나다 (지금 ${editorStart})`);
   const production = profile === 'production';
   /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
   const strictScope = production || auth.strict === true;
   {
-    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode });
+    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode, editorStart });
     if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
     if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
     else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);
@@ -706,7 +717,17 @@ export function startServer({
       const raw = typeof msg.name === 'string' ? msg.name : '';
       const name = entryName(raw);
       // 인증을 끈 서버는 welcome.user 를 싣지 않는다 — 다만 입장 이름이 hello 의 이름과 다르면 알려 준다
-      return joinRoom(ws, msg, { sub: null, name, scope: ['edit'], announce: name !== raw });
+      const join = () => joinRoom(ws, msg, { sub: null, name, scope: ['edit'], announce: name !== raw });
+      // 10단계 R9: 편집기 시작을 끈 서버는 첫 참여자의 기준점으로 방을 만들지 않는다 — 인증을 켠 서버처럼 방은 POST /rooms 로만
+      if (editorStart === 'off' && !rooms.has(msg.room)) {
+        storeHas(msg.room).then((has) => {
+          if (ws.readyState !== ws.OPEN || closed) return;
+          if (!has) return unauthorized(ws, 'no-room', '없는 방(COLLAB_EDITOR_START=off — 방은 문서를 올려 만든다)');
+          join();
+        }, (error) => unauthorized(ws, 'unavailable', `저장소 확인 실패: ${error?.message ?? error}`));
+        return;
+      }
+      return join();
     }
     authorizeHello(msg).then(
       (user) => {
@@ -1472,6 +1493,8 @@ export function startServer({
    */
   const beforeCreateRoom = async (req) => {
     const user = await authorizeHttp(req, null, ['create']);
+    // 10단계 R9: 편집기가 다시 쓴 바이트(편집기의 표시 — 정직한 클라이언트의 표시일 뿐, 원본 대조는 올린 바이트에 대해 한다)
+    if (editorStart === 'off' && fromEditor(req)) throw new HttpError(422, 'editor-start', '편집기에서 다시 쓴 문서로는 방을 만들지 않는다 — 원본 파일을 올린다(서버 설정 COLLAB_EDITOR_START)', { reason: 'editor-start' });
     if (!canonical) throw new HttpError(501, 'no-canonical', '정본(COLLAB_CANONICAL)이 꺼져 있어 파일을 검사할 수 없다');
     if (closed) throw new HttpError(503, 'closing', '서버를 닫는 중이다');
     if (draining) throw new HttpError(503, 'draining', '서버를 새 판으로 올리려고 새 방을 받지 않는다 — 잠시 뒤 다시 만든다');
@@ -1553,7 +1576,7 @@ export function startServer({
     keepCanonDigest(room, 0, res.digest);
     rooms.set(name, room);
     scheduleUnload(room);
-    log(`[${ids.room(name)}] 방 생성(파일 ${raw.length}B, ${formatOf(raw)})${user.sub ? ` by ${ids.sub(user.sub)}` : ''} 정본 ${res.digest.slice(0, 12)}${store ? ' (저장)' : ''}${room.encryptedSource ? ' — 경고: 원래 암호 문서, 암호 없이 보관' : ''}`);
+    log(`[${ids.room(name)}] 방 생성(파일 ${raw.length}B, ${formatOf(raw)})${user.sub ? ` by ${ids.sub(user.sub)}` : ''} 정본 ${res.digest.slice(0, 12)}${store ? ' (저장)' : ''}${room.encryptedSource ? ' — 경고: 원래 암호 문서, 암호 없이 보관' : ''}${fromEditor(req) ? ' — 편집기에서 시작(다시 쓴 바이트라 원본 대조 없음)' : ''}`);
     if (roundtripLater) room.roundtripCheck = roundtripInBackground(room, packed);
     return { room: name, ...makeInvites(name), ...(roundtripLater ? { roundtrip: { pending: true } } : room.roundtrip ? { roundtrip: room.roundtrip } : {}),
       // 7단계 C: 원래 암호 문서였던 방 — 업로드 페이지가 내려받기에 암호 칸을 보인다
@@ -1662,7 +1685,7 @@ export function startServer({
       deleteRoom: adminDeleteRoom, taken: adminTaken,
     },
     staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log, logPath: ids.path,
-    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(draining ? { draining: true } : {}), ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
+    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, editorStart, ...(draining ? { draining: true } : {}), ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
     embedOnly: embedOnly ? { origins: embedOrigins } : null,
     // 9단계 P7: 편집기 HTML·업로드 페이지의 Content-Security-Policy
     htmlCsp, uploadCsp: uploadPageCsp,

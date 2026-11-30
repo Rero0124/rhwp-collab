@@ -503,6 +503,11 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   본다. 거절(401·403, 그 밖에 본문 없이 정할 수 있는 501·503)하면 `Connection: close` 로 답하고, 오고 있는 본문은 잠깐만
   읽어 버리다가(2초·1MiB 까지) 연결을 끊는다.
 - 본문: HWP 또는 HWPX 파일 바이트 그대로.
+- **원본 대조는 올린 바이트에 대해 한다(10단계 R9).** 편집기가 rhwp 로 다시 쓴 바이트를 올리면 원본에만 있던 것은 견줄 수 없다.
+  편집기의 "공동편집 시작"은 연 원본 파일을 그대로 올리고(연 뒤 고치지 않았을 때 — 업로드와 같은 길), 연 뒤 고친 문서만 다시 쓴
+  바이트를 `X-Collab-Start: editor` 와 함께 올린다. 서버 설정 `COLLAB_EDITOR_START=off`(운영 꼴 기본)면 그 표시가 붙은 요청은
+  `422 {error: "editor-start", reason: "editor-start"}`(토큰을 확인한 뒤, 본문을 읽기 전). 표시는 정직한 클라이언트의 표시일
+  뿐이다 — 일부러 다시 쓴 파일을 표시 없이 올리는 것(rhwp 로 따로 저장해 올리는 것과 같다)은 막지 않는다.
 - 서버는 정본으로 열어 검사한 뒤 새 방을 만든다. 올린 바이트가 그 방의 처음 기준점(0세대 base)이다. 방 이름은 서버가
   정한다(128비트 무작위, base64url 22자).
 - `201 {room, invite?, inviteExpiresAt?}`. 서버가 토큰을 만들 수 있으면(`hs256`) `invite` 에 그 방 전용 초대 토큰을 권한마다
@@ -694,8 +699,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 ### 그 밖
 
 - `GET /upload`: 업로드 페이지(`#token=<create 토큰>` 으로 연다). 방을 만들고 권한별 링크를 보여 준다.
-- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed, draining?}`(`draining: true` 는 판 올리기 준비 중 — 9단계 Q7). `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
-  암호 문서를 받는지(`COLLAB_ALLOW_ENCRYPTED`), `distributionAllowed` 는 배포용 문서를 받는지(`COLLAB_ALLOW_DISTRIBUTION`, 9단계). 인증 없이 누구나 볼 수 있으므로 비밀이 아닌 설정만 싣는다. 편집기는 이것으로
+- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed, editorStart, draining?}`(`draining: true` 는 판 올리기 준비 중 — 9단계 Q7). `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
+  암호 문서를 받는지(`COLLAB_ALLOW_ENCRYPTED`), `distributionAllowed` 는 배포용 문서를 받는지(`COLLAB_ALLOW_DISTRIBUTION`, 9단계), `editorStart` 는 편집기에서 고친 문서로 방을 만들 수 있는지(`on`·`off` — `COLLAB_EDITOR_START`, 10단계 R9). 인증 없이 누구나 볼 수 있으므로 비밀이 아닌 설정만 싣는다. 편집기는 이것으로
   "공동편집 시작" 메뉴를 보일지, 토큰이 필요한지 정한다.
 - 그 밖의 `GET`: `COLLAB_STATIC_DIR` 의 정적 파일(빌드한 편집기). 같은 출처로 띄우면 편집기 주소는
   `https://호스트/?collab#token=…&room=…` 이다(값이 빈 `collab` = 같은 출처 `wss://호스트/` — 서버가 웹소켓 경로를 정했으면
@@ -739,7 +744,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 - **운영 꼴(9단계 P4, `COLLAB_PROFILE=production`):** 닫힌 쪽이 기본이다. 인증이 꺼졌거나(없음·`none`), 출처 목록
   (`COLLAB_ALLOWED_ORIGINS`)이 없거나, url 확인인데 다시 묻기(`COLLAB_AUTH_RECHECK`)를 껐거나, `COLLAB_ROUNDTRIP=block` 인데
   정본이 꺼졌거나 빌드에 점검 보조가 없으면 서버가 시작하지 않는다(까닭을 모아 알린다). 왕복 점검(`COLLAB_ROUNDTRIP`)과 잃음
-  보고(`COLLAB_CONTENT_LOSS`)의 기본은 `block` 이다(10단계 R6 — `warn`·`off` 를 고르면 받아들인 위험 경고). 권한(`scope`)도 역할(`roles`)도 없는
+  보고(`COLLAB_CONTENT_LOSS`)의 기본은 `block` 이다(10단계 R6 — `warn`·`off` 를 고르면 받아들인 위험 경고). 편집기에서 고친
+  문서로 방을 시작하지 않는다(`COLLAB_EDITOR_START=off`, 10단계 R9 — §5 `POST /rooms`, `on` 을 고르면 받아들인 위험 경고). 권한(`scope`)도 역할(`roles`)도 없는
   토큰·확인 답은 아무 권한도 없다(§2.2). 모든 방 토큰(`room: "*"`)은 방 만들기에만 받는다(`COLLAB_WILDCARD_ROOM=create`, §2.2 —
 `any` 로 켜면 받아들인 위험 경고). 초대 토큰은 기본으로 만들지 않는다(`COLLAB_INVITES=on` 으로 켠다). 서버를 직접
   띄우며 확인 방식을 넘기면 `hs256Auth`·`urlAuth` 를 `{strict: true}` 로 만든다(아니면 시작하지 않는다). 암호 문서·배포용 문서

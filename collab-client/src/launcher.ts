@@ -5,12 +5,17 @@
  * - 켤 때 같은 출처의 `GET /healthz` 로 공동편집 서버와 인증 방식(`auth`)을 확인한다. 서버가 없거나, 답이 아니거나,
  *   인증이 `url`(바깥 시스템이 방·토큰을 만든다)이면 **아무 흔적도 남기지 않는다**(메뉴도 콘솔도 없음).
  * - 명령(파일 메뉴 "공동편집 시작…"): 암호 문서면 막고(D5, `host.documentProtection()` — 첫 참여자 막기와 같은 판정),
- *   지금 문서를 원본 형식으로 내보내 `POST /rooms` 로 방을 만든 뒤 링크(편집·보기·양식 입력·메모, 복사)와
+ *   `POST /rooms` 로 방을 만든 뒤 링크(편집·보기·양식 입력·메모, 복사)와
  *   "이 방으로 들어가기"를 보여 준다. 들어가기는 편집 링크로 이동한다(새로 열리며 초대 경로로 들어간다 — 문서는 방에
  *   올라가 있다). 링크 규칙은 업로드 페이지(server/public/upload.html)와 같다.
  * - 인증 `hs256`: 방 만들기(create) 권한 토큰이 필요하다. 주소 조각 `#create=<토큰>` 으로 받아 곧바로 주소에서 지우고 이
  *   탭의 sessionStorage 에 둔다(`#token` 은 초대 토큰 — "공동편집으로 열기" — 과 겹치므로 이름을 나눈다). 없으면 대화상자에
  *   입력 칸을 둔다. `none`(로컬): 토큰 없이 만든다.
+ *
+ * - 10단계 R9: 올리는 것은 연 원본 파일이다(`host.openedSource()` — 연 뒤 고치지 않은 동안만). 그러면 업로드 페이지와 같은
+ *   길이라 서버가 원본과 견주고(왕복 점검), 배포용·암호 판정도 서버가 한다. 암호 문서면 문서 암호를 물어 함께 보낸다
+ *   (`X-Collab-Document-Password` — 서버가 원래 암호 문서로 남긴다). 연 뒤 고친 문서는 rhwp 가 다시 쓴 바이트를 표시
+ *   (`X-Collab-Start: editor`)와 함께 올리고, 서버가 그것을 받지 않으면(`/healthz` 의 `editorStart: off`) 시작하지 않는다.
  *
  * studio 를 import 하지 않는다 — 타입만(`plugin/types.ts`).
  */
@@ -32,6 +37,16 @@ export const ENCRYPTED_ALLOWED_TEXT = '원래 암호가 걸린 문서입니다. 
  * 이 대화상자가 지금 문서로 먼저 본다.
  */
 export const DISTRIBUTION_TEXT = '배포용 문서는 공동편집할 수 없습니다. rhwp 로 저장하면 복사·인쇄 제한이 풀립니다';
+/**
+ * 10단계 R9: 연 뒤 고친 문서 — 서버가 편집기에서 다시 쓴 바이트를 받지 않는다(`editorStart: off`). 고치기 전의 원본이 있어야
+ * 서버가 원본에만 있던 것을 견줄 수 있다.
+ */
+export const EDITED_TEXT = '연 뒤 고친 문서는 원본과 견줄 수 없어 이 서버에서는 공동편집을 시작할 수 없습니다. 원본 파일을 다시 열어 고치기 전에 시작하세요';
+/** 10단계 R9: 서버가 편집기에서 다시 쓴 문서를 받지 않았다(`422 {error: 'editor-start'}`) */
+export const EDITOR_START_TEXT = '이 서버는 편집기에서 고친 문서로 공동편집을 시작하지 않습니다. 원본 파일을 다시 열어 고치기 전에 시작하세요';
+/** 10단계 R9: 연 뒤 고친 문서로 시작(서버가 받을 때) — 원본과 견주지 못한다는 안내 */
+export const EDITED_NOTE_TEXT = '연 뒤 고친 문서라 서버가 원본 파일과 견주지 못합니다. 원본에만 있던 것이 있다면 방에는 없습니다';
+export const WRONG_PASSWORD_TEXT = '문서 암호가 맞지 않습니다';
 /** 6단계: 서버가 문서를 여는 데 시간 제한을 넘겼다(`422 {error: 'too-slow'}`) */
 export const TOO_SLOW_TEXT = '문서가 커서 여는 데 너무 오래 걸립니다. 공동편집으로 쓰기 어렵습니다';
 /** 업로드 페이지와 같은 이름·설명 */
@@ -43,16 +58,21 @@ export const SCOPE_LABELS: Record<string, [string, string]> = {
 };
 
 export type ServerAuth = 'none' | 'hs256' | 'url';
-export interface ServerHealth { auth: ServerAuth; encryptedAllowed: boolean; distributionAllowed: boolean; /** 9단계 P5: 서버가 정한 웹소켓 경로(없으면 아무 경로나) */ wsPath?: string }
+export interface ServerHealth {
+  auth: ServerAuth; encryptedAllowed: boolean; distributionAllowed: boolean;
+  /** 10단계 R9: 편집기에서 다시 쓴 바이트로 방을 만들 수 있는가(옛 서버는 on) */
+  editorStart: 'on' | 'off';
+  /** 9단계 P5: 서버가 정한 웹소켓 경로(없으면 아무 경로나) */ wsPath?: string;
+}
 
 /** `/healthz` 답 → 서버 정보. 공동편집 서버의 답이 아니거나 모르는 인증 방식이면 `null`. */
 export function parseHealth(body: unknown): ServerHealth | null {
   if (!body || typeof body !== 'object') return null;
-  const b = body as { ok?: unknown; auth?: unknown; encryptedAllowed?: unknown; distributionAllowed?: unknown; embedOnly?: unknown; wsPath?: unknown };
+  const b = body as { ok?: unknown; auth?: unknown; encryptedAllowed?: unknown; distributionAllowed?: unknown; embedOnly?: unknown; wsPath?: unknown; editorStart?: unknown };
   if (b.ok !== true || (b.auth !== 'none' && b.auth !== 'hs256' && b.auth !== 'url')) return null;
   // 6단계 S3: 부품 전용 서버는 방을 바깥 시스템이 만든다 — 메뉴를 내지 않는다
   if (b.embedOnly === true) return null;
-  return { auth: b.auth, encryptedAllowed: b.encryptedAllowed === true, distributionAllowed: b.distributionAllowed === true, ...(typeof b.wsPath === 'string' && b.wsPath.startsWith('/') ? { wsPath: b.wsPath } : {}) };
+  return { auth: b.auth, encryptedAllowed: b.encryptedAllowed === true, distributionAllowed: b.distributionAllowed === true, editorStart: b.editorStart === 'off' ? 'off' : 'on', ...(typeof b.wsPath === 'string' && b.wsPath.startsWith('/') ? { wsPath: b.wsPath } : {}) };
 }
 
 /** 9단계 P5: 같은 출처 서버가 웹소켓 경로를 정했으면 그 ws 주소(링크에 싣는다), 아니면 ''(`?collab` 빈 값 = 같은 출처 `/`) */
@@ -143,7 +163,10 @@ export function inviteLinks(editor: string, created: CreatedRoom, wsUrl = ''): I
 export function createErrorText(status: number, body: { error?: string; reason?: string; message?: string; roundtrip?: RoundtripResult } | null): string {
   if (status === 401) return '방을 만들 수 있는 토큰(create)이 필요합니다';
   if (status === 403) return '이 토큰으로는 방을 만들 수 없습니다(create 권한 없음)';
+  if (body?.error === 'wrong-password' || body?.reason === 'wrong-password') return WRONG_PASSWORD_TEXT;
+  if (body?.error === 'bad-password' || body?.reason === 'bad-password') return '문서 암호를 보낼 수 없습니다(너무 길거나 잘못된 문자)';
   if (body?.error === 'encrypted' || body?.reason === 'encrypted') return ENCRYPTED_TEXT;
+  if (body?.error === 'editor-start') return EDITOR_START_TEXT;
   if (body?.error === 'distribution') return DISTRIBUTION_TEXT;
   // 9단계 Q7: 서버가 판 올리기를 준비한다
   if (body?.error === 'draining') return '곧 공동편집 서버를 새 판으로 올립니다. 잠시 뒤 다시 만들어 주세요';
@@ -155,14 +178,32 @@ export function createErrorText(status: number, body: { error?: string; reason?:
   return `방을 만들지 못했습니다(${status}${body?.message ? `: ${body.message}` : ''})`;
 }
 
+/**
+ * 10단계 R9: 무엇을 올릴지. 연 원본이 있으면 그것(암호 문서면 문서 암호를 함께), 없으면(연 뒤 고침) 서버가 받을 때만 지금 문서를
+ * rhwp 가 다시 쓴 바이트로 — 서버가 받지 않으면 시작하지 않는다.
+ */
+export type StartPlan =
+  | { kind: 'original'; bytes: Uint8Array; fileName: string; needsPassword: boolean }
+  | { kind: 'editor' }
+  | { kind: 'refuse'; text: string };
+export function planStart(source: { bytes: Uint8Array; fileName: string } | null, opts: { protectedDoc: boolean; editorStart: 'on' | 'off' }): StartPlan {
+  if (source && source.bytes.length > 0) return { kind: 'original', bytes: source.bytes, fileName: source.fileName, needsPassword: opts.protectedDoc };
+  if (opts.editorStart === 'off') return { kind: 'refuse', text: EDITED_TEXT };
+  return { kind: 'editor' };
+}
+/** 업로드 페이지와 같은 문서 암호 머리(한글 등은 UTF-8 퍼센트 인코딩) */
+export const documentPasswordHeaders = (pw: string): Record<string, string> => (pw ? { 'x-collab-document-password': encodeURIComponent(pw), 'x-collab-document-password-encoding': 'uri' } : {});
+/** 편집기에서 다시 쓴 바이트라는 표시 — 정직한 클라이언트의 표시일 뿐(서버의 원본 대조는 올린 바이트에 대해 한다) */
+export const EDITOR_START_HEADERS: Readonly<Record<string, string>> = Object.freeze({ 'x-collab-start': 'editor' });
+
 /** `POST /rooms` — 결과 또는 사람이 읽는 실패 사유. */
-export async function createRoom(fetchFn: typeof fetch, origin: string, bytes: Uint8Array<ArrayBuffer>, token: string | null): Promise<{ ok: true; created: CreatedRoom } | { ok: false; text: string }> {
+export async function createRoom(fetchFn: typeof fetch, origin: string, bytes: Uint8Array<ArrayBuffer>, token: string | null, extraHeaders: Record<string, string> = {}): Promise<{ ok: true; created: CreatedRoom } | { ok: false; text: string }> {
   let res: Response;
   try {
     res = await fetchFn(`${origin}/rooms`, {
       method: 'POST',
       body: bytes,
-      headers: { 'content-type': 'application/octet-stream', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+      headers: { 'content-type': 'application/octet-stream', ...extraHeaders, ...(token ? { authorization: `Bearer ${token}` } : {}) },
     });
   } catch {
     return { ok: false, text: '서버에 닿지 못했습니다' };
@@ -250,8 +291,26 @@ export const collabLauncherPlugin = {
         focusInput(cancel);
         return;
       }
-      body.append(el('p', {}, '지금 문서로 공동편집 방을 만듭니다. 링크를 받은 사람이 같은 문서를 함께 편집합니다.'));
+      // 10단계 R9: 연 원본이 있으면 그것을, 연 뒤 고친 문서는 서버가 받을 때만 다시 쓴 바이트로
+      let source: { bytes: Uint8Array; fileName: string } | null = null;
+      try { source = host.openedSource?.() ?? null; } catch { source = null; }
+      const plan = planStart(source, { protectedDoc, editorStart: health.editorStart });
+      if (plan.kind === 'refuse') {
+        body.append(el('p', { 'data-collab': 'launcher-edited' }, plan.text));
+        actions.append(cancel);
+        focusInput(cancel);
+        return;
+      }
+      body.append(el('p', {}, plan.kind === 'original'
+        ? '연 파일로 공동편집 방을 만듭니다. 링크를 받은 사람이 같은 문서를 함께 편집합니다.'
+        : '지금 문서로 공동편집 방을 만듭니다. 링크를 받은 사람이 같은 문서를 함께 편집합니다.'));
+      if (plan.kind === 'editor') body.append(el('p', { 'data-collab': 'launcher-edited-note', style: 'color:#666' }, EDITED_NOTE_TEXT));
       if (protectedDoc) body.append(el('p', { 'data-collab': 'launcher-encrypted', style: 'color:#a60' }, ENCRYPTED_ALLOWED_TEXT));
+      let passwordInput: HTMLInputElement | null = null;
+      if (plan.kind === 'original' && plan.needsPassword) {
+        passwordInput = el('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: '연 문서의 암호', 'data-collab': 'launcher-password', style: 'width:100%;box-sizing:border-box;padding:6px' });
+        body.append(el('label', { style: 'display:block;margin:6px 0 4px' }, '문서 암호(서버가 원본을 열 때 씁니다 — 저장하지 않습니다)'), passwordInput);
+      }
       let tokenInput: HTMLInputElement | null = null;
       if (health.auth === 'hs256' && !createToken.value) {
         tokenInput = el('input', { type: 'password', autocomplete: 'off', spellcheck: 'false', placeholder: '방 만들기(create) 토큰', 'data-collab': 'launcher-token', style: 'width:100%;box-sizing:border-box;padding:6px' });
@@ -260,23 +319,32 @@ export const collabLauncherPlugin = {
       const create = el('button', { type: 'button', 'data-collab': 'launcher-create' }, '방 만들기');
       actions.append(cancel, create);
       shieldInputs(root);
-      if (tokenInput) focusInput(tokenInput); else focusInput(create);
+      if (passwordInput) focusInput(passwordInput); else if (tokenInput) focusInput(tokenInput); else focusInput(create);
       create.addEventListener('click', async () => {
         status.textContent = '';
         const token = health.auth === 'hs256' ? (tokenInput?.value.trim() || createToken.value) : null;
         if (health.auth === 'hs256' && !token) { status.textContent = '방을 만들 수 있는 토큰(create)이 필요합니다'; return; }
+        const password = passwordInput?.value ?? '';
+        if (passwordInput && !password) { status.textContent = '연 문서의 암호를 넣어 주세요'; return; }
         create.setAttribute('disabled', '');
         let bytes: Uint8Array<ArrayBuffer>;
-        try {
-          const lease = host.borrowDocument();
-          if (!lease) throw new Error('문서 없음');
-          bytes = await gunzip((lease.handle as unknown as { collabExportState(): Uint8Array }).collabExportState());
-        } catch {
-          status.textContent = '지금 문서를 내보내지 못했습니다';
-          create.removeAttribute('disabled');
-          return;
+        let headers: Record<string, string>;
+        if (plan.kind === 'original') {
+          bytes = plan.bytes.slice();
+          headers = documentPasswordHeaders(password);
+        } else {
+          try {
+            const lease = host.borrowDocument();
+            if (!lease) throw new Error('문서 없음');
+            bytes = await gunzip((lease.handle as unknown as { collabExportState(): Uint8Array }).collabExportState());
+          } catch {
+            status.textContent = '지금 문서를 내보내지 못했습니다';
+            create.removeAttribute('disabled');
+            return;
+          }
+          headers = { ...EDITOR_START_HEADERS };
         }
-        const res = await createRoom(fetch.bind(window), origin, bytes, token);
+        const res = await createRoom(fetch.bind(window), origin, bytes, token, headers);
         if (!res.ok) { status.textContent = res.text; create.removeAttribute('disabled'); return; }
         if (token && tokenInput) { try { store?.setItem(CREATE_TOKEN_KEY, token); } catch { /* 없음 */ } createToken.value = token; }
         showLinks(res.created, tokenName(token));

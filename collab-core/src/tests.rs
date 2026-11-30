@@ -2658,7 +2658,7 @@ fn rewrite_keeps_bin_data_the_canonical_has_but_drops_new_unreferenced_ones() {
 
 #[test]
 fn typing_at_a_hyperlink_end_at_paragraph_end_keeps_raw_slots() {
-    // 9단계 Q12(모두 섞은 R5 의 범위 거절에서 찾음, 업스트림 이슈 #____): 문단 끝에서 끝나는 링크의 끝에 친 글은 링크를 늘리지
+    // 9단계 Q12(모두 섞은 R5 의 범위 거절에서 찾음, 업스트림 이슈 #9630): 문단 끝에서 끝나는 링크의 끝에 친 글은 링크를 늘리지
     // 않는다(시작 경계와 같은 규칙). 원시 위치(char_offsets)는 그 끝 슬롯 앞에 놓여 메모리 문서의 두 정보가 어긋났다 — 저장해
     // 다시 읽은 문서와 견준다(저장기는 field_ranges 로 다시 쓴다).
     let target = crate::document_core::hyperlink::HyperlinkTarget::body(0, 0);

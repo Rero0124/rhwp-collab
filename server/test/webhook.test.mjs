@@ -224,7 +224,7 @@ test('설정: 주소가 있으면 비밀이 반드시 있고 32바이트 이상�
 
 test('운영 꼴: 저장 알림 주소가 https 가 아니면 경고(이 컴퓨터 안의 주소는 빼고), 개발 꼴은 알리지 않는다', async () => {
   const { checkProfile } = await import('../profile.mjs');
-  const base = { profile: 'production', auth: { mode: 'hs256', strict: true }, allowedOrigins: ['https://x.example'], roundtripMode: 'warn', canonical: true, pkg: '', authRecheckSec: 60, invites: 'off', allowEncrypted: false, host: '0.0.0.0', hasRoundtripCheck: () => true };
+  const base = { profile: 'production', auth: { mode: 'hs256', strict: true }, allowedOrigins: ['https://x.example'], roundtripMode: 'block', canonical: true, pkg: '', authRecheckSec: 60, invites: 'off', allowEncrypted: false, host: '0.0.0.0', hasRoundtripCheck: () => true };
   const warns = (o) => checkProfile({ ...base, ...o }).warnings.filter((w) => /저장 알림/.test(w));
   assert.equal(warns({ webhookUrl: 'http://hooks.example/collab' }).length, 1);
   assert.equal(warns({ webhookUrl: 'https://hooks.example/collab' }).length, 0);

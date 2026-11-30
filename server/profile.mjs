@@ -12,7 +12,8 @@
 //     - COLLAB_ROUNDTRIP=block 인데 정본이 꺼졌거나, 빌드에 왕복 점검 보조가 없다
 //     - 끼워 쓰기 출처 목록(COLLAB_EMBED_ORIGINS — 편집기 HTML 의 frame-ancestors, 9단계 P7)이 없다. 넣지 않으면 none
 //   운영 꼴의 기본값: 초대 토큰 끔(COLLAB_INVITES, 켜려면 on), 모든 방 토큰(room: *)은 방 만들기에만(COLLAB_WILDCARD_ROOM=create
-//     — hs256 만, 9단계 Q13)
+//     — hs256 만, 9단계 Q13), 왕복 점검·잃음 보고가 막음(COLLAB_ROUNDTRIP=block·COLLAB_CONTENT_LOSS=block — 10단계 R6, warn·off 를
+//     고르면 받아들인 위험으로 경고)
 //   운영 꼴에서도 경고만 하는 것(받아들인 위험): 암호 문서·배포용 문서 받기, 원래 암호 문서를 암호 없이 내려받기,
 //     url 확인 호출에 자기 증명(공유 비밀 머리·클라이언트 인증서) 없음, url 확인을 루프백이 아닌 http 로 부름(9단계 Q5), 저장소를 쓰는데
 //     보존 기한이 없음(COLLAB_RETENTION_DAYS — 9단계 P6, 방을 지우는 것은 바깥 시스템의 DELETE /rooms 에 맡긴다는 뜻),
@@ -40,6 +41,7 @@ export function pkgHasRoundtripCheck(pkg) {
 export function checkProfile({
   profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, host,
   allowDistribution = false, encryptedDownload = 'require', stored = false, retentionDays = null, webhookUrl = null, logIdsMode = null, embedOrigins = [],
+  contentLossMode = profile === 'production' ? 'block' : 'warn',
   hasRoundtripCheck = () => pkgHasRoundtripCheck(pkg),
 }) {
   const errors = [];
@@ -68,11 +70,14 @@ export function checkProfile({
     if (logIdsMode === 'plain') risky.push('로그에 방 이름·sub·표시 이름을 그대로 남김(COLLAB_LOG_IDS=plain)');
     if (noRetention) risky.push('보존 기한 없음(COLLAB_RETENTION_DAYS — 방 사본·편집 기록이 지울 때까지 남음)');
     if (wildcardJoin) risky.push('모든 방 토큰(room: *)으로 방에 들어가고 문서를 받음(COLLAB_WILDCARD_ROOM=any)');
+    // 10단계 R6: 운영 꼴 기본은 둘 다 block — 따로 고른 warn·off 는 원본에서 빠지는 것을 알리기만 하거나 보지 않는다
+    if (roundtripMode !== 'block') risky.push(`왕복 점검이 막지 않음(COLLAB_ROUNDTRIP=${roundtripMode} — 원본에서 빠지는 것이 있어도 방을 만듦)`);
+    if (contentLossMode !== 'block') risky.push(`잃음 보고가 막지 않음(COLLAB_CONTENT_LOSS=${contentLossMode} — rhwp 가 저장하며 잃는 것이 있어도 저장본·내려받기를 냄)`);
     if (!authOn) errors.push('인증이 꺼져 있다 — COLLAB_AUTH(hs256 | url)를 정한다');
     if (builtIn && auth.strict !== true) errors.push('권한도 역할도 없는 토큰을 edit 로 보는 확인 방식이다 — 직접 만든 hs256Auth·urlAuth 는 { strict: true } 로 만든다');
     if (!originsGiven) errors.push('COLLAB_ALLOWED_ORIGINS(편집기를 여는 페이지의 출처, 쉼표로 구분)가 없다');
     if (recheckOff) errors.push('url 확인인데 연결 중 다시 묻기를 껐다 — COLLAB_AUTH_RECHECK 를 0 보다 크게 둔다');
-    if (roundtripBlockBroken) errors.push(canonical ? 'COLLAB_ROUNDTRIP=block 인데 이 빌드에 왕복 점검 보조가 없다' : 'COLLAB_ROUNDTRIP=block 인데 정본(COLLAB_CANONICAL)이 꺼져 있다');
+    if (roundtripBlockBroken) errors.push(`${canonical ? 'COLLAB_ROUNDTRIP=block 인데 이 빌드에 왕복 점검 보조가 없다' : 'COLLAB_ROUNDTRIP=block 인데 정본(COLLAB_CANONICAL)이 꺼져 있다'} — 운영 꼴 기본은 block 이다. 점검 없이 띄우려면 COLLAB_ROUNDTRIP=warn 또는 off 를 받아들인 위험으로 고른다`);
     if (embedOrigins.length === 0) errors.push('COLLAB_EMBED_ORIGINS(편집기를 iframe 으로 넣을 페이지의 출처 — 넣지 않으면 none, 같은 출처만이면 self)가 없다');
     return { errors, warnings: risky };
   }

@@ -299,19 +299,20 @@ export function startServer({
   // 풀어 일반 문서로 쓴다(문서 주인이 건 제한이 사라진다)
   allowDistribution = process.env.COLLAB_ALLOW_DISTRIBUTION === '1',
   /**
-   * 9단계 P2: 정본이 사용자 저장본(doc.*)을 쓸 때와 GET …/document 때 rhwp 의 내용 손실 보고를 본다 — warn(기본: 쓰고 알린다 —
-   * 응답 머리 X-Collab-Content-Loss, GET …/document/content-loss, meta.docLoss) | block(잃음이 있으면 doc.* 를 쓰지 않고
-   * 내려받기는 422 content-loss). rhwp 가 곁 자료로 왕복 보존하는 보고는 잃음이 아니다(collab-core content_loss_summary)
+   * 9단계 P2: 정본이 사용자 저장본(doc.*)을 쓸 때와 GET …/document 때 rhwp 의 내용 손실 보고를 본다 — warn(개발 꼴 기본: 쓰고
+   * 알린다 — 응답 머리 X-Collab-Content-Loss, GET …/document/content-loss, meta.docLoss) | block(운영 꼴 기본 — 10단계 R6: 잃음이
+   * 있으면 doc.* 를 쓰지 않고 내려받기는 422 content-loss). rhwp 가 곁 자료로 왕복 보존하는 보고는 잃음이 아니다(collab-core
+   * content_loss_summary)
    */
-  contentLossMode = process.env.COLLAB_CONTENT_LOSS || 'warn',
+  contentLossMode = process.env.COLLAB_CONTENT_LOSS || (profile === 'production' ? 'block' : 'warn'),
   /**
    * 9단계 P6: 보존 기한(일) — 저장소의 방이 이만큼 비어 있으면(메모리에 없고 마지막 활동 meta.lastActive·savedAt 이 그 전)
    * 폴더째 지운다. 서버가 뜰 때와 retentionSweepMs(기본 하루)마다 훑는다. 없으면 지우지 않는다
    */
   retentionDays = process.env.COLLAB_RETENTION_DAYS ? Number(process.env.COLLAB_RETENTION_DAYS) : null,
   retentionSweepMs = 86_400_000,
-  // 6단계 S2: 파일로 방을 만들 때 왕복 점검 — warn(결과를 알림) | block(통과하지 못하면 422) | off
-  roundtripMode = process.env.COLLAB_ROUNDTRIP || 'warn',
+  // 6단계 S2: 파일로 방을 만들 때 왕복 점검 — warn(결과를 알림, 개발 꼴 기본) | block(통과하지 못하면 422, 운영 꼴 기본 — 10단계 R6) | off
+  roundtripMode = process.env.COLLAB_ROUNDTRIP || (profile === 'production' ? 'block' : 'warn'),
   /** 7단계 C: 원래 암호 문서였던 방(encryptedSource)의 내려받기 — require(암호를 걸어서만) | optional */
   encryptedDownload = process.env.COLLAB_ENCRYPTED_DOWNLOAD || 'require',
   /** 6단계 S2: 왕복 점검 시간 상한(ms). 넘으면 점검 워커를 버리고 {ok: null, reason: 'timeout'} */
@@ -386,7 +387,7 @@ export function startServer({
   /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
   const strictScope = production || auth.strict === true;
   {
-    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins });
+    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode });
     if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
     if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
     else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);

@@ -162,7 +162,7 @@ test('해시는 열쇠가 같으면 같고(다시 띄워도), 열쇠가 없으�
 
 test('운영 꼴: COLLAB_LOG_IDS=plain 이면 받아들인 위험 경고(기본 hash 는 아님)', async () => {
   const { checkProfile } = await import('../profile.mjs');
-  const base = { profile: 'production', auth: { mode: 'hs256', strict: true }, allowedOrigins: ['https://x.example'], roundtripMode: 'warn', canonical: true, pkg: '', authRecheckSec: 60, invites: 'off', allowEncrypted: false, host: '0.0.0.0', hasRoundtripCheck: () => true };
+  const base = { profile: 'production', auth: { mode: 'hs256', strict: true }, allowedOrigins: ['https://x.example'], roundtripMode: 'block', canonical: true, pkg: '', authRecheckSec: 60, invites: 'off', allowEncrypted: false, host: '0.0.0.0', hasRoundtripCheck: () => true };
   const warns = (o) => checkProfile({ ...base, ...o }).warnings.filter((w) => /COLLAB_LOG_IDS/.test(w));
   assert.equal(warns({ logIdsMode: 'plain' }).length, 1);
   assert.equal(warns({ logIdsMode: 'hash' }).length, 0);

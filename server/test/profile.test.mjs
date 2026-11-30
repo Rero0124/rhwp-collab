@@ -46,7 +46,7 @@ const refused = (opts) => {
 // ── 꼴 판정(단위) ─────────────────────────────────────────────────────
 
 test('checkProfile: 운영 꼴은 빠진 설정마다 오류, 개발 꼴은 열린 설정을 경고로', () => {
-  const base = { profile: 'production', auth: { mode: 'hs256', strict: true, issue: () => '' }, allowedOrigins: ORIGINS, roundtripMode: 'warn', canonical: true, pkg: DEFAULT_PKG, authRecheckSec: 300, invites: 'off', allowEncrypted: false, host: '127.0.0.1', embedOrigins: ['none'] };
+  const base = { profile: 'production', auth: { mode: 'hs256', strict: true, issue: () => '' }, allowedOrigins: ORIGINS, roundtripMode: 'block', hasRoundtripCheck: () => true, canonical: true, pkg: DEFAULT_PKG, authRecheckSec: 300, invites: 'off', allowEncrypted: false, host: '127.0.0.1', embedOrigins: ['none'] };
   assert.deepEqual(checkProfile(base), { errors: [], warnings: [] });
   const err = (over) => checkProfile({ ...base, ...over }).errors;
   assert.match(err({ auth: { mode: 'none' } }).join(), /인증이 꺼져/);
@@ -156,10 +156,10 @@ test('시작 줄: 개발 꼴의 열린 설정 한 줄, 관리 키가 없으면 "
   assert.equal(dev.filter((l) => l.startsWith('경고(개발 꼴): 열린 설정 — ')).length, 1);
   assert.match(dev.find((l) => l.startsWith('경고(개발 꼴)')), /인증 없음\(이 컴퓨터만\), 출처 목록 없음, 끼워 쓰기 출처 목록 없음.*COLLAB_PROFILE=production/);
   assert.ok(dev.includes('관리 API 꺼짐(COLLAB_ADMIN_KEY 없음) — /admin/… 는 받지 않는다'));
-  const prod = lines({ ...prodOpts(), log: undefined, adminKey: randomBytes(32).toString('base64url') });
+  const prod = lines({ ...prodOpts(), canonical: true, log: undefined, adminKey: randomBytes(32).toString('base64url') });
   assert.deepEqual(prod.filter((l) => l.startsWith('경고(개발 꼴)') || l.startsWith('관리 API 꺼짐')), []);
-  const prodNoKey = lines({ ...prodOpts(), log: undefined, adminKey: null });
+  const prodNoKey = lines({ ...prodOpts(), canonical: true, log: undefined, adminKey: null });
   assert.ok(prodNoKey.some((l) => l.startsWith('관리 API 꺼짐')), '운영 꼴에서도 관리 키는 필수가 아니다 — 꺼짐만 알린다');
-  const prodRisky = lines({ ...prodOpts(), log: undefined, allowDistribution: true });
+  const prodRisky = lines({ ...prodOpts(), canonical: true, log: undefined, allowDistribution: true });
   assert.ok(prodRisky.includes('경고(운영 꼴): 위험을 받아들인 설정 — 배포용 문서 받음(COLLAB_ALLOW_DISTRIBUTION)'), '운영 꼴에서도 시작하되 경고');
 });

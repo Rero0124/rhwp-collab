@@ -233,7 +233,7 @@ test('보존 기한: 메모리에 없고 마지막 활동이 기한 전인 방�
 });
 
 test('운영 꼴: 저장소를 쓰는데 보존 기한이 없으면 시작 경고(필수는 아님)', () => {
-  const base = { profile: 'production', auth: { mode: 'hs256', strict: true }, allowedOrigins: ['https://x.example'], roundtripMode: 'warn', canonical: true, pkg: '', authRecheckSec: 60, invites: 'off', allowEncrypted: false, host: '0.0.0.0', hasRoundtripCheck: () => true, embedOrigins: ['none'] };
+  const base = { profile: 'production', auth: { mode: 'hs256', strict: true }, allowedOrigins: ['https://x.example'], roundtripMode: 'block', canonical: true, pkg: '', authRecheckSec: 60, invites: 'off', allowEncrypted: false, host: '0.0.0.0', hasRoundtripCheck: () => true, embedOrigins: ['none'] };
   const none = checkProfile({ ...base, stored: true });
   assert.deepEqual(none.errors, []);
   assert.ok(none.warnings.some((w) => /보존 기한 없음/.test(w)), JSON.stringify(none.warnings));

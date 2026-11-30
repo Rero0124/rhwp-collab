@@ -125,7 +125,7 @@ test('mTLS: 클라이언트 인증서를 요구하는 인증 서버 — 인증�
 });
 
 test('꼴 판정: url 확인에 자기 증명이 없거나 루프백이 아닌 http 면 경고(운영 꼴에서도 막지 않음)', () => {
-  const base = { profile: 'production', allowedOrigins: ['https://docs.example.com'], embedOrigins: ['none'], roundtripMode: 'warn', canonical: true, pkg: '.', authRecheckSec: 300, invites: 'off', allowEncrypted: false, host: '127.0.0.1' };
+  const base = { profile: 'production', allowedOrigins: ['https://docs.example.com'], embedOrigins: ['none'], roundtripMode: 'block', hasRoundtripCheck: () => true, canonical: true, pkg: '.', authRecheckSec: 300, invites: 'off', allowEncrypted: false, host: '127.0.0.1' };
   const bare = checkProfile({ ...base, auth: urlAuth('http://auth.example.com/v', { strict: true }) });
   assert.deepEqual(bare.errors, []);
   assert.ok(bare.warnings.includes('url 확인 호출에 자기 증명 없음(COLLAB_AUTH_URL_SECRET 또는 COLLAB_AUTH_URL_CERT)'), JSON.stringify(bare.warnings));

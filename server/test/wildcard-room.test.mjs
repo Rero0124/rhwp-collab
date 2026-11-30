@@ -78,7 +78,7 @@ test('authFromEnv: COLLAB_WILDCARD_ROOM — 운영 꼴 기본 create, 개발 꼴
 });
 
 test('checkProfile: any 는 운영 꼴에서 받아들인 위험, 개발 꼴에서 열린 설정 — create·url 은 알리지 않는다', () => {
-  const base = { profile: 'production', auth: { mode: 'hs256', strict: true, wildcardRoom: 'create' }, allowedOrigins: ['https://x.example'], roundtripMode: 'warn', canonical: true, pkg: DEFAULT_PKG, authRecheckSec: 300, invites: 'off', allowEncrypted: false, host: '127.0.0.1', embedOrigins: ['none'] };
+  const base = { profile: 'production', auth: { mode: 'hs256', strict: true, wildcardRoom: 'create' }, allowedOrigins: ['https://x.example'], roundtripMode: 'block', hasRoundtripCheck: () => true, canonical: true, pkg: DEFAULT_PKG, authRecheckSec: 300, invites: 'off', allowEncrypted: false, host: '127.0.0.1', embedOrigins: ['none'] };
   assert.deepEqual(checkProfile(base), { errors: [], warnings: [] });
   const prodAny = checkProfile({ ...base, auth: { ...base.auth, wildcardRoom: 'any' } });
   assert.deepEqual(prodAny.errors, []);

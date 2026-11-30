@@ -94,8 +94,10 @@ node server/server.mjs
 - 인증(`COLLAB_AUTH=hs256` 또는 `url`)과 출처 목록(`COLLAB_ALLOWED_ORIGINS` — 같은 출처로만 쓰면 이 서버의 주소)이 있어야 합니다.
 - 끼워 쓰기 출처 목록(`COLLAB_EMBED_ORIGINS` — 편집기를 iframe 으로 넣을 페이지)이 있어야 합니다. 다른 페이지에 넣지 않으면
   `none`, 같은 출처의 페이지에만 넣으면 `self` 입니다.
-- `url` 방식이면 연결 중 다시 묻기(`COLLAB_AUTH_RECHECK`)를 끌 수 없고, `COLLAB_ROUNDTRIP=block` 이면 그 점검을 할 수 있는
-  빌드여야 합니다.
+- `url` 방식이면 연결 중 다시 묻기(`COLLAB_AUTH_RECHECK`)를 끌 수 없습니다.
+- 왕복 점검(`COLLAB_ROUNDTRIP`)과 잃음 보고(`COLLAB_CONTENT_LOSS`)의 기본이 `block` 입니다. 원본에서 빠지는 것이 있는 문서로는
+  방을 만들지 않고, rhwp 가 저장하며 잃는 것이 있으면 저장본을 쓰지도 내주지도 않습니다. 그래서 정본이 켜져 있고 점검을 할 수
+  있는 빌드여야 합니다. `warn`·`off` 를 고르면 시작은 하되 경고 한 줄을 남깁니다.
 - 권한(`scope`)도 역할(`roles`)도 없는 토큰은 들어오지 못합니다(개발 꼴에서는 편집 권한으로 봅니다).
 - 모든 방 토큰(`room` 이 `*`)은 방 만들기에만 받습니다(`COLLAB_WILDCARD_ROOM=create`). 방에 들어가거나 문서를 받을 토큰은
   방마다(`room` 에 방 이름) 만듭니다. `any` 로 켜면 시작은 하되 경고 한 줄을 남깁니다(`hs256` 만 — `url` 방식은 바깥 시스템이
@@ -228,7 +230,7 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_EMBED_ONLY` | 없음 | `1` 이면 부품 전용 모드: 편집기는 `COLLAB_EMBED_ORIGINS` 의 페이지 안(iframe)에서만 열리고, 업로드 페이지와 "공동편집 시작" 메뉴는 꺼집니다 |
 | `COLLAB_EMBED_ORIGINS` | 없음 | 편집기를 iframe 으로 넣을 수 있는 페이지 출처(쉼표로 구분, 예: `https://docs.example.com`). `self`(같은 출처만), `none`(어디에도 넣지 못함)도 됩니다. 주면 편집기·업로드 페이지에 `frame-ancestors` 로 실어 그 밖의 페이지가 넣는 것을 브라우저가 막습니다(부품 전용이 아니어도). 운영 꼴에서는 꼭 줍니다 |
 | `COLLAB_CSP` | 없음 | 편집기 HTML 의 전체 Content-Security-Policy. `recommended` 면 빌드한 편집기가 쓰는 것만 허용하는 정책(규약 §6), 그 밖의 값이면 그 문자열 그대로. `frame-ancestors` 는 `COLLAB_EMBED_ORIGINS` 로 덧붙이므로 직접 쓰지 않습니다. `recommended` 면 업로드 페이지에도 그 페이지만 허용하는 정책을 겁니다 |
-| `COLLAB_ROUNDTRIP` | `warn` | 파일로 방을 만들 때 rhwp 가 문서의 모든 부분을 다룰 수 있는지 점검합니다. 두 가지를 봅니다: 올린 원본과 rhwp 가 처음 저장한 것을 견줘 **rhwp 로 저장하면 편집하지 않아도 사라지는 것**(모르는 조각·변경 추적·이력·서명 등)과, 모든 부분을 rhwp 의 모델에서 다시 써서 **그 부분을 편집하면 사라질 수 있는 것**입니다. 안내도 둘을 나눠 보입니다. `warn` 은 방을 먼저 만들고 뒤에서 점검해 결과를 방에 알리고, `block` 은 점검이 끝날 때까지 기다려 통과하지 못한(또는 시간 안에 끝나지 않은) 문서로 방을 만들지 않고, `off` 는 점검하지 않습니다. `block` 은 내용 손실만 막고, 배치(`COLLAB_ROUNDTRIP_LAYOUT`) 경고는 경고로만 알립니다 |
+| `COLLAB_ROUNDTRIP` | 개발 꼴 `warn`, 운영 꼴 `block` | 파일로 방을 만들 때 rhwp 가 문서의 모든 부분을 다룰 수 있는지 점검합니다. 두 가지를 봅니다: 올린 원본과 rhwp 가 처음 저장한 것을 견줘 **rhwp 로 저장하면 편집하지 않아도 사라지는 것**(모르는 조각·변경 추적·이력·서명 등)과, 모든 부분을 rhwp 의 모델에서 다시 써서 **그 부분을 편집하면 사라질 수 있는 것**입니다. 안내도 둘을 나눠 보입니다. `warn` 은 방을 먼저 만들고 뒤에서 점검해 결과를 방에 알리고, `block` 은 점검이 끝날 때까지 기다려 통과하지 못한(또는 시간 안에 끝나지 않은) 문서로 방을 만들지 않고, `off` 는 점검하지 않습니다. `block` 은 내용 손실만 막고, 배치(`COLLAB_ROUNDTRIP_LAYOUT`) 경고는 경고로만 알립니다 |
 | `COLLAB_ROUNDTRIP_TIMEOUT_MS` | `15000` | 왕복 점검 시간 상한(ms). 점검은 따로 둔 작업자에서 돌고, 넘으면 "점검 못 함(시간 초과)"으로 둡니다 |
 | `COLLAB_ROUNDTRIP_LAYOUT` | `on` | 왕복 점검 다음에 배치(쪽 수·문단·개체 위치)도 같은지 봅니다. 같은 시간 상한 안에서 돌고, 시간이 모자라면 배치만 "점검 못 함"으로 둡니다. `off` 는 배치를 보지 않습니다 |
 | `COLLAB_RANGE_CHECK` | `live` | 되돌리기 등이 보낸 "이 범위만 바꿈" 표시를 서버가 확인하는 방식. `live` 는 결과를 읽기 전에 지금 문서에서 비교 기준을 만들어 큰 문서에서 빠르고, `reload` 는 예전 방식(기준을 다시 읽어 만듦)입니다. 판정은 같습니다. 문제가 보일 때 `reload` 로 되돌리세요 |
@@ -237,7 +239,7 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_WEBHOOK_URL` | 없음 | 저장 알림 주소. 서버가 문서를 저장할 때(편집 뒤 잠잠함, 모두 나감, 세대 넘김, 방 지움) 방·seq·sha256·형식·잃음 수를 JSON 으로 POST 합니다(문서 내용은 싣지 않음). 받는 쪽은 그 뒤 `GET /rooms/<방>/document` 로 받습니다. 실패하면 몇 번 다시 보내고 로그만 남기며, 편집과 저장은 기다리지 않습니다 |
 | `COLLAB_WEBHOOK_SECRET` | 없음 | 저장 알림 서명 비밀(32바이트 이상, 관리 키·`COLLAB_AUTH_SECRET` 과 달라야 함). `COLLAB_WEBHOOK_SECRET_FILE` 로 파일에서 읽을 수도 있습니다. 알림에 `X-Collab-Signature: sha256=<HMAC("<X-Collab-Timestamp>.<본문>")>` 를 답니다. 주소를 주면 반드시 있어야 합니다 |
 | `COLLAB_RETENTION_DAYS` | 없음 | 보존 기한(일). 저장소의 방이 이만큼 비어 있으면(열린 편집이 없고 마지막 활동이 그 전) 문서 사본과 편집 기록을 폴더째 지웁니다. 서버가 뜰 때와 하루에 한 번 봅니다. 없으면 지우지 않습니다 |
-| `COLLAB_CONTENT_LOSS` | `warn` | 서버가 문서를 저장할 때(내려받기, 서버에 남기는 사용자 저장본) rhwp 가 "이 저장에서 일부를 담지 못했다"(그림을 읽지 못해 빈 내용으로 저장 등)고 알리면 어떻게 할지. `warn` 은 파일을 주고 응답 머리 `X-Collab-Content-Loss` 와 `GET /rooms/{room}/document/content-loss` 로 알리고, `block` 은 내주지도 저장하지도 않습니다 |
+| `COLLAB_CONTENT_LOSS` | 개발 꼴 `warn`, 운영 꼴 `block` | 서버가 문서를 저장할 때(내려받기, 서버에 남기는 사용자 저장본) rhwp 가 "이 저장에서 일부를 담지 못했다"(그림을 읽지 못해 빈 내용으로 저장 등)고 알리면 어떻게 할지. `warn` 은 파일을 주고 응답 머리 `X-Collab-Content-Loss` 와 `GET /rooms/{room}/document/content-loss` 로 알리고, `block` 은 내주지도 저장하지도 않습니다 |
 | `COLLAB_ALLOW_DISTRIBUTION` | 없음 | `1` 이면 배포용 문서(복사·인쇄 제한)로도 방을 엽니다. rhwp 는 저장할 때 이 제한을 풀어 일반 문서로 쓰므로, 방의 문서와 내려받은 파일에는 제한이 없습니다(기본은 거절) |
 | `COLLAB_ALLOW_ENCRYPTED` | 없음 | `1` 이면 암호 문서로도 방을 엽니다. 문서 암호는 방을 만들 때 요청 머리 `X-Collab-Document-Password` 로 한 번 받고 저장하지 않습니다. 역방향 프록시가 요청 머리를 기록하지 않게 설정하세요. 그 방의 문서는 암호가 풀린 상태로 저장되고 오갑니다(기본은 거절) |
 | `COLLAB_ENCRYPTED_DOWNLOAD` | `require` | 원래 암호 문서였던 방을 내려받을 때. `require` 는 암호를 걸어서만 내주고(내려받는 사람이 `X-Collab-Document-Password` 로 걸 암호를 줌 — 한글은 퍼센트 인코딩 + `X-Collab-Document-Password-Encoding: uri`, 저장하지 않음), `optional` 은 암호 없이도 내줍니다 |

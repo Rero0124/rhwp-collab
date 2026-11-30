@@ -532,10 +532,10 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   있는 쪽을 편집하면 사라질 수 있습니다").
   - 점검은 방의 정본 워커가 아닌 **따로 둔 워커**에서 돈다(큰 표 문서는 수십 초 걸린다 — 그동안 정본 편집이 멈추지 않게).
     열기 + 점검에 시간 상한 `COLLAB_ROUNDTRIP_TIMEOUT_MS`(기본 15000)를 두고, 넘으면 그 워커를 버린다.
-  - `COLLAB_ROUNDTRIP=warn`(기본): 응답을 점검 때문에 붙잡지 않는다. 방을 먼저 만들고 응답에는 `roundtrip: {pending: true}`
+  - `COLLAB_ROUNDTRIP=warn`(개발 꼴 기본): 응답을 점검 때문에 붙잡지 않는다. 방을 먼저 만들고 응답에는 `roundtrip: {pending: true}`
     를 싣는다. 점검이 끝나면 결과를 방 메타에 남기고, 통과가 아니면 그때 방에 있는 참여자에게 `roundtrip` 메시지(§3.2)를 한
     번 보낸다.
-  - `block`: 상한까지 기다린다. 통과면 응답에 결과를 싣고, 아니면 방을 만들지 않는다 — 경고는 `422 {error: "roundtrip",
+  - `block`(운영 꼴 기본 — 10단계 R6): 상한까지 기다린다. 통과면 응답에 결과를 싣고, 아니면 방을 만들지 않는다 — 경고는 `422 {error: "roundtrip",
     reason: "roundtrip", roundtrip}`, 점검 못 함은 `reason: "roundtrip-timeout"`·`"roundtrip-error"`(모르는 위험은 막는다).
     **block 은 내용 손실(`source`·`export`·`ir`·`record`·`bindata`·`ole-clsid`·`cfb`·`package`)과 왕복 점검의 시간 초과·오류만 막는다** — 배치 경고
     (`layout`)만 있거나 배치 점검만 끝내지 못했으면(`layoutUnknown`) 방을 만들고 경고를 응답·`welcome` 에 싣는다(내용은 그대로이고
@@ -599,9 +599,9 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   (`binaryContentEmptied` — 그림 등을 읽지 못해 빈 내용으로 저장, `controlOmitted`, `metadataReduced`). rhwp 가 곁 자료로 왕복
   보존하는 보고(표의 잠재 행 격자·글상자 텍스트 클립·정밀 문자 획·셀 테두리 그림 소유 — `metadataReduced`, 설명에 "rhwp 왕복
   보존")는 잃음이 아니라 `known` 으로만 센다. 서버 설정 `COLLAB_CONTENT_LOSS`:
-  - `warn`(기본): 파일을 주고 응답 머리 `X-Collab-Content-Loss: <잃음 수>`(보고가 없는 빌드면 싣지 않음). 사용자 저장본은 쓰고
+  - `warn`(개발 꼴 기본): 파일을 주고 응답 머리 `X-Collab-Content-Loss: <잃음 수>`(보고가 없는 빌드면 싣지 않음). 사용자 저장본은 쓰고
     `meta.json` 의 `docLoss: {seq, count, losses, known}` 에 남긴다(잃음이 없으면 지운다).
-  - `block`: 잃음이 있으면 `422 {error: "content-loss", reason: "content-loss", contentLoss: {seq, count, losses, known}}` 로 내주지
+  - `block`(운영 꼴 기본 — 10단계 R6): 잃음이 있으면 `422 {error: "content-loss", reason: "content-loss", contentLoss: {seq, count, losses, known}}` 로 내주지
     않고, 사용자 저장본도 쓰지 않는다(옛 `doc.*`·`docSeq` 는 그대로, `docLoss` 에 그 seq 의 보고).
   - 방을 열 때의 왕복 점검(§5)도 첫 저장의 보고를 `lost` 에 `{kind: "export", count, detail: rhwp 의 말}` 로 싣는다 — 원본에도 그림
     조각이 없어 원본 대조로는 보이지 않는 것(목차에만 있는 그림)이 여기서 보인다. block 은 이것도 막는다.
@@ -738,7 +738,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 - HS256 비밀키는 32바이트 이상이어야 한다(서버가 짧은 키로는 시작하지 않는다). 저장소 밖에 둔다.
 - **운영 꼴(9단계 P4, `COLLAB_PROFILE=production`):** 닫힌 쪽이 기본이다. 인증이 꺼졌거나(없음·`none`), 출처 목록
   (`COLLAB_ALLOWED_ORIGINS`)이 없거나, url 확인인데 다시 묻기(`COLLAB_AUTH_RECHECK`)를 껐거나, `COLLAB_ROUNDTRIP=block` 인데
-  정본이 꺼졌거나 빌드에 점검 보조가 없으면 서버가 시작하지 않는다(까닭을 모아 알린다). 권한(`scope`)도 역할(`roles`)도 없는
+  정본이 꺼졌거나 빌드에 점검 보조가 없으면 서버가 시작하지 않는다(까닭을 모아 알린다). 왕복 점검(`COLLAB_ROUNDTRIP`)과 잃음
+  보고(`COLLAB_CONTENT_LOSS`)의 기본은 `block` 이다(10단계 R6 — `warn`·`off` 를 고르면 받아들인 위험 경고). 권한(`scope`)도 역할(`roles`)도 없는
   토큰·확인 답은 아무 권한도 없다(§2.2). 모든 방 토큰(`room: "*"`)은 방 만들기에만 받는다(`COLLAB_WILDCARD_ROOM=create`, §2.2 —
 `any` 로 켜면 받아들인 위험 경고). 초대 토큰은 기본으로 만들지 않는다(`COLLAB_INVITES=on` 으로 켠다). 서버를 직접
   띄우며 확인 방식을 넘기면 `hs256Auth`·`urlAuth` 를 `{strict: true}` 로 만든다(아니면 시작하지 않는다). 암호 문서·배포용 문서

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { loadWasm, blankBytes, paragraphs } from './support/harness.mjs';
-import { CollabSession, randomClientId, noticeTexts, leftBanner, resyncCauseText } from '../src/session/index.ts';
+import { CollabSession, randomClientId, noticeTexts, leftBanner, resyncCauseText, contentLossText, CONTENT_LOSS_CLEARED_NOTICE } from '../src/session/index.ts';
 import { utf8Length } from '../src/session/collab-session.ts';
 import { bytesToBase64 } from '../src/engine/codec.ts';
 import { ENGINE_FINGERPRINT } from '../src/engine/catalog.ts';
@@ -697,6 +697,34 @@ test('왕복 점검 알림: 방에 있는 동안 뒤에서 끝난 결과(경고�
   await b.net.deliver({ type: 'welcome', seq: 0, base: stateWith(), log: [], resync: true, roundtrip: timeout });
   await b.net.deliver({ type: 'roundtrip', roundtrip: timeout });
   assert.equal(b.h.notices().filter((c) => c === 'roundtrip').length, 1);
+  b.s.dispose();
+});
+
+test('10단계 R10 잃음 보고로 저장본을 쓰지 않음: welcome·content-loss 로 받아 바뀔 때만 알리고, count 0 이면 풀렸다고 한 번', async () => {
+  // 뒤에 들어온 참여자: welcome 에 실려 온다
+  const a = await joined();
+  await a.net.deliver({ type: 'welcome', seq: 0, base: stateWith(), log: [], resync: true, contentLoss: { seq: 0, count: 1, codes: ['fieldListChanged'] } });
+  // 같은 것을 다시 받으면(재동기화 welcome·알림) 다시 알리지 않는다
+  await a.net.deliver({ type: 'welcome', seq: 0, base: stateWith(), log: [], resync: true, contentLoss: { seq: 0, count: 1, codes: ['fieldListChanged'] } });
+  await a.net.deliver({ type: 'content-loss', seq: 3, count: 1, codes: ['fieldListChanged'] });
+  let notes = a.h.events.filter((e) => e.type === 'notice' && e.notice.code === 'content-loss');
+  assert.equal(notes.length, 1, '한 번만');
+  assert.deepEqual(notes[0].notice, { code: 'content-loss', count: 1, codes: ['fieldListChanged'] });
+  assert.equal(noticeTexts(notes[0].notice)[0].text, contentLossText(1));
+  assert.match(contentLossText(1), /일부\(1곳\)를 잃어 서버가 저장본을 쓰지 않습니다/);
+  // 잃는 것이 바뀌면 다시 알린다
+  await a.net.deliver({ type: 'content-loss', seq: 5, count: 2, codes: ['fieldListChanged', 'binaryContentEmptied'] });
+  notes = a.h.events.filter((e) => e.type === 'notice' && e.notice.code === 'content-loss');
+  assert.equal(notes.length, 2);
+  // 풀림 — 한 번, 알린 것이 없으면 알리지 않는다
+  await a.net.deliver({ type: 'content-loss', seq: 6, count: 0 });
+  await a.net.deliver({ type: 'content-loss', seq: 7, count: 0 });
+  assert.equal(a.h.notices().filter((c) => c === 'content-loss-cleared').length, 1);
+  assert.equal(noticeTexts({ code: 'content-loss-cleared' })[0].text, CONTENT_LOSS_CLEARED_NOTICE);
+  a.s.dispose();
+  const b = await joined();
+  await b.net.deliver({ type: 'content-loss', seq: 1, count: 0 });
+  assert.equal(b.h.notices().filter((c) => c.startsWith('content-loss')).length, 0, '막힌 적이 없으면 풀림도 없다');
   b.s.dispose();
 });
 

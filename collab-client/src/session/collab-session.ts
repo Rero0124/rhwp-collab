@@ -123,6 +123,9 @@ export type Notice =
   | { code: 'view-only' }
   | { code: 'encrypted-source' }
   | { code: 'roundtrip'; result: RoundtripResult }
+  /** 10단계 R10: 잃음 보고로 서버가 저장본을 쓰지 않는다(count 곳, codes 종류) · 다시 쓴다(cleared) */
+  | { code: 'content-loss'; count: number; codes: string[] }
+  | { code: 'content-loss-cleared' }
   /** 9단계 P5: 서버의 연결 수 한도에 걸렸다(scope: user = 같은 사람, address = 같은 주소) — retryAfterMs 뒤 다시 붙는다 */
   | { code: 'limited'; scope: 'address' | 'user'; retryAfterMs: number }
   /** 9단계 Q7: 서버가 판 올리기를 준비한다 — 곧 끊긴다 */
@@ -339,6 +342,8 @@ export class CollabSession {
   /** 8단계 E4: 지금 방이 원래 암호 문서였나(welcome 마다 다시 정한다) */
   private _encryptedSource = false;
   private roundtripNoticed = false;
+  /** 10단계 R10: 알린 잃음 보고(같은 것을 welcome·알림으로 거듭 받아도 한 번만) — null 이면 막혀 있지 않음 */
+  private contentLossNoticed: string | null = null;
   private transport: Transport | null = null;
   /** 메시지는 줄을 세워 하나씩(welcome 의 비동기 문서 교체가 끝난 뒤 다음) */
   private queue: Promise<void> = Promise.resolve();
@@ -627,6 +632,7 @@ export class CollabSession {
     this._encryptedSource = msg.encryptedSource === true;
     if (msg.encryptedSource) this.noticeEncrypted();
     if (msg.roundtrip && msg.roundtrip.ok !== true) this.noticeRoundtrip(msg.roundtrip);
+    if (msg.contentLoss) this.noticeContentLoss(msg.contentLoss.count, msg.contentLoss.codes);
     if (typeof msg.maxMessageBytes === 'number') this.maxMessageBytes = msg.maxMessageBytes;
     if (typeof msg.generation === 'number') this.generation = msg.generation;
     // S3-4: 다시 붙었는데 서버가 따라잡기를 못 해 주면(기준점이 그 뒤로 옮겨 감) 재동기화와 같다 — 미확정을 버린다.
@@ -828,6 +834,23 @@ export class CollabSession {
     this.roundtripNoticed = true;
     this.notice({ code: 'roundtrip', result });
   }
+  /**
+   * 10단계 R10: 잃음 보고로 서버가 저장본을 쓰지 않는다 — 막히기 시작했거나 잃는 것이 바뀌었을 때만 알린다(welcome·알림을 거듭
+   * 받아도 같으면 다시 알리지 않는다). count 0 은 풀림 — 알렸던 것이 있을 때만 알린다.
+   */
+  private noticeContentLoss(count: number, codes: string[] | undefined): void {
+    const list = Array.isArray(codes) ? codes.filter((c) => typeof c === 'string') : [];
+    if (!(count > 0)) {
+      if (this.contentLossNoticed === null) return;
+      this.contentLossNoticed = null;
+      this.notice({ code: 'content-loss-cleared' });
+      return;
+    }
+    const key = `${count}:${list.join(',')}`;
+    if (this.contentLossNoticed === key) return;
+    this.contentLossNoticed = key;
+    this.notice({ code: 'content-loss', count, codes: list });
+  }
   /** 방에 들어갔다: 서버가 확인한 이름·권한을 받는다(인증을 끈 서버는 user 가 없다 = edit). */
   private onAdmitted(user: SessionUser | undefined): void {
     this.auth.admitted(user ?? null);
@@ -911,6 +934,9 @@ export class CollabSession {
       case 'roundtrip':
         // 6단계 S2: 방을 연 뒤 뒤에서 끝난 왕복 점검(경고·점검 못 함). welcome 에서 이미 받았으면 다시 알리지 않는다.
         if (msg.roundtrip && msg.roundtrip.ok !== true) this.noticeRoundtrip(msg.roundtrip);
+        return;
+      case 'content-loss':
+        this.noticeContentLoss(msg.count, msg.codes);
         return;
       case 'error': this.log('info', `서버 오류: ${msg.error}`); return;
     }

@@ -209,7 +209,7 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 
 | `type` | 필드 | 설명 |
 |---|---|---|
-| `welcome` | `seq`, `base`, `log`, `maxMessageBytes`, `generation?`, `user?`, `resync?`, `encryptedSource?`, `allowEncrypted?`, `roundtrip?` | 방에 들어옴. `base` = 기준점(gzip 바이트의 base64) 또는 `null`(첫 참여자 — `base` 를 보내야 함). `log` = 기준점 뒤 묶음들. `generation` 은 0 이면 없다. `user` 는 인증을 켠 서버만 `{sub, name, scope}`. `encryptedSource: true` 는 원래 암호 문서였던 방(참여자에게 한 번 알린다), `roundtrip` 은 방을 열 때의 왕복 점검이 통과가 아니던(경고 또는 점검 못 함) 방의 결과(§5 — 참여자에게 한 번 알린다), `allowEncrypted: true` 는 `base: null` 일 때 서버가 암호 문서를 받는다는 뜻(§4.1). 기록이 길면 나눠 보낸다(아래) |
+| `welcome` | `seq`, `base`, `log`, `maxMessageBytes`, `generation?`, `user?`, `resync?`, `encryptedSource?`, `allowEncrypted?`, `roundtrip?`, `contentLoss?` | 방에 들어옴. `base` = 기준점(gzip 바이트의 base64) 또는 `null`(첫 참여자 — `base` 를 보내야 함). `log` = 기준점 뒤 묶음들. `generation` 은 0 이면 없다. `user` 는 인증을 켠 서버만 `{sub, name, scope}`. `encryptedSource: true` 는 원래 암호 문서였던 방(참여자에게 한 번 알린다), `roundtrip` 은 방을 열 때의 왕복 점검이 통과가 아니던(경고 또는 점검 못 함) 방의 결과(§5 — 참여자에게 한 번 알린다), `allowEncrypted: true` 는 `base: null` 일 때 서버가 암호 문서를 받는다는 뜻(§4.1). `contentLoss: {seq, count, codes}` 는 잃음 보고로 사용자 저장본을 쓰지 않고 있는 방(10단계 R10, 아래 `content-loss`·§5 `COLLAB_CONTENT_LOSS=block` — 참여자에게 한 번 알린다). 기록이 길면 나눠 보낸다(아래) |
 | `catchup` | `seq`, `log`, `maxMessageBytes`, `user?`, `cont?` | 다시 붙은 참여자에게 끊긴 동안의 묶음만(§4.6). `cont: true` 는 나눠 보낸 `welcome` 의 이어지는 조각 |
 | `ops` | `seq`, `clientId`, `entries`, `batchId?`, `sub?`, `replaced?` | 확정된 묶음. 모두에게 보낸다. 보낸 사람에게는 확정(ack)이다. `replaced: true` 면 서버가 묶음을 바꿨다 — 묶음 안의 `state` 를 다시 쓴 바이트로(§4.2), 또는 메모를 만드는 op 의 `ctx.memoTime` 을 서버 시각으로(§4.9). `replaced` 는 서버만 붙인다 |
 | `reject` | `seq`, `batchId?` | 묶음의 `base` 가 서버 seq 와 다르다. 보낸 사람에게만 |
@@ -224,6 +224,7 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 | `cursor` | `clientId`, `name`, `seq`, `caret` | 다른 참여자의 캐럿. `name` 은 서버가 정한 표시 이름 |
 | `cursor-leave` | `clientId` | 참여자가 나감 |
 | `roundtrip` | `roundtrip` | 방을 연 뒤 뒤에서 끝난 왕복 점검이 통과가 아니다(경고 `ok: false` 또는 점검 못 함 `ok: null`, §5). 그때 방에 있던 참여자에게 한 번. 그 뒤 들어오는 참여자는 `welcome.roundtrip` 으로 받는다 |
+| `content-loss` | `seq`, `count`, `codes?` | 10단계 R10: `COLLAB_CONTENT_LOSS=block` 이라 서버가 사용자 저장본을 쓰지 않았다(§5) — `seq` 는 막힌 판, `count` 는 rhwp 손실 보고의 잃음 수, `codes` 는 그 종류(손실 보고의 `code`, 겹치지 않게 8개까지 — 예 `fieldListChanged`·`binaryContentEmptied`). 막히기 시작했거나 잃는 것(`count`·`codes`)이 바뀌었을 때만 보낸다(잠잠할 때마다 다시 보내지 않는다). 뒤의 저장이 되면 `count: 0`(`codes` 없음)으로 풀렸다고 한 번. 그 뒤 들어오는 참여자는 막힌 동안 `welcome.contentLoss` 로 받는다(서버를 다시 띄워도 저장소의 `meta.docLoss` 가 저장본보다 뒤면 되살린다). 무엇을 잃는지는 `GET …/document/content-loss` |
 | `error` | `error` | 규약 위반(형식이 틀림, hello 전 메시지 등). 연결은 둔다 |
 
 **`welcome` 나눠 보내기:** 기준점 + 기록이 상한을 넘으면 첫 조각은 `welcome`(그 `seq` 는 첫 조각의 마지막 seq), 나머지는
@@ -634,7 +635,9 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   - `warn`(개발 꼴 기본): 파일을 주고 응답 머리 `X-Collab-Content-Loss: <잃음 수>`(보고가 없는 빌드면 싣지 않음). 사용자 저장본은 쓰고
     `meta.json` 의 `docLoss: {seq, count, losses, known}` 에 남긴다(잃음이 없으면 지운다).
   - `block`(운영 꼴 기본 — 10단계 R6): 잃음이 있으면 `422 {error: "content-loss", reason: "content-loss", contentLoss: {seq, count, losses, known}}` 로 내주지
-    않고, 사용자 저장본도 쓰지 않는다(옛 `doc.*`·`docSeq` 는 그대로, `docLoss` 에 그 seq 의 보고).
+    않고, 사용자 저장본도 쓰지 않는다(옛 `doc.*`·`docSeq` 는 그대로, `docLoss` 에 그 seq 의 보고). 사용자 저장본을 쓰지 않으면 방에
+    `content-loss {seq, count, codes}`(§3.2, 10단계 R10)로 알린다 — 막히기 시작했거나 잃는 것이 바뀔 때만, 뒤의 저장이 되면
+    `count: 0`. 뒤에 들어오는 참여자는 `welcome.contentLoss` 로 받는다. 내려받기 거절(422)은 그 요청에만 답하고 방에 알리지 않는다.
   - 방을 열 때의 왕복 점검(§5)도 첫 저장의 보고를 `lost` 에 `{kind: "export", count, detail: rhwp 의 말}` 로 싣는다 — 원본에도 그림
     조각이 없어 원본 대조로는 보이지 않는 것(목차에만 있는 그림)이 여기서 보인다. block 은 이것도 막는다.
   - 필드·메모 목록 대조(10단계 R11): 저장할 때마다 내보낸 바이트를 다시 읽어 편집기의 필드 목록(본문·표 칸·글상자의 필드와 메모 —

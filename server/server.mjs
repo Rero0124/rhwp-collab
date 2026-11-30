@@ -89,6 +89,11 @@ function createRoom(name) {
     generation: 0,
     /** S3-3: 사용자 저장본(doc)이 덮은 seq */
     docSeq: null,
+    /**
+     * 10단계 R10: 잃음 보고로 저장본을 쓰지 않은 상태(COLLAB_CONTENT_LOSS=block) — {seq, count, codes}. 방에 알린 것이고 welcome 에
+     * 싣는다. 뒤의 저장이 되면 null
+     */
+    lossNotice: null,
     /** 저장본 쓰기·세대 전환 타이머 */
     docTimer: null,
     generationTimer: null,
@@ -190,6 +195,14 @@ function summarizeRoundtrip(r) {
  * 9단계 P2: 워커의 손실 보고를 응답·meta 에 실을 모양으로 — {count, losses: [{code, subject, path, reason, resourceId?, text}], known}.
  * 보고가 없는 빌드면 null. 목록은 32개까지, 글은 짧게.
  */
+/** 10단계 R10: 잃음 보고의 code 들(겹치지 않게, 8개까지) — 방 알림에 싣는다 */
+const lossCodes = (losses) => [...new Set((Array.isArray(losses) ? losses : []).map((l) => l?.code).filter((c) => typeof c === 'string' && c))].slice(0, 8);
+/** 10단계 R10: 저장소의 meta 로 "마지막 저장이 잃음 보고로 막혔는가"를 되살린다 — meta.docLoss 가 저장본(docSeq)보다 뒤면 막힌 것 */
+function blockedLossNotice(meta) {
+  const d = meta?.docLoss;
+  if (!d || !Number.isInteger(d.seq) || !(d.count > 0) || d.seq === meta.docSeq) return null;
+  return { seq: d.seq, count: d.count, codes: lossCodes(d.losses) };
+}
 function summarizeContentLoss(r) {
   if (!r || typeof r !== 'object' || !Array.isArray(r.losses)) return null;
   const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : undefined);
@@ -494,7 +507,9 @@ export function startServer({
       // D5: 원래 암호 문서였으면 알린다(참여자가 경고를 한 번 띄운다). base 담당(base null)에게는 암호 문서를 받는지 알린다.
       ...(room.encryptedSource ? { encryptedSource: true } : {}),
       // S2: 왕복 점검에 경고가 있거나 점검을 끝내지 못한 방이면 결과를 싣는다(참여자가 처음 들어올 때 한 번 알린다)
-      ...(room.roundtrip && room.roundtrip.ok !== true ? { roundtrip: room.roundtrip } : {}), ...(base === null && allowEncrypted ? { allowEncrypted: true } : {}), ...extra });
+      ...(room.roundtrip && room.roundtrip.ok !== true ? { roundtrip: room.roundtrip } : {}), ...(base === null && allowEncrypted ? { allowEncrypted: true } : {}),
+      // 10단계 R10: 잃음 보고로 저장본을 쓰지 않은 방이면 그 알림을 싣는다(뒤에 들어온 참여자가 한 번 받는다)
+      ...(room.lossNotice ? { contentLoss: room.lossNotice } : {}), ...extra });
     for (const chunk of chunks.slice(1)) send(ws, { type: 'catchup', seq: seqOf(chunk), log: chunk, cont: true, maxMessageBytes });
     log(`[${ids.room(room.name)}] welcome${extra.resync ? '(resync)' : ''} ${who(ws)} seq=${room.seq} base=${base === null ? 'null (담당)' : `${base.length}B64`} log=${logItems.length}${chunks.length > 1 ? ` (${chunks.length}조각)` : ''} 세대 ${room.generation} 참여자=${room.clients.size}`);
   };
@@ -992,6 +1007,7 @@ export function startServer({
       room.memoOwners = memoOwnersFrom(saved.meta.memoOwners); // Q2
       room.seq = lastSeq;
       room.docSeq = saved.meta.docSeq;
+      if (contentLossMode === 'block') room.lossNotice = blockedLossNotice(saved.meta); // 10단계 R10
       pickBasePoint(room, packed, lastSeq, []);
       keepCanonDigest(room, room.seq, loaded.digest);
       return;
@@ -1010,6 +1026,7 @@ export function startServer({
     room.memoOwners = memoOwnersFrom(saved.meta.memoOwners); // Q2
     room.seq = lastSeq;
     room.docSeq = saved.meta.docSeq;
+    if (contentLossMode === 'block') room.lossNotice = blockedLossNotice(saved.meta); // 10단계 R10
     pickBasePoint(room, base, saved.meta.baseSeq, saved.log);
     keepCanonDigest(room, room.seq, res.digest);
     log(`[${ids.room(room.name)}] 복원: 세대 ${room.generation} 기준점 seq ${saved.meta.baseSeq} + 기록 ${saved.log.length} → seq ${room.seq} 정본 ${res.digest.slice(0, 12)}`);
@@ -1040,6 +1057,11 @@ export function startServer({
       room.docLossSeq = room.seq;
       if (store) await store.setDocLoss(room.name, { seq: room.seq, ...loss });
       log(`[${ids.room(room.name)}] 저장본 쓰지 않음 seq ${room.seq} (${why}): rhwp 가 저장하며 ${loss.count}건을 잃는다고 알림(COLLAB_CONTENT_LOSS=block)`);
+      // 10단계 R10: 방에 한 번 알린다 — 막히기 시작했거나 잃는 것이 바뀌었을 때만(잠잠할 때마다 다시 보내지 않는다)
+      const notice = { seq: room.seq, count: loss.count, codes: lossCodes(loss.losses) };
+      const prev = room.lossNotice;
+      room.lossNotice = notice;
+      if (!prev || prev.count !== notice.count || prev.codes.join('\n') !== notice.codes.join('\n')) broadcast(room, { type: 'content-loss', ...notice });
       // 받아 갈 수 없는 판이다 — 알리되 sha256 없이(내려받기는 422)
       notifyDoc(room, reason, null, { contentLoss: loss.count, blocked: true });
       return;
@@ -1047,6 +1069,11 @@ export function startServer({
     const raw = gunzipSync(Buffer.from(ex.data, 'base64'));
     if (store) await store.saveDoc(room.name, { seq: room.seq, data: raw, loss: loss?.count ? loss : null });
     room.docSeq = room.seq;
+    // 10단계 R10: 막혔던 저장이 다시 되면 풀렸다고 알린다(count 0)
+    if (room.lossNotice) {
+      room.lossNotice = null;
+      broadcast(room, { type: 'content-loss', seq: room.seq, count: 0 });
+    }
     const doc = keepDoc(room, raw, loss ? loss.count : undefined);
     if (store) log(`[${ids.room(room.name)}] 저장본 seq ${room.seq} (${why}, ${raw.length}B)${loss?.count ? ` — 경고: rhwp 가 저장하며 ${loss.count}건을 잃음` : ''}`);
     notifyDoc(room, reason, doc);

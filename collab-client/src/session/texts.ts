@@ -69,8 +69,18 @@ export function noticeTexts(n: Notice): NoticeLine[] {
     case 'roundtrip': return [{ text: roundtripText(n.result), kind: 'roundtrip' }];
     case 'limited': return [{ text: limitedText(n.scope, n.retryAfterMs), kind: 'limited' }];
     case 'draining': return [{ text: DRAINING_NOTICE, kind: 'draining' }];
+    case 'content-loss': return [{ text: contentLossText(n.count), kind: 'content-loss' }];
+    case 'content-loss-cleared': return [{ text: CONTENT_LOSS_CLEARED_NOTICE, kind: 'content-loss' }];
   }
 }
+
+/**
+ * 10단계 R10: 서버가 잃음 보고로 저장본을 쓰지 않는다(COLLAB_CONTENT_LOSS=block) — 편집은 이어지지만 지금 판은 받아 갈 수 없다
+ * (내려받기도 거절). 수만 보인다 — 무엇을 잃는지는 GET …/document/content-loss
+ */
+export const contentLossText = (count: number) => `rhwp 가 지금 문서를 저장하면 일부(${count}곳)를 잃어 서버가 저장본을 쓰지 않습니다. 편집은 그대로 이어지지만 지금 판은 내려받거나 바깥으로 보낼 수 없습니다`;
+/** 10단계 R10: 잃음이 없어져 서버가 다시 저장본을 쓴다 */
+export const CONTENT_LOSS_CLEARED_NOTICE = '잃는 것이 없어져 서버가 다시 저장본을 씁니다';
 
 /** 9단계 Q7: 서버가 판 올리기를 준비한다(새 입장을 막았다) — 곧 끊긴다 */
 export const DRAINING_NOTICE = '곧 공동편집 서버를 새 판으로 올립니다. 하던 편집을 마무리해 주세요 — 서버에 확정된 편집은 그대로 남고, 올린 뒤 새로고침하면 다시 들어옵니다';

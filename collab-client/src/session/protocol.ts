@@ -5,10 +5,17 @@ import type { Entry, TextCaret } from '../engine/engine.ts';
 import type { ForbiddenMessage, SessionUser, UnauthorizedMessage } from './auth.ts';
 import type { RoundtripResult } from './roundtrip.ts';
 
+/**
+ * 10단계 R10: 잃음 보고로 서버가 사용자 저장본을 쓰지 않았다(COLLAB_CONTENT_LOSS=block) — seq 는 막힌 판, count 는 rhwp 가 알린
+ * 잃음 수, codes 는 그 종류(rhwp 손실 보고의 code — 예 binaryContentEmptied·fieldListChanged). count 0 은 다시 저장한다는 알림
+ */
+export type ContentLossNotice = { seq: number; count: number; codes?: string[] };
 export type LogItem = { seq: number; clientId: string; entries: Entry[]; batchId?: string; replaced?: boolean };
 export type WelcomeMessage = {
   type: 'welcome'; seq: number; base: string | null; log: LogItem[]; resync?: boolean; maxMessageBytes?: number;
   generation?: number; user?: SessionUser; allowEncrypted?: boolean; encryptedSource?: boolean; roundtrip?: RoundtripResult;
+  /** 10단계 R10: 저장본을 쓰지 않은 방(막힌 동안만) */
+  contentLoss?: ContentLossNotice;
 };
 export type LimitedMessage = { type: 'limited'; what: 'connections' | 'resync'; scope?: 'address' | 'user'; retryAfterMs: number };
 export type ServerMessage =
@@ -27,6 +34,8 @@ export type ServerMessage =
   | { type: 'cursor-leave'; clientId: string }
   // 6단계 S2: 방을 연 뒤 뒤에서 끝난 왕복 점검이 통과가 아니다(경고 또는 점검 못 함) — 그때 방에 있던 참여자에게 한 번
   | { type: 'roundtrip'; roundtrip: RoundtripResult }
+  // 10단계 R10: 잃음 보고로 저장본을 쓰지 않기 시작했거나 잃는 것이 바뀌었다(count 0 이면 다시 저장한다) — 그때 방에 있던 참여자에게
+  | ({ type: 'content-loss' } & ContentLossNotice)
   // 9단계 P5: 서버 한도에 걸렸다 — connections 면 서버가 곧 닫는다(4429, retryAfterMs 뒤 다시 붙는다), resync 면 그때 다시 청한다
   | LimitedMessage
   | UnauthorizedMessage

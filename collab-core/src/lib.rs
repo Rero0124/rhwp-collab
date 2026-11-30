@@ -44,6 +44,9 @@ mod source_check;
 // 9단계 Q12: 문서 전역 번호(필드 id·개체 instance id·BinData 번호)의 겹침 — 무작위 동시 편집 시험이 끝 문서를 본다
 #[path = "id_audit.rs"]
 mod id_audit;
+// 10단계 R11: 저장 결과의 필드·메모 목록이 메모리와 같은가 — 다르면 P2 보고에 `fieldListChanged`
+#[path = "field_check.rs"]
+mod field_check;
 
 #[cfg(feature = "wasm-api")]
 #[path = "wasm.rs"]
@@ -728,8 +731,10 @@ impl CollabCore {
     }
 
     /// [`Self::export_state`] 와 같은 결과 전송 형식(gzip) + 손실 보고(P2, `{count, losses, known}`).
+    /// 10단계 R11: 저장본을 다시 읽어 필드·메모 목록이 메모리와 다르면 보고에 `fieldListChanged` 를 더한다.
     pub fn export_state_with_report(&self) -> Result<(Vec<u8>, Value), HwpError> {
-        let (raw, report) = self.export_with_report(&self.inner)?;
+        let (raw, mut report) = self.export_with_report(&self.inner)?;
+        field_check::add_to_summary(&mut report, field_check::check_saved(&self.inner, &raw, None));
         Ok((pack_state(&raw)?, report))
     }
 
@@ -741,8 +746,11 @@ impl CollabCore {
         } else {
             self.inner.export_hwp_with_adapter_snapshot_with_password_and_report(pw)?
         };
-        let summary = content_loss_summary(doc.content_loss());
-        Ok((doc.into_bytes(), summary))
+        let mut summary = content_loss_summary(doc.content_loss());
+        let bytes = doc.into_bytes();
+        // 10단계 R11: 암호를 건 바이트는 그 암호로 다시 읽어 견준다
+        field_check::add_to_summary(&mut summary, field_check::check_saved(&self.inner, &bytes, Some(pw)));
+        Ok((bytes, summary))
     }
 
     /// WASM 이 바이트를 돌려준 뒤 보고를 따로 꺼낸다(한 번 꺼내면 비운다).
@@ -1548,9 +1556,11 @@ impl CollabCore {
         use crate::diagnostics::hwp5_roundtrip_batch::{bindata_fingerprint, cfb_structure_ok, multiset_lost, nested_ole_clsid_fingerprint};
         let hwpx = self.roundtrip_hwpx();
         // 첫 저장(P2: 손실 보고와 함께 — 바이트는 roundtrip_export 와 같다)
-        let (orig, export_report) = self.export_with_report(&self.inner)?;
+        let (orig, mut export_report) = self.export_with_report(&self.inner)?;
         let source_result = source.map(|s| self.source_compare(s, &orig));
         let mut tmp = DocumentCore::from_bytes(&orig)?;
+        // 10단계 R11: 첫 저장의 필드·메모 목록 — 방금 다시 읽은 문서로 견준다(더 읽지 않는다)
+        field_check::add_to_summary(&mut export_report, field_check::check_reread(&self.inner, &tmp));
         let before = tmp.document.clone();
         if !hwpx {
             strip_raw_caches(&mut tmp.document);

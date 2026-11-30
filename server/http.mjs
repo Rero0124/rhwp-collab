@@ -25,8 +25,8 @@ export class HttpError extends Error {
   }
 }
 
-/** 인증 실패 → HTTP 상태. 401 은 토큰을 다시 받으면 될 수 있는 것, 403 은 권한, 404 는 방이 없음. */
-const AUTH_STATUS = { missing: 401, invalid: 401, expired: 401, room: 403, scope: 403, 'no-room': 404, unavailable: 503 };
+/** 인증 실패 → HTTP 상태. 401 은 토큰을 다시 받으면 될 수 있는 것, 403 은 권한(관리 API 로 거둔 사람 revoked 포함 — 새 토큰도 그 시각까지 막힘), 404 는 방이 없음. */
+const AUTH_STATUS = { missing: 401, invalid: 401, expired: 401, room: 403, scope: 403, revoked: 403, 'no-room': 404, unavailable: 503 };
 
 export const MIME = {
   '.html': 'text/html; charset=utf-8',

@@ -571,7 +571,7 @@ export function startServer({
 
   /** hello 를 통과한 연결의 인증 타이머를 건다. user = authorizeHello 의 답 */
   const armConnectionAuth = (ws, token, user) => {
-    ws.auth = { token, sub: user.authSub ?? null, name: user.authName ?? null, scope: scopeKey(user.scope), expTimer: null, recheckTimer: null };
+    ws.auth = { token, sub: user.authSub ?? null, name: user.authName ?? null, scope: scopeKey(user.scope), exp: typeof user.exp === 'number' ? user.exp : null, expTimer: null, recheckTimer: null };
     scheduleExpiry(ws, user.exp);
     if (auth.recheck && authRecheckSec > 0) scheduleRecheck(ws);
   };
@@ -579,6 +579,7 @@ export function startServer({
   const scheduleExpiry = (ws, exp) => {
     clearTimeout(ws.auth.expTimer);
     ws.auth.expTimer = null;
+    ws.auth.exp = typeof exp === 'number' ? exp : null;
     if (typeof exp !== 'number') return;
     const wait = (exp + (auth.tolerance ?? 0)) * 1000 - Date.now();
     ws.auth.expTimer = wait > MAX_TIMER_MS
@@ -619,16 +620,48 @@ export function startServer({
     scheduleRecheck(ws);
   };
 
-  /** 방·sub 가 맞는 연결을 모두 끝낸다(관리 API, 방 지우기) → 끊은 수. 둘 다 null 이면 모든 연결. */
-  const disconnectWhere = ({ room = null, sub = null } = {}, reason = 'revoked') => {
+  /**
+   * 방·sub 가 맞는 연결을 모두 끝낸다(관리 API, 방 지우기) → 끊은 수. 둘 다 null 이면 모든 연결. onEach 는 끊은 연결마다
+   * (R4: 끊은 토큰의 exp 를 모은다).
+   */
+  const disconnectWhere = ({ room = null, sub = null } = {}, reason = 'revoked', onEach = null) => {
     let n = 0;
     for (const ws of wss.clients) {
       if (!ws.meta || ws.ended) continue;
       if (room !== null && ws.meta.room !== room) continue;
       if (sub !== null && ws.meta.sub !== sub && ws.auth?.sub !== sub) continue;
-      if (endConnection(ws, reason, '관리 요청으로 끊음')) n += 1;
+      const exp = ws.auth?.exp ?? null;
+      if (endConnection(ws, reason, '관리 요청으로 끊음')) { n += 1; onEach?.({ exp }); }
     }
     return n;
+  };
+
+  /**
+   * 10단계 R4: 관리 API 로 끊은 사람(sub)을 그 토큰이 통과하는 마지막 시각(exp + 확인 방식의 허용 오차)까지 hello·HTTP 확인에서
+   * revoked 로 거절한다 — 그러지 않으면 끊긴 사람이 아직 유효한 같은 토큰으로 곧바로 다시 들어온다(서버가 토큰을 만드는
+   * hs256 은 따로 거둘 길이 없다). 메모리 목록이라 서버를 다시 띄우면 빈다(토큰 수명을 짧게 두면 받아들일 만하다).
+   * 열쇠 = (방 또는 '*', sub) → 그 시각(초). 지난 것은 볼 때마다 지운다.
+   */
+  const revoked = new Map();
+  const revokeKey = (room, sub) => `${room ?? '*'}\u0000${sub}`;
+  const pruneRevoked = (nowSec = Date.now() / 1000) => { for (const [k, until] of revoked) if (until <= nowSec) revoked.delete(k); };
+  const revokeSub = (room, sub, until) => {
+    const k = revokeKey(room, sub);
+    revoked.set(k, Math.max(revoked.get(k) ?? 0, until));
+    pruneRevoked();
+  };
+  /** sub 가 이 방(또는 모든 방)에서 거두어졌는가 → 거둔 시각까지면 그 시각(초), 아니면 null */
+  const revokedUntil = (room, sub) => {
+    if (!sub || revoked.size === 0) return null;
+    pruneRevoked();
+    const a = revoked.get(revokeKey(null, sub)) ?? 0;
+    const b = room ? (revoked.get(revokeKey(room, sub)) ?? 0) : 0;
+    const until = Math.max(a, b);
+    return until > 0 ? until : null;
+  };
+  const checkRevoked = (room, sub) => {
+    const until = revokedUntil(room, sub);
+    if (until !== null) throw new AuthError('revoked', `관리 요청으로 거둔 권한이다(${new Date(until * 1000).toISOString()} 까지)`);
   };
 
   /**
@@ -667,16 +700,42 @@ export function startServer({
     return setDraining(body.on);
   };
 
+  /**
+   * POST /admin/disconnect 본문 {room?, sub?, until?} — room·sub 하나 이상. 10단계 R4: sub 가 있으면 그 sub 를(room 이 있으면 그
+   * 방에서만) 거둔다 — 끊은 연결의 토큰 exp + 허용 오차 가운데 가장 늦은 시각까지, 또는 until(초, NumericDate)을 주면 그것과
+   * 견줘 늦은 쪽까지. 끊은 연결도 until 도 없으면 언제까지 막을지 몰라 거두지 않는다(revoked: null). room 만 주면 거두지 않는다.
+   */
   const adminDisconnect = async (req, raw) => {
     let body;
     try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'bad-json', '본문이 JSON 이 아니다'); }
     const room = body?.room ?? null;
     const sub = body?.sub ?? null;
+    const given = body?.until ?? null;
     const bad = (v) => v !== null && (typeof v !== 'string' || v === '');
     if (bad(room) || bad(sub) || (room === null && sub === null)) throw new HttpError(400, 'bad-request', 'room 또는 sub(비지 않은 문자열)가 필요하다');
-    const disconnected = disconnectWhere({ room, sub }, 'revoked');
-    log(`관리 요청(관리 키): 연결 끊기${room !== null ? ` room=${ids.room(room)}` : ''}${sub !== null ? ` sub=${ids.sub(sub)}` : ''} → ${disconnected}`);
-    return { disconnected };
+    const nowSec = Date.now() / 1000;
+    if (given !== null && !(typeof given === 'number' && Number.isFinite(given) && given > nowSec)) throw new HttpError(400, 'bad-request', 'until 은 지금보다 뒤의 시각(초, NumericDate)이다');
+    if (given !== null && sub === null) throw new HttpError(400, 'bad-request', 'until 은 sub 와 함께 준다');
+    const out = disconnectPeople({ room, sub, until: given });
+    log(`관리 요청(관리 키): 연결 끊기${room !== null ? ` room=${ids.room(room)}` : ''}${sub !== null ? ` sub=${ids.sub(sub)}` : ''} → ${out.disconnected}${out.revoked ? `, ${new Date(out.revoked.until * 1000).toISOString()} 까지 거둠` : ''}`);
+    return out;
+  };
+
+  /** 관리 API 와 startServer(…).disconnect 가 함께 쓰는 끊기 + 거두기(R4) → {disconnected, revoked} */
+  const disconnectPeople = ({ room = null, sub = null, until = null } = {}, reason = 'revoked') => {
+    let latest = 0;
+    const disconnected = disconnectWhere({ room, sub }, reason, ({ exp }) => {
+      if (typeof exp === 'number') latest = Math.max(latest, exp + (auth.tolerance ?? 0));
+    });
+    let revokedOut = null;
+    if (sub !== null && reason === 'revoked') {
+      const at = Math.max(latest, typeof until === 'number' && Number.isFinite(until) ? until : 0);
+      if (at > Date.now() / 1000) {
+        revokeSub(room, sub, at);
+        revokedOut = { sub, ...(room !== null ? { room } : {}), until: at };
+      }
+    }
+    return { disconnected, revoked: revokedOut };
   };
 
   /**
@@ -687,6 +746,7 @@ export function startServer({
     const token = typeof msg.token === 'string' ? msg.token : '';
     if (!token) throw new AuthError('missing', '토큰이 없다');
     const user = normalizeUser(await auth.verify(token, msg.room), auth.roleMap ?? null, { strict: strictScope });
+    checkRevoked(msg.room, user.sub); // R4: 관리 API 로 거둔 사람(토큰의 sub 그대로 — 나눠 쓰는 토큰의 꼬리를 붙이기 전)
     if (!JOIN_SCOPES.some((s) => user.scope.includes(s))) throw new AuthError('scope', `방에 들어갈 권한이 없다 (${user.scope.join(' ') || '없음'})`);
     // 방은 서버가 만든다(D3) — 인증을 켜면 없는 방에 hello 로 들어갈 수 없다. 토큰을 확인한 뒤에 본다(방이 있는지 떠보지 못하게).
     if (!rooms.has(msg.room) && !(await storeHas(msg.room))) throw new AuthError('no-room', '없는 방');
@@ -1395,6 +1455,7 @@ export function startServer({
     const m = /^Bearer\s+(\S+)\s*$/i.exec(req.headers.authorization ?? '');
     if (!m) throw new AuthError('missing', '토큰이 없다');
     const user = normalizeUser(await auth.verify(m[1], room), auth.roleMap ?? null, { strict: strictScope });
+    checkRevoked(room, user.sub); // R4: 관리 API 로 거둔 사람
     if (!scopes.some((s) => user.scope.includes(s))) throw new AuthError('scope', `권한이 없다 (${scopes.join('·')} 필요)`);
     return user;
   };
@@ -1779,7 +1840,8 @@ export function startServer({
     /** 실제로 열린 포트 (port: 0 으로 띄웠을 때) */
     get port() { return httpServer.address().port; },
     /** 9단계 P3: 방·sub 가 맞는 열린 연결을 끊는다(서버를 직접 띄우는 바깥 시스템용, 관리 API 와 같음) → 끊은 수 */
-    disconnect: ({ room = null, sub = null } = {}, reason = 'revoked') => disconnectWhere({ room, sub }, reason),
+    /** 관리 API 와 같다(R4: sub 를 주면 거둔다) → 끊은 연결 수 */
+    disconnect: ({ room = null, sub = null, until = null } = {}, reason = 'revoked') => disconnectPeople({ room, sub, until }, reason).disconnected,
     /** 9단계 P6: 방을 지운다(관리 API 와 같음) → {deleted, disconnected} | {changed} | null */
     deleteRoom: (name, { expectSeq } = {}) => deleteRoom(name, '직접 부름', { expectSeq }),
     /** 9단계 Q7: 판 올리기 준비(관리 API POST /admin/drain 과 같음) → {draining, rooms, participants} */

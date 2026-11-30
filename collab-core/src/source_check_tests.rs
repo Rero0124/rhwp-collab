@@ -238,10 +238,37 @@ fn source_check_ignores_rhwp_own_sidecars_and_still_reports_others() {
     let mut cfb = Cfb::open(&hwp).unwrap();
     assert!(cfb.streams().unwrap().iter().any(|p| p.starts_with("/Rhwp")), "시험의 전제: rhwp 표지 스트림이 있다");
     assert_eq!(source_entry(&check(&hwp)), None);
-    // HWPX 의 META-INF/rhwp-* 도 같다 — 모르는 조각은 그대로 잡는다
-    let x = variant(&[("META-INF/rhwp-made-up.json", "{}"), ("Contents/extra.xml", UNKNOWN)], |_, d| d);
+    // HWPX 도 rhwp 가 실제로 쓰는 곁 자료 이름은 뺀다 — 모르는 조각은 그대로 잡는다
+    let x = variant(&[("META-INF/rhwp-table-row-grids.json", "{}"), ("Contents/extra.xml", UNKNOWN)], |_, d| d);
     assert_eq!(source_entry(&check(&x)).expect("모르는 조각")["detail"], "조각 Contents/extra.xml");
     let _ = cfb.read("/FileHeader");
+}
+
+#[test]
+fn source_check_compares_parts_with_the_rhwp_prefix_that_rhwp_does_not_write() {
+    // 10단계 R8: 머리가 같아도(`META-INF/rhwp-`·`/Rhwp`) rhwp 가 쓰지 않는 이름이면 다른 조각·스트림처럼 견준다
+    let x = variant(&[("META-INF/rhwp-note.xml", r#"<?xml version="1.0" encoding="UTF-8"?><note>보존할 내용</note>"#)], |_, d| d);
+    let v = check(&x);
+    assert_eq!(source_entry(&v).unwrap_or_else(|| panic!("source 잃음이 없다 {v}"))["detail"], "조각 META-INF/rhwp-note.xml");
+    // HWP: rhwp 는 모르는 스트림을 저장할 때 그대로 두므로(지어낸 /RhwpNote 도 남는다) 바이트 둘을 바로 견준다 — 머리가 같아도
+    // rhwp 가 쓰지 않는 스트림이 빠지면 잃음, rhwp 의 곁 자료(/RhwpLineSegTags)가 빠지는 것은 그대로 잃음이 아니다
+    let mut core = DocumentCore::new_empty();
+    core.create_blank_document_native().unwrap();
+    core.insert_text_native(0, 0, 0, "rhwp 가 쓴 글").unwrap();
+    let base = core.export_hwp_native().unwrap();
+    let edit = |bytes: &[u8], f: &dyn Fn(&mut cfb::CompoundFile<Cursor<Vec<u8>>>)| {
+        let mut comp = cfb::CompoundFile::open(Cursor::new(bytes.to_vec())).unwrap();
+        f(&mut comp);
+        comp.flush().unwrap();
+        comp.into_inner().into_inner()
+    };
+    let with_note = edit(&base, &|c| c.create_stream("/RhwpNote").unwrap().write_all(b"note").unwrap());
+    assert_eq!(source_entry(&check(&with_note)), None, "rhwp 는 모르는 스트림을 그대로 쓴다");
+    let labels = |orig: &[u8], out: &[u8]| compare(orig, out, false).unwrap().shrinks.iter().map(Shrink::label).collect::<Vec<_>>();
+    assert_eq!(labels(&with_note, &base), ["스트림 /RhwpNote"]);
+    let no_tags = edit(&base, &|c| c.remove_stream("/RhwpLineSegTags").unwrap());
+    assert!(Cfb::open(&base).unwrap().streams().unwrap().contains("/RhwpLineSegTags"), "시험의 전제");
+    assert_eq!(labels(&base, &no_tags), Vec::<String>::new());
 }
 
 // ── 10단계 R1: 원본의 한 조각을 읽지 못해도 나머지는 견준다 ────────────────────────────────

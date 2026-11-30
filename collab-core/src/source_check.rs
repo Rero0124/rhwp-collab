@@ -34,7 +34,7 @@
 //! | `linesegarray`(그 아래 `lineseg`) | 11 | 줄 배치 캐시 — rhwp 가 다시 잰다. 조판 차이는 7단계 B 배치 점검이 본다 |
 //! | 개요 8~10 수준의 `switch`(아래) — **쓰는 문단이 없을 때만** | 15 | 새 한컴 문서의 기본 스타일 "개요 8~10" 에 든다 |
 //! | HWP 스트림 `/PrvImage`·`/PrvText` | 1(+2) | 미리보기 그림·글 — 저장할 때 다시 만든다 |
-//! | rhwp 자신의 곁 자료: HWPX `META-INF/rhwp-*`, HWP `/Rhwp*` 스트림 | 0(시험) | rhwp 가 왕복 보존을 위해 스스로 더하는 것(`/RhwpLineSegTags`·`rhwp-table-row-grids.json` 등) — 원본 문서의 내용이 아니다. rhwp 가 만든 문서를 다시 저장하면 다시 쓰지 않을 때가 있다 |
+//! | rhwp 자신의 곁 자료: rhwp 가 실제로 쓰는 HWPX 조각 10개·HWP 스트림 9개(아래 [`RHWP_PARTS`]·[`RHWP_STREAMS`] — 10단계 R8 전에는 `META-INF/rhwp-*`·`/Rhwp*` 머리 전부) | 0(시험) | rhwp 가 왕복 보존을 위해 스스로 더하는 것(`/RhwpLineSegTags`·`rhwp-table-row-grids.json` 등) — 원본 문서의 내용이 아니다. rhwp 가 만든 문서를 다시 저장하면 다시 쓰지 않을 때가 있다. 같은 머리의 다른 이름은 견준다 |
 //!
 //! 개요 8~10 수준: 한컴은 문단 모양 `hh:paraPr` 에 `<hp:switch><hp:case hp:required-namespace="…/2021/metatag"><hh:heading
 //! type="OUTLINE" level="7|8|9"/></hp:case><hp:default><hh:heading type="NONE"/></hp:default></hp:switch>` 를 쓴다. rhwp 는
@@ -374,7 +374,7 @@ fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
     let mut found = Vec::new();
     let mut lenient_xml_parts = Vec::new();
     // 10단계 R1: 원본에서 읽지 못한 조각 — 견주지 못한 것을 말없이 넘기지 않고 그 조각만 줄어든 것으로 센다
-    for name in a_unreadable.iter().filter(|n| !n.starts_with(RHWP_PART_PREFIX)) {
+    for name in a_unreadable.iter().filter(|n| !rhwp_part(n)) {
         found.push(Shrink::new("unreadable", name, SOURCE_SIDE, 1, 0));
     }
     // 개요 8~10 수준: 저장본에 같은 꼴이 남지 않은 문단 모양 중, 원본 문단이 쓰는 것
@@ -406,7 +406,7 @@ fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
             found.push(Shrink::new("outline", "Contents/header.xml", "개요 8~10", used.len(), 0));
         }
     }
-    for (name, data) in a.iter().filter(|(n, _)| !n.starts_with(RHWP_PART_PREFIX)) {
+    for (name, data) in a.iter().filter(|(n, _)| !rhwp_part(n)) {
         let Some(saved) = b.get(name) else {
             let what = if b_unreadable.contains(name) { "unreadable" } else { "part" };
             found.push(Shrink::new(what, name, "", 1, 0));
@@ -466,12 +466,40 @@ const HEADER_BITS: [&str; 15] = [
 const LICENSE_BITS: [&str; 3] = ["CCL·공공누리", "복제 제한", "동일 조건 복제 허가"];
 /// 허용: 미리보기 스트림(저장할 때 다시 만든다)
 const ALLOWED_STREAMS: [&str; 2] = ["/PrvImage", "/PrvText"];
-/// 허용: rhwp 자신의 곁 자료(왕복 보존용 — 원본 문서의 내용이 아니다). HWP 스트림 이름·HWPX 조각 이름의 머리
-const RHWP_STREAM_PREFIX: &str = "Rhwp";
-const RHWP_PART_PREFIX: &str = "META-INF/rhwp-";
+/// 허용: rhwp 자신의 곁 자료(왕복 보존용 — 원본 문서의 내용이 아니다). 10단계 R8: 머리(`META-INF/rhwp-`·`/Rhwp`)가 아니라 rhwp 가
+/// 실제로 쓰는 이름만 — 업스트림의 그 상수를 그대로 쓴다(rhwp 를 올려 곁 자료가 늘면 여기에 더한다). 같은 머리라도 이 밖의 조각·
+/// 스트림은 다른 것처럼 견준다(원본에만 있고 rhwp 가 버리면 잃음).
+const RHWP_PARTS: [&str; 10] = [
+    crate::model::border_paint::HWPX_ENTRY,
+    crate::model::document::HWP3_EXTERNAL_REALIGN_HWPX_PATH,
+    crate::model::document::HWP3_ORIGIN_HWPX_MARKER_PATH,
+    crate::model::document::HWP3_ORIGIN_HWPX_PARAGRAPH_AXIS_PATH,
+    crate::model::document::HWP5_ORIGIN_HWPX_MARKER_PATH,
+    crate::model::hyperlink_format::HWPX_ENTRY,
+    crate::model::native_font_program::HWPX_ENTRY,
+    crate::model::table_row_grid::HWPX_ENTRY,
+    crate::model::text_clip::HWPX_ENTRY,
+    crate::model::text_paint::HWPX_ENTRY,
+];
+const RHWP_STREAMS: [&str; 9] = [
+    crate::model::border_paint::HWP_STREAM,
+    crate::model::document::HWP3_EXTERNAL_REALIGN_STREAM_PATH,
+    crate::model::document::HWP3_ORIGIN_STREAM_PATH,
+    crate::model::document::HWPX_ORIGIN_STREAM_PATH,
+    crate::model::hyperlink_format::HWP_STREAM,
+    crate::model::line_seg_tags::HWP_STREAM,
+    crate::model::native_font_program::HWP_STREAM,
+    crate::model::text_clip::HWP_STREAM,
+    crate::model::text_paint::HWP_STREAM,
+];
+
+/// rhwp 자신의 곁 자료 조각인가(HWPX)
+fn rhwp_part(name: &str) -> bool {
+    RHWP_PARTS.contains(&name)
+}
 
 fn allowed_stream(path: &str) -> bool {
-    ALLOWED_STREAMS.contains(&path) || path.trim_start_matches('/').starts_with(RHWP_STREAM_PREFIX)
+    ALLOWED_STREAMS.contains(&path) || RHWP_STREAMS.contains(&path)
 }
 
 /// 레코드 스트림을 세지 못한 까닭

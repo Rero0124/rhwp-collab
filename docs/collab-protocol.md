@@ -561,7 +561,9 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
     있는지와 레코드 스트림(DocInfo·BodyText·ViewText 구역)마다 레코드 태그별 수, FileHeader 비트를 본다. 줄어든 것은 `lost` 에
     `{kind: "source", count: 줄어든 항목 수, detail: "조각 Contents/extra.xml; Contents/header.xml 의 hh:trackChange 2→0 …"}`
     로 맨 앞에 든다. rhwp 의 정상 정규화(기본값을 쓰지 않음, 줄 배치 캐시, 미리보기, 한컴 이름공간 바꿈, 쓰는 문단이 없는 개요
-    8~10 수준 등)는 허용 목록으로 뺀다 — 목록과 근거는 `source_check.rs` 머리, 잰 수는 `collab-stage9.md` P1. 개요 8~10 수준을
+    8~10 수준 등)는 허용 목록으로 뺀다 — 목록과 근거는 `source_check.rs` 머리, 잰 수는 `collab-stage9.md` P1. rhwp 자신의 곁
+    자료(HWPX `META-INF/rhwp-…`, HWP `/Rhwp…` 스트림)는 rhwp 가 실제로 쓰는 이름만 뺀다(10단계 R8 — 같은 머리의 다른 이름은
+    다른 조각처럼 견준다). 개요 8~10 수준을
     쓰는 문단이 있으면 detail 에 "개요 번호 사라짐"이 보인다. 안내 문구는 나눈다: `source` 는 "rhwp 로 저장하면 편집하지 않아도
     이 문서의 일부가 사라집니다(…)", 나머지 내용 손실은 지금처럼 "편집하면 사라질 수 있습니다". 9단계 P2 의 `export`(첫 저장에서
     rhwp 가 스스로 알린 잃음, 아래 `GET …/document`)도 같은 문장이다. 원본 대조는 XML 이 아닌 조각·스트림(그림 등)이 원본에는

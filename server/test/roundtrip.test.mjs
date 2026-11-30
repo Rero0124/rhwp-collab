@@ -13,10 +13,11 @@ import { randomBytes } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { pathToFileURL } from 'node:url';
 import { WebSocket } from 'ws';
-import { startServer } from '../server.mjs';
+import { startServer, roundtripBlockReason } from '../server.mjs';
 import { DEFAULT_PKG } from '../canonical.mjs';
 import { LocalDocStore } from '../doc-store.mjs';
 import { hs256Auth } from '../auth.mjs';
+import { checkProfile } from '../profile.mjs';
 import { ENGINE_FINGERPRINT } from '../../collab-client/src/engine/catalog.ts';
 import { injectEvil } from './support/hwp-forge.mjs';
 
@@ -222,6 +223,59 @@ test('block: 상한까지 기다려 통과하지 못하면 422 roundtrip(방을 
     assert.deepEqual((await res.json()).roundtrip, { ok: true, lost: [], irDiff: 0 }, 'block 은 기다린 결과를 응답에');
   }));
   assert.throws(() => startServer({ port: 0, log: () => {}, roundtripMode: 'strict' }), /COLLAB_ROUNDTRIP/);
+});
+
+test('10단계 R1: block 은 원본 대조를 못 했거나(sourceSkipped — no-source 밖) 일부만 했어도(sourceWeak) 422 roundtrip-uncompared, COLLAB_ROUNDTRIP_SOURCE=optional 이면 만든다', async () => {
+  const pkg = fakePkg();
+  const result = (extra) => JSON.stringify({ ok: true, lost: [], irDiff: 0, ...extra });
+  for (const extra of [{ sourceSkipped: 'unreadable', sourceReason: '원본: zip 을 열지 못함' }, { sourceSkipped: 'format' }, { sourceWeak: 'lenient-cfb' }]) {
+    await withFake({ result: result(extra) }, async () => {
+      await withServer({ pkg, roundtripMode: 'block' }, async (server) => {
+        const res = await create(server);
+        assert.equal(res.status, 422, JSON.stringify(extra));
+        const body = await res.json();
+        assert.equal(body.error, 'roundtrip');
+        assert.equal(body.reason, 'roundtrip-uncompared');
+        assert.equal(body.roundtrip.sourceSkipped ?? body.roundtrip.sourceWeak, extra.sourceSkipped ?? extra.sourceWeak);
+        assert.match(body.message, /원본과 (견주지 못해|일부만 견줘).*COLLAB_ROUNDTRIP_SOURCE/);
+        assert.equal(server.rooms.size, 0, '방이 생기지 않음');
+      });
+      await withServer({ pkg, roundtripMode: 'block', roundtripSource: 'optional' }, async (server) => {
+        const res = await create(server);
+        assert.equal(res.status, 201, 'optional 은 표시만 하고 만든다');
+        assert.deepEqual((await res.json()).roundtrip, { ok: true, lost: [], irDiff: 0, ...extra });
+      });
+      // warn 은 그대로 — 결과에 표시만
+      await withServer({ pkg }, async (server) => assert.equal((await create(server)).status, 201));
+    });
+  }
+  // 원본 없이 부른 표시(no-source)는 서버가 내지 않는다 — 막지 않는다
+  await withFake({ result: result({ sourceSkipped: 'no-source' }) }, () => withServer({ pkg, roundtripMode: 'block' }, async (server) => assert.equal((await create(server)).status, 201)));
+  assert.throws(() => startServer({ port: 0, log: () => {}, roundtripSource: 'maybe' }), /COLLAB_ROUNDTRIP_SOURCE/);
+});
+
+test('10단계 R1: block 판정(roundtripBlockReason) — 잃음·점검 못 함이 먼저, 원래 암호 문서는 COLLAB_ALLOW_ENCRYPTED 로 받았으면 막지 않음', () => {
+  const ok = { ok: true, lost: [], irDiff: 0 };
+  assert.equal(roundtripBlockReason(null), null, '점검 보조가 없으면 막지 않음(지금처럼)');
+  assert.equal(roundtripBlockReason(ok), null);
+  assert.equal(roundtripBlockReason({ ...ok, lost: [{ kind: 'layout', count: 1 }] }), null, '배치만은 막지 않음');
+  assert.equal(roundtripBlockReason({ ok: null, reason: 'timeout', lost: [], irDiff: 0 }), 'roundtrip-timeout');
+  assert.equal(roundtripBlockReason({ ok: false, lost: [{ kind: 'source', count: 1 }], irDiff: 0, sourceWeak: 'lenient-cfb' }), 'roundtrip', '잃음이 있으면 잃음으로');
+  assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'unsupported' }), 'roundtrip-uncompared');
+  assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'encrypted' }), 'roundtrip-uncompared');
+  assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'encrypted' }, { allowEncrypted: true }), null, '따로 받기로 한 암호 문서');
+  assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'unreadable' }, { roundtripSource: 'optional' }), null);
+  assert.equal(roundtripBlockReason({ ...ok, sourceSkipped: 'no-source' }), null);
+});
+
+test('10단계 R1: 운영 꼴에서 block 인데 COLLAB_ROUNDTRIP_SOURCE=optional 이면 받아들인 위험 한 줄(warn·off 면 그 줄로 충분)', () => {
+  const base = { profile: 'production', auth: { mode: 'hs256', strict: true }, allowedOrigins: ['https://x.example'], canonical: true, pkg: '', authRecheckSec: 60, invites: 'off', allowEncrypted: false, host: '0.0.0.0', embedOrigins: ['none'], hasRoundtripCheck: () => true };
+  const warnings = (over) => checkProfile({ ...base, roundtripMode: 'block', ...over }).warnings;
+  assert.deepEqual(warnings({}), [], '기본(require)은 경고 없음');
+  assert.deepEqual(warnings({ roundtripSource: 'optional' }), ['block 이 올린 원본과 견주지 못한 문서도 만듦(COLLAB_ROUNDTRIP_SOURCE=optional)']);
+  const w = warnings({ roundtripMode: 'warn', roundtripSource: 'optional' });
+  assert.equal(w.length, 1, JSON.stringify(w));
+  assert.match(w[0], /COLLAB_ROUNDTRIP=warn/);
 });
 
 /** 구역 0 에 모르는 태그의 레코드를 끼운 HWP — 남는 자리가 생길 때까지 글 길이를 바꿔 본다 */

@@ -10,6 +10,9 @@
 //! - HWP: CFB 스트림이 있는지, 레코드 스트림(DocInfo·BodyText/SectionN·ViewText/SectionN)마다 레코드 태그별 수, FileHeader
 //!   속성·라이선스 비트(압축은 저장 방식이라 뺀다). 원본 CFB 가 엄격한 읽기로 열리지 않으면 rhwp 처럼 관대한 읽기로 견주고
 //!   그 사실을 알린다([`Compared::lenient`]).
+//! - 10단계 R1: 원본의 한 조각(zip 항목의 CRC 가 틀림·모르는 압축 방식)이나 레코드 스트림(압축을 풀지 못함·레코드로 읽히지
+//!   않음)을 읽지 못해도 원본 대조 전체를 버리지 않는다. 그 조각만 `unreadable`(원본 쪽, [`SOURCE_SIDE`])로 세고 나머지를
+//!   견준다. zip 의 가운데 목록·CFB 자체를 읽지 못할 때만 견주지 못함(Err)이다.
 //!
 //! ## 허용 목록 — rhwp 의 정상 정규화(잃음이 아님)
 //!
@@ -43,16 +46,21 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Cursor, Read};
 
+/// [`Shrink::name`] 표시: `unreadable` 이 원본 쪽(올린 바이트의 조각·스트림을 읽지 못해 견주지 못함)이다 — 10단계 R1
+pub(crate) const SOURCE_SIDE: &str = "원본";
+
 /// 원본보다 줄어든 것 하나.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Shrink {
     /// `part`(조각·스트림이 없음) · `element`(요소 수) · `text`(`hp:t` 글자 합) · `record`(레코드 태그 수) · `header`(머리 비트) ·
-    /// `outline`(개요 8~10 수준을 쓰는 문단의 개요 번호) · `unreadable`(원본은 읽히는 XML·레코드 조각을 저장본에서 읽지 못함) ·
+    /// `outline`(개요 8~10 수준을 쓰는 문단의 개요 번호) · `unreadable`(원본은 읽히는 XML·레코드 조각을 저장본에서 읽지 못함, 또는
+    /// 10단계 R1 — 원본의 조각·레코드 스트림을 읽지 못해 견주지 못함: `name` 이 [`SOURCE_SIDE`]) ·
     /// `emptied`(XML 이 아닌 조각·스트림 — 그림 등 — 이 원본에는 내용이 있는데 저장본에서 비었음, 9단계 P2 "BinData 도 원본 기준")
     pub what: &'static str,
     /// 조각 이름·스트림 경로(`header` 는 `FileHeader`)
     pub part: String,
-    /// 요소 이름(`hp:t`)·레코드 태그 이름·비트 이름. `part`·`unreadable` 은 빈 문자열
+    /// 요소 이름(`hp:t`)·레코드 태그 이름·비트 이름. `part` 는 빈 문자열, `unreadable` 은 원본 쪽을 읽지 못했으면
+    /// [`SOURCE_SIDE`](10단계 R1), 저장본 쪽이면 빈 문자열
     pub name: String,
     pub before: usize,
     pub after: usize,
@@ -72,6 +80,7 @@ impl Shrink {
         match s.what {
             "part" if s.part.starts_with('/') => format!("스트림 {}", s.part),
             "part" => format!("조각 {}", s.part),
+            "unreadable" if s.name == SOURCE_SIDE => format!("원본의 {} 를 읽지 못함", s.part),
             "unreadable" => format!("{} 를 읽지 못함", s.part),
             "emptied" => format!("{} 의 내용이 비었음({}바이트 → 0)", s.part, s.before),
             "header" => format!("머리 비트 {}", s.name),
@@ -118,21 +127,43 @@ const LABEL_DEFAULT: [(&str, &str); 11] = [
 
 const HWPML: &str = "http://www.hancom.co.kr/hwpml/";
 
-/// zip 조각 이름 → 내용(디렉터리 항목은 뺀다).
-fn zip_parts(bytes: &[u8]) -> Result<BTreeMap<String, Vec<u8>>, String> {
+/// zip 의 조각들: 이름 → 내용(디렉터리 항목은 뺀다)과, 항목은 있는데 내용을 읽지 못한 조각 이름(CRC 가 틀림·모르는 압축 방식 등).
+#[derive(Default)]
+struct ZipParts {
+    parts: BTreeMap<String, Vec<u8>>,
+    unreadable: BTreeSet<String>,
+}
+
+/// zip 조각을 읽는다. 10단계 R1: 한 조각을 읽지 못해도 원본 대조 전체를 버리지 않는다 — 그 조각은 [`ZipParts::unreadable`] 에
+/// 두고 나머지를 읽는다. zip 자체(가운데 목록)나 항목 이름을 읽지 못하면 Err(견주지 못함).
+fn zip_parts(bytes: &[u8]) -> Result<ZipParts, String> {
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| format!("zip 을 열지 못함: {e}"))?;
-    let mut parts = BTreeMap::new();
+    let mut out = ZipParts::default();
     for i in 0..zip.len() {
-        let mut f = zip.by_index(i).map_err(|e| format!("zip 항목 {i}: {e}"))?;
-        if f.is_dir() {
+        let name = match zip.name_for_index(i) {
+            Some(Ok(name)) => name.to_string(),
+            Some(Err(e)) => return Err(format!("zip 항목 {i} 이름: {e}")),
+            None => return Err(format!("zip 항목 {i} 이 없음")),
+        };
+        if name.ends_with('/') {
             continue;
         }
-        let name = f.name().map_err(|e| format!("zip 항목 {i} 이름: {e}"))?.to_string();
-        let mut data = Vec::new();
-        f.read_to_end(&mut data).map_err(|e| format!("zip 항목 {name}: {e}"))?;
-        parts.insert(name, data);
+        let read = zip.by_index(i).map_err(|e| e.to_string()).and_then(|mut f| {
+            let mut data = Vec::new();
+            f.read_to_end(&mut data).map(|_| data).map_err(|e| e.to_string())
+        });
+        match read {
+            Ok(data) => {
+                out.unreadable.remove(&name);
+                out.parts.insert(name, data);
+            }
+            Err(_) if !out.parts.contains_key(&name) => {
+                out.unreadable.insert(name);
+            }
+            Err(_) => {}
+        }
     }
-    Ok(parts)
+    Ok(out)
 }
 
 fn is_xml_part(name: &str) -> bool {
@@ -218,9 +249,13 @@ fn element_counts(doc: &roxmltree::Document) -> BTreeMap<(String, String), (Stri
 }
 
 fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Vec<Shrink>, String> {
-    let a = zip_parts(orig).map_err(|e| format!("원본: {e}"))?;
-    let b = zip_parts(out).map_err(|e| format!("저장본: {e}"))?;
+    let ZipParts { parts: a, unreadable: a_unreadable } = zip_parts(orig).map_err(|e| format!("원본: {e}"))?;
+    let ZipParts { parts: b, unreadable: b_unreadable } = zip_parts(out).map_err(|e| format!("저장본: {e}"))?;
     let mut found = Vec::new();
+    // 10단계 R1: 원본에서 읽지 못한 조각 — 견주지 못한 것을 말없이 넘기지 않고 그 조각만 줄어든 것으로 센다
+    for name in a_unreadable.iter().filter(|n| !n.starts_with(RHWP_PART_PREFIX)) {
+        found.push(Shrink::new("unreadable", name, SOURCE_SIDE, 1, 0));
+    }
     // 개요 8~10 수준: 저장본에 같은 꼴이 남지 않은 문단 모양 중, 원본 문단이 쓰는 것
     let switch_ids = |parts: &BTreeMap<String, Vec<u8>>| {
         parts.iter().filter(|(n, _)| n.ends_with("header.xml")).filter_map(|(_, d)| parse_xml(d)).flat_map(|d| outline_switch_ids(&d)).collect::<BTreeSet<_>>()
@@ -243,7 +278,8 @@ fn hwpx_shrinks(orig: &[u8], out: &[u8]) -> Result<Vec<Shrink>, String> {
     }
     for (name, data) in a.iter().filter(|(n, _)| !n.starts_with(RHWP_PART_PREFIX)) {
         let Some(saved) = b.get(name) else {
-            found.push(Shrink::new("part", name, "", 1, 0));
+            let what = if b_unreadable.contains(name) { "unreadable" } else { "part" };
+            found.push(Shrink::new(what, name, "", 1, 0));
             continue;
         };
         if !is_xml_part(name) {
@@ -298,6 +334,14 @@ const RHWP_PART_PREFIX: &str = "META-INF/rhwp-";
 
 fn allowed_stream(path: &str) -> bool {
     ALLOWED_STREAMS.contains(&path) || path.trim_start_matches('/').starts_with(RHWP_STREAM_PREFIX)
+}
+
+/// 레코드 스트림을 세지 못한 까닭
+enum Unread {
+    /// 스트림을 읽지 못함(관대한 읽기에서는 그 경로가 없을 수도 있다)
+    Missing,
+    /// 압축을 풀지 못하거나 레코드로 읽히지 않음
+    Undecodable,
 }
 
 /// 엄격한 읽기(cfb 상자) 또는 rhwp 의 관대한 읽기
@@ -364,15 +408,16 @@ impl Cfb {
         Some((word(36)?, word(40).unwrap_or(0)))
     }
 
-    /// 스트림 → 레코드 태그별 수. 압축을 풀지 못하거나(배포용 ViewText 는 암호) 레코드로 읽히지 않으면 None.
-    fn record_counts(&mut self, path: &str, compressed: bool) -> Option<BTreeMap<u16, usize>> {
-        let raw = self.read(path)?;
-        let data = if compressed { crate::parser::cfb_reader::decompress_stream(&raw).ok()? } else { raw };
+    /// 스트림 → 레코드 태그별 수. 스트림을 읽지 못하면 `Err(Unread::Missing)`, 압축을 풀지 못하거나(배포용 ViewText 는 암호)
+    /// 레코드로 읽히지 않으면 `Err(Unread::Undecodable)`.
+    fn record_counts(&mut self, path: &str, compressed: bool) -> Result<BTreeMap<u16, usize>, Unread> {
+        let raw = self.read(path).ok_or(Unread::Missing)?;
+        let data = if compressed { crate::parser::cfb_reader::decompress_stream(&raw).map_err(|_| Unread::Undecodable)? } else { raw };
         let mut m = BTreeMap::new();
-        for r in crate::parser::record::Record::read_all(&data).ok()? {
+        for r in crate::parser::record::Record::read_all(&data).map_err(|_| Unread::Undecodable)? {
             *m.entry(r.tag_id).or_default() += 1;
         }
-        Some(m)
+        Ok(m)
     }
 }
 
@@ -440,8 +485,17 @@ fn hwp_shrinks(orig: &[u8], out: &[u8]) -> Result<Compared, String> {
             }
             continue;
         }
-        let Some(before) = a.record_counts(&path, flags_a & 1 != 0) else { continue };
-        let Some(after) = b.record_counts(&path, flags_b & 1 != 0) else {
+        let before = match a.record_counts(&path, flags_a & 1 != 0) {
+            Ok(m) => m,
+            // 관대한 읽기는 저장본의 경로로 원본을 찾으므로 없을 수 있다(약한 대조 — sourceWeak 가 알린다)
+            Err(Unread::Missing) if lenient => continue,
+            // 10단계 R1: 원본의 레코드 스트림을 세지 못했다 — 말없이 넘기지 않고 그 스트림만 줄어든 것으로 센다
+            Err(_) => {
+                found.push(Shrink::new("unreadable", &path, SOURCE_SIDE, 1, 0));
+                continue;
+            }
+        };
+        let Ok(after) = b.record_counts(&path, flags_b & 1 != 0) else {
             found.push(Shrink::new("unreadable", &path, "", 1, 0));
             continue;
         };

@@ -244,6 +244,51 @@ fn source_check_ignores_rhwp_own_sidecars_and_still_reports_others() {
     let _ = cfb.read("/FileHeader");
 }
 
+// ── 10단계 R1: 원본의 한 조각을 읽지 못해도 나머지는 견준다 ────────────────────────────────
+
+/// zip 의 `name` 항목을 망가뜨린다 — `f(바이트, 로컬 머리 오프셋, 가운데 목록 머리 오프셋)`
+fn break_entry(mut bytes: Vec<u8>, name: &str, f: impl Fn(&mut [u8], usize, usize)) -> Vec<u8> {
+    let u16_at = |b: &[u8], at: usize| u16::from_le_bytes([b[at], b[at + 1]]) as usize;
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap()) as usize;
+    let eocd = bytes.windows(4).rposition(|w| w == [0x50, 0x4b, 5, 6]).expect("EOCD");
+    let (n, mut p) = (u16_at(&bytes, eocd + 10), u32_at(&bytes, eocd + 16));
+    for _ in 0..n {
+        let (nl, xl, cl) = (u16_at(&bytes, p + 28), u16_at(&bytes, p + 30), u16_at(&bytes, p + 32));
+        if &bytes[p + 46..p + 46 + nl] == name.as_bytes() {
+            let local = u32_at(&bytes, p + 42);
+            f(&mut bytes, local, p);
+            return bytes;
+        }
+        p += 46 + nl + xl + cl;
+    }
+    panic!("{name} 항목이 없다");
+}
+
+#[test]
+fn source_check_counts_an_unreadable_source_part_and_still_compares_the_rest() {
+    let two = variant(&[("Contents/extra.xml", UNKNOWN), ("Contents/other.xml", UNKNOWN)], |_, d| d);
+    // CRC 만 틀림(로컬 머리·가운데 목록) · 압축 방식만 99 — 검토 쪽 꼴. rhwp 는 이 조각을 읽지 않으므로 문서는 열린다
+    let crc = break_entry(two.clone(), "Contents/extra.xml", |b, local, central| {
+        for at in [local + 14, central + 16] {
+            b[at] ^= 0xff;
+        }
+    });
+    let method = break_entry(two, "Contents/extra.xml", |b, local, central| {
+        for at in [local + 8, central + 10] {
+            b[at..at + 2].copy_from_slice(&99u16.to_le_bytes());
+        }
+    });
+    for (what, bytes) in [("CRC", crc), ("압축 방식 99", method)] {
+        let v = check(&bytes);
+        assert_eq!(v["ok"], false, "{what}: {v}");
+        assert!(v.get("sourceSkipped").is_none() && v.get("sourceWeak").is_none(), "{what}: 원본 대조 전체를 버리지 않는다 {v}");
+        let detail = source_entry(&v).unwrap_or_else(|| panic!("{what}: source 잃음이 없다 {v}"))["detail"].as_str().unwrap().to_string();
+        assert!(detail.contains("원본의 Contents/extra.xml 를 읽지 못함"), "{what}: {detail}");
+        // 읽지 못한 조각은 그 하나로만 센다(없어진 조각으로 또 세지 않는다), 나머지 조각은 그대로 견준다
+        assert!(!detail.contains("조각 Contents/extra.xml") && detail.contains("조각 Contents/other.xml"), "{what}: {detail}");
+    }
+}
+
 // ── 9단계 P2: 저장할 때의 손실 보고 ─────────────────────────────────────────────────────
 
 #[test]

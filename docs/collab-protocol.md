@@ -540,6 +540,10 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
     **block 은 내용 손실(`source`·`export`·`ir`·`record`·`bindata`·`ole-clsid`·`cfb`·`package`)과 왕복 점검의 시간 초과·오류만 막는다** — 배치 경고
     (`layout`)만 있거나 배치 점검만 끝내지 못했으면(`layoutUnknown`) 방을 만들고 경고를 응답·`welcome` 에 싣는다(내용은 그대로이고
     모양만 달라진다).
+    **원본 대조의 빈틈도 막는다(10단계 R1, `COLLAB_ROUNDTRIP_SOURCE=require` 기본):** 잃음이 없어도 올린 원본과 견주지 못했거나
+    (`sourceSkipped` — 아래, `no-source` 밖) 일부만 견줬으면(`sourceWeak`) `422 {error: "roundtrip", reason: "roundtrip-uncompared",
+    roundtrip}` 이다. `COLLAB_ROUNDTRIP_SOURCE=optional` 이면 표시만 하고 만든다. 따로 받기로 한 원래 암호 문서
+    (`COLLAB_ALLOW_ENCRYPTED` — `encrypted`)는 막지 않는다(견줄 원본이 없다).
   - `off`: 점검하지 않는다. 점검 보조가 없는 서버도 점검하지 않고 `roundtrip` 을 싣지 않는다.
   - **원본 대조(9단계 P1):** 위 점검의 기준은 rhwp 가 한 번 저장한 것이라, rhwp 가 첫 저장에서 이미 버리는 것은 보이지 않는다.
     그래서 같은 점검 워커가 **올린 원본**과 그 문서의 첫 저장(같은 형식)도 구조 단위로 견준다(`collabRoundtripCheck(원본)`,
@@ -551,10 +555,12 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
     쓰는 문단이 있으면 detail 에 "개요 번호 사라짐"이 보인다. 안내 문구는 나눈다: `source` 는 "rhwp 로 저장하면 편집하지 않아도
     이 문서의 일부가 사라집니다(…)", 나머지 내용 손실은 지금처럼 "편집하면 사라질 수 있습니다". 9단계 P2 의 `export`(첫 저장에서
     rhwp 가 스스로 알린 잃음, 아래 `GET …/document`)도 같은 문장이다. 원본 대조는 XML 이 아닌 조각·스트림(그림 등)이 원본에는
-    내용이 있는데 저장본에서 비면 "…의 내용이 비었음"으로도 잡는다.
+    내용이 있는데 저장본에서 비면 "…의 내용이 비었음"으로도 잡는다. 원본의 한 조각·레코드 스트림을 읽지 못하면(zip 항목의 CRC
+    가 틀림·모르는 압축 방식, 스트림의 압축을 풀지 못하거나 레코드로 읽히지 않음) 원본 대조 전체를 버리지 않고 그 조각만 "원본의
+    … 를 읽지 못함"으로 세고 나머지를 견준다(10단계 R1 — block 이 막는다).
     - 견주지 못했으면 결과에 `sourceSkipped`: `"format"`(원본과 첫 저장의 형식이 다름 — HWP3·HWPML 은 HWP5 로 저장한다,
-      안내하지 않음) · `"encrypted"`(원래 암호 문서 — 기준점이 rhwp 가 풀어 낸 저장본이다) · `"unreadable"`(원본 zip·CFB 를
-      읽지 못함, `sourceReason`) · `"unsupported"`(원본 대조가 없는 빌드) · `"no-source"`(원본 바이트 없이 불렀음 — 아래). 원본
+      안내하지 않음) · `"encrypted"`(원래 암호 문서 — 기준점이 rhwp 가 풀어 낸 저장본이다) · `"unreadable"`(원본 zip 의 가운데
+      목록·CFB 자체를 읽지 못함, `sourceReason` — 한 조각만 못 읽으면 위처럼 그 조각을 센다) · `"unsupported"`(원본 대조가 없는 빌드) · `"no-source"`(원본 바이트 없이 불렀음 — 아래). 원본
       CFB 가 엄격한 읽기로 열리지 않아 rhwp 처럼 관대한 읽기로 견줬으면 `sourceWeak: "lenient-cfb"`(스트림 경로를 이름으로
       되찾는다).
     - **엔진을 직접 부를 때**(`doc.collabRoundtripCheck(원본)`, collab-core `roundtrip_check_with_source`)는 **올린 원본 바이트를

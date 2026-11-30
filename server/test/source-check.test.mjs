@@ -71,6 +71,34 @@ test('원본 대조: rhwp 가 첫 저장에서 버리는 조각은 source 잃음
   });
 });
 
+/** zip 의 name 항목을 망가뜨린다 — f(바이트, 로컬 머리 오프셋, 가운데 목록 머리 오프셋) */
+function breakEntry(buf, name, f) {
+  const b = Buffer.from(buf);
+  const eocd = b.lastIndexOf(Buffer.from([0x50, 0x4b, 5, 6]));
+  let p = b.readUInt32LE(eocd + 16);
+  for (let i = 0; i < b.readUInt16LE(eocd + 10); i += 1) {
+    const nl = b.readUInt16LE(p + 28);
+    if (b.subarray(p + 46, p + 46 + nl).toString('utf8') === name) { f(b, b.readUInt32LE(p + 42), p); return b; }
+    p += 46 + nl + b.readUInt16LE(p + 30) + b.readUInt16LE(p + 32);
+  }
+  throw new Error(`${name} 항목이 없다`);
+}
+
+test('10단계 R1: 원본의 한 조각을 읽지 못하면(CRC 틀림·모르는 압축 방식) 그 조각을 source 잃음으로 센다 — block 은 422, 원본 대조 전체를 버리지 않는다', { skip: !HAS_SOURCE && '원본 대조가 없는 빌드' }, async () => {
+  const crc = breakEntry(UNKNOWN_PART, 'Contents/extra.xml', (b, local, central) => { for (const at of [local + 14, central + 16]) b[at] ^= 0xff; });
+  const method = breakEntry(UNKNOWN_PART, 'Contents/extra.xml', (b, local, central) => { for (const at of [local + 8, central + 10]) b.writeUInt16LE(99, at); });
+  await withServer({ roundtripMode: 'block' }, async (server) => {
+    for (const [what, doc] of [['CRC', crc], ['압축 방식 99', method]]) {
+      const res = await post(server.port, doc);
+      const body = await res.json();
+      assert.equal(res.status, 422, `${what}: ${JSON.stringify(body)}`);
+      assert.equal(body.reason, 'roundtrip', what);
+      assert.equal(body.roundtrip.sourceSkipped, undefined, `${what}: 원본 대조 전체를 버리지 않는다`);
+      assert.match(body.roundtrip.lost[0].detail, /원본의 Contents\/extra\.xml 를 읽지 못함/, what);
+    }
+  });
+});
+
 test('원래 암호 문서는 원본과 견주지 않는다(sourceSkipped: encrypted — 기준점이 rhwp 가 풀어 낸 저장본)', { skip: !HAS_SOURCE && '원본 대조가 없는 빌드' }, async () => {
   await withServer({ allowEncrypted: true }, async (server) => {
     const res = await post(server.port, sample('HWP5-password-123456.hwpx'), { 'x-collab-document-password': '123456' });
@@ -78,6 +106,13 @@ test('원래 암호 문서는 원본과 견주지 않는다(sourceSkipped: encry
     const { room } = await res.json();
     await server.settle(room);
     assert.equal(server.rooms.get(room).roundtrip.sourceSkipped, 'encrypted', JSON.stringify(server.rooms.get(room).roundtrip));
+  });
+  // 10단계 R1: block 은 원본 대조의 빈틈을 막지만, 따로 받기로 한(COLLAB_ALLOW_ENCRYPTED) 원래 암호 문서는 막지 않는다
+  await withServer({ allowEncrypted: true, roundtripMode: 'block' }, async (server) => {
+    const res = await post(server.port, sample('HWP5-password-123456.hwpx'), { 'x-collab-document-password': '123456' });
+    const body = await res.json();
+    assert.equal(res.status, 201, JSON.stringify(body));
+    assert.equal(body.roundtrip.sourceSkipped, 'encrypted');
   });
 });
 

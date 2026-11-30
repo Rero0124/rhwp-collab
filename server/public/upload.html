@@ -125,8 +125,16 @@
     : rt.ok ? `rhwp 가 이 문서를 그대로 다룰 수 있습니다${layoutUnknownNote(rt)}${sourceNote(rt)}`
       : rt.ok === null ? `왕복 점검 못 함(${unknownReason(rt)}) — rhwp 가 이 문서의 모든 부분을 다룰 수 있는지 확인하지 못했습니다. 이 부분이 있는 쪽을 편집하면 사라질 수 있습니다`
         : `${warnText(rt)}${layoutUnknownNote(rt)}${sourceNote(rt)}`);
-  const roundtripBlockedText = (rt) => (rt?.ok === null ? `왕복 점검을 끝내지 못해(${unknownReason(rt)}) 방을 만들지 않았습니다`
-    : `rhwp 가 이 문서의 일부를 다루지 못해 방을 만들지 않았습니다${lostText(rt) ? `: ${lostText(rt)}` : ''}`);
+  // 10단계 R1: 잃음이 없는데 막혔으면 원본 대조를 못 했거나 일부만 한 것(roundtrip-uncompared) — format(HWP3)도 알린다
+  const BLOCKED_SOURCE_NOTE = { ...SOURCE_NOTE, format: 'HWP3 문서는 HWP5 로 저장해 올린 원본과 견주지 못함' };
+  const roundtripBlockedText = (rt) => {
+    if (rt?.ok === null) return `왕복 점검을 끝내지 못해(${unknownReason(rt)}) 방을 만들지 않았습니다`;
+    const skipped = rt?.sourceSkipped && rt.sourceSkipped !== 'no-source' ? rt.sourceSkipped : undefined;
+    const gap = skipped ?? rt?.sourceWeak;
+    const note = gap ? (BLOCKED_SOURCE_NOTE[gap] ?? gap) : '';
+    if (gap && !(rt?.lost ?? []).some((l) => l.kind !== 'layout')) return `원본 대조를 ${skipped ? '하지 못해' : '일부만 해'} 방을 만들지 않았습니다: ${note}`;
+    return `rhwp 가 이 문서의 일부를 다루지 못해 방을 만들지 않았습니다${lostText(rt) ? `: ${lostText(rt)}` : ''}${note ? ` (${note})` : ''}`;
+  };
   const LABELS = { edit: ['편집', '문서를 고칠 수 있습니다'], view: ['보기', '문서와 다른 사람 커서만 봅니다'], form: ['양식 입력', '누름틀과 양식 칸만 채웁니다'], comment: ['메모', '메모만 달 수 있습니다'] };
   const safeGet = (k) => { try { return sessionStorage.getItem(k); } catch { return null; } };
   // 문서 암호는 HTTP 요청 머리로 보낸다. 머리에는 한글 등을 그대로 실을 수 없어 늘 UTF-8 퍼센트 인코딩으로 보내고 그렇다고 알린다

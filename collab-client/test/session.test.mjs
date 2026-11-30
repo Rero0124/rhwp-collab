@@ -134,6 +134,11 @@ test('왕복 점검 문구(9단계 P1 원본 대조): source 는 "저장하면 �
     `${ROUNDTRIP_SOURCE_WARNING}(조각 Contents/extra.xml; ${exported.detail} — 2곳)`);
   assert.equal(roundtripBlockedText({ ok: false, lost: [exported], irDiff: 0 }), 'rhwp 가 이 문서의 일부를 다루지 못해 방을 만들지 않았습니다: 저장하면 빈 내용이 되는 부분 1개');
   assert.equal(roundtripText({ ok: false, lost: [source], irDiff: 0, sourceWeak: 'lenient-cfb' }), `${ROUNDTRIP_SOURCE_WARNING}(조각 Contents/extra.xml; Contents/header.xml 의 hh:trackChange 2→0 — 2곳) (올린 원본의 파일 구조가 망가져 일부만 견줌)`);
+  // 10단계 R1: 잃음 없이 막혔으면 원본 대조의 빈틈이 까닭이다(roundtrip-uncompared) — format(HWP3)도 알린다
+  assert.equal(roundtripBlockedText({ ok: true, lost: [], irDiff: 0, sourceSkipped: 'unreadable' }), '원본 대조를 하지 못해 방을 만들지 않았습니다: 올린 원본의 파일 구조를 읽지 못해 견주지 못함');
+  assert.equal(roundtripBlockedText({ ok: true, lost: [], irDiff: 0, sourceSkipped: 'format' }), '원본 대조를 하지 못해 방을 만들지 않았습니다: HWP3 문서는 HWP5 로 저장해 올린 원본과 견주지 못함');
+  assert.equal(roundtripBlockedText({ ok: true, lost: [], irDiff: 0, sourceWeak: 'lenient-cfb' }), '원본 대조를 일부만 해 방을 만들지 않았습니다: 올린 원본의 파일 구조가 망가져 일부만 견줌');
+  assert.equal(roundtripBlockedText({ ok: false, lost: [source], irDiff: 0, sourceWeak: 'lenient-cfb' }), 'rhwp 가 이 문서의 일부를 다루지 못해 방을 만들지 않았습니다: 저장하면 사라지는 부분 2개 (올린 원본의 파일 구조가 망가져 일부만 견줌)');
 });
 
 test('9단계 Q2: 서버가 남의 메모 편집을 거절(forbidden author)하면 그 까닭을 알린다(보기 전용 문구가 아니다)', () => {

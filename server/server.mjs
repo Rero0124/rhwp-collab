@@ -147,6 +147,22 @@ function layoutFields(l) {
   const pages = Array.isArray(l?.pages) && l.pages.length === 2 && l.pages.every(Number.isFinite) ? { pages: [l.pages[0], l.pages[1]] } : {};
   return { ...pages, ...(n(l?.maxDisp) !== undefined ? { maxDisp: l.maxDisp } : {}), ...(n(l?.worstPage) !== undefined ? { worstPage: l.worstPage } : {}) };
 }
+/**
+ * COLLAB_ROUNDTRIP=block 이 방을 만들지 않는 까닭(만들면 null): 점검을 끝내지 못함(`roundtrip-<reason>`), 배치(layout) 말고
+ * 잃음이 있음(`roundtrip`), 10단계 R1 — 올린 원본과 견주지 못했거나(sourceSkipped, 원본 없이 부른 no-source 밖) 일부만
+ * 견줌(sourceWeak)(`roundtrip-uncompared`). 원본 대조의 빈틈은 roundtripSource 가 optional 이거나, 따로 받기로 한 원래 암호
+ * 문서(allowEncrypted 일 때의 encrypted — 기준점이 rhwp 가 풀어 낸 저장본이라 견줄 원본이 없다)면 막지 않는다.
+ */
+export function roundtripBlockReason(rt, { roundtripSource = 'require', allowEncrypted = false } = {}) {
+  if (!rt) return null;
+  if (rt.ok === null) return `roundtrip-${rt.reason}`;
+  if ((rt.lost ?? []).some((l) => l.kind !== 'layout')) return 'roundtrip';
+  if (roundtripSource === 'optional') return null;
+  const skipped = rt.sourceSkipped;
+  if (skipped && skipped !== 'no-source' && !(skipped === 'encrypted' && allowEncrypted)) return 'roundtrip-uncompared';
+  if (rt.sourceWeak) return 'roundtrip-uncompared';
+  return null;
+}
 function summarizeRoundtrip(r) {
   const lost = Array.isArray(r?.lost) ? r.lost.slice(0, 32).map((l) => ({
     kind: String(l?.kind ?? '?'), count: Number.isFinite(l?.count) ? l.count : 1, ...(l?.detail ? { detail: String(l.detail).slice(0, 200) } : {}),
@@ -323,6 +339,12 @@ export function startServer({
    */
   roundtripLayout = process.env.COLLAB_ROUNDTRIP_LAYOUT || 'on',
   /**
+   * 10단계 R1: block 이 원본 대조의 빈틈도 막는가 — require(기본: 올린 원본과 견주지 못했거나(sourceSkipped — no-source 밖)
+   * 일부만 견줬으면(sourceWeak) 422 roundtrip-uncompared) | optional(표시만 하고 만든다). 따로 받기로 한 원래 암호 문서
+   * (COLLAB_ALLOW_ENCRYPTED)는 막지 않는다
+   */
+  roundtripSource = process.env.COLLAB_ROUNDTRIP_SOURCE || 'require',
+  /**
    * 8단계 E2: 정본의 범위 표시 확인 방식 — live(기본: 적용 전 쪽을 S 설치 전에 지금 정본에서 만든다, collabLoadStateHinted) |
    * reload(옛 길: 스냅샷 → 적재 → 스냅샷을 다시 설치해 내보냄). 문제가 보이면 reload 로 바로 되돌릴 수 있게 남긴다
    */
@@ -372,6 +394,7 @@ export function startServer({
   if (!['warn', 'block', 'off'].includes(roundtripMode)) throw new Error(`COLLAB_ROUNDTRIP 은 warn | block | off 중 하나다 (지금 ${roundtripMode})`);
   if (!(Number.isFinite(roundtripTimeoutMs) && roundtripTimeoutMs > 0)) throw new Error(`COLLAB_ROUNDTRIP_TIMEOUT_MS 는 양수(ms)다 (지금 ${roundtripTimeoutMs})`);
   if (!['on', 'off'].includes(roundtripLayout)) throw new Error(`COLLAB_ROUNDTRIP_LAYOUT 은 on | off 중 하나다 (지금 ${roundtripLayout})`);
+  if (!['require', 'optional'].includes(roundtripSource)) throw new Error(`COLLAB_ROUNDTRIP_SOURCE 는 require | optional 중 하나다 (지금 ${roundtripSource})`);
   if (!['live', 'reload'].includes(rangeCheck)) throw new Error(`COLLAB_RANGE_CHECK 는 live | reload 중 하나다 (지금 ${rangeCheck})`);
   if (!['require', 'optional'].includes(encryptedDownload)) throw new Error(`COLLAB_ENCRYPTED_DOWNLOAD 는 require | optional 중 하나다 (지금 ${encryptedDownload})`);
   if (allowDistribution) log('경고: COLLAB_ALLOW_DISTRIBUTION=1 — 배포용 문서로 방을 열면 복사·인쇄 제한이 풀린 일반 문서로 저장된다');
@@ -387,7 +410,7 @@ export function startServer({
   /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
   const strictScope = production || auth.strict === true;
   {
-    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode });
+    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode, roundtripSource });
     if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
     if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
     else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);
@@ -1534,10 +1557,12 @@ export function startServer({
     const roundtripLater = roundtripMode === 'warn' && await roundtripAvailable(room);
     if (roundtripMode === 'block' && await roundtripAvailable(room)) {
       room.roundtrip = await checkRoundtrip(name, packed, { encrypted: room.encryptedSource });
-      if (room.roundtrip && (room.roundtrip.ok === null || room.roundtrip.lost.some((l) => l.kind !== 'layout'))) {
+      const reason = roundtripBlockReason(room.roundtrip, { roundtripSource, allowEncrypted });
+      if (reason) {
         await room.canonical.terminate();
-        const reason = room.roundtrip.ok === null ? `roundtrip-${room.roundtrip.reason}` : 'roundtrip';
-        const why = room.roundtrip.ok === null ? `왕복 점검을 끝내지 못해(${room.roundtrip.reason})` : 'rhwp 가 이 문서의 일부를 다루지 못해';
+        const why = room.roundtrip.ok === null ? `왕복 점검을 끝내지 못해(${room.roundtrip.reason})`
+          : reason === 'roundtrip' ? 'rhwp 가 이 문서의 일부를 다루지 못해'
+            : `올린 원본과 ${room.roundtrip.sourceSkipped ? '견주지 못해' : '일부만 견줘'}(${room.roundtrip.sourceSkipped ?? room.roundtrip.sourceWeak} — COLLAB_ROUNDTRIP_SOURCE)`;
         throw new HttpError(422, 'roundtrip', `${why} 방을 만들지 않았다(COLLAB_ROUNDTRIP=block)`, { reason, roundtrip: room.roundtrip });
       }
     }

@@ -18,7 +18,8 @@
 //     url 확인 호출에 자기 증명(공유 비밀 머리·클라이언트 인증서) 없음, url 확인을 루프백이 아닌 http 로 부름(9단계 Q5), 저장소를 쓰는데
 //     보존 기한이 없음(COLLAB_RETENTION_DAYS — 9단계 P6, 방을 지우는 것은 바깥 시스템의 DELETE /rooms 에 맡긴다는 뜻),
 //     저장 알림 주소가 https 가 아님(COLLAB_WEBHOOK_URL — 9단계 Q1, 이 컴퓨터 안의 주소는 뺀다), 로그에 방 이름·sub·표시 이름을
-//     그대로 남김(COLLAB_LOG_IDS=plain — 9단계 Q8, 운영 꼴 기본은 hash), 모든 방 토큰으로 방에 들어감(COLLAB_WILDCARD_ROOM=any — 9단계 Q13)
+//     그대로 남김(COLLAB_LOG_IDS=plain — 9단계 Q8, 운영 꼴 기본은 hash), 모든 방 토큰으로 방에 들어감(COLLAB_WILDCARD_ROOM=any — 9단계 Q13),
+//     block 이 올린 원본과 견주지 못한 문서도 만듦(COLLAB_ROUNDTRIP_SOURCE=optional — 10단계 R1)
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isLoopback } from './auth.mjs';
@@ -40,6 +41,7 @@ export function pkgHasRoundtripCheck(pkg) {
  */
 export function checkProfile({
   profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, host,
+  roundtripSource = 'require',
   allowDistribution = false, encryptedDownload = 'require', stored = false, retentionDays = null, webhookUrl = null, logIdsMode = null, embedOrigins = [],
   contentLossMode = profile === 'production' ? 'block' : 'warn',
   hasRoundtripCheck = () => pkgHasRoundtripCheck(pkg),
@@ -66,6 +68,8 @@ export function checkProfile({
   // 9단계 Q1: 알림은 서명했지만 본문(방·seq·sha256)이 그대로 보인다 — 운영 꼴에서만 알린다
   const plainWebhook = (() => { try { const u = new URL(webhookUrl); return u.protocol === 'http:' && !isLoopback(u.hostname.replace(/^\[|\]$/g, '')); } catch { return false; } })();
   if (profile === 'production') {
+    // 10단계 R1: block 은 원본 대조의 빈틈(견주지 못함·일부만 견줌)도 막는다 — optional 은 표시만 하고 만든다
+    if (roundtripMode === 'block' && roundtripSource === 'optional') risky.push('block 이 올린 원본과 견주지 못한 문서도 만듦(COLLAB_ROUNDTRIP_SOURCE=optional)');
     if (plainWebhook) risky.push('저장 알림 주소가 https 가 아님(COLLAB_WEBHOOK_URL)');
     if (logIdsMode === 'plain') risky.push('로그에 방 이름·sub·표시 이름을 그대로 남김(COLLAB_LOG_IDS=plain)');
     if (noRetention) risky.push('보존 기한 없음(COLLAB_RETENTION_DAYS — 방 사본·편집 기록이 지울 때까지 남음)');

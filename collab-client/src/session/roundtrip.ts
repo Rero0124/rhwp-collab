@@ -112,9 +112,19 @@ export function roundtripText(rt: RoundtripResult): string {
   return `${sentences.join('. ')}${layoutUnknownNote(rt)}${sourceNote(rt)}`;
 }
 
-/** COLLAB_ROUNDTRIP=block 서버가 방을 만들지 않았을 때 */
+/** 막힌 까닭으로 알리는 원본 대조의 빈틈 — format(HWP3)도 알린다 */
+const BLOCKED_SOURCE_NOTE: Record<string, string> = { ...SOURCE_NOTE, format: 'HWP3 문서는 HWP5 로 저장해 올린 원본과 견주지 못함' };
+
+/**
+ * COLLAB_ROUNDTRIP=block 서버가 방을 만들지 않았을 때. 10단계 R1: 잃음이 없는데 막혔으면 원본 대조를 못 했거나 일부만 한
+ * 것이다(서버 reason roundtrip-uncompared, COLLAB_ROUNDTRIP_SOURCE=require) — 그 까닭을 알린다.
+ */
 export function roundtripBlockedText(rt: RoundtripResult | null | undefined): string {
   if (rt?.ok === null) return `왕복 점검을 끝내지 못해(${unknownReason(rt)}) 방을 만들지 않았습니다`;
   const lost = rt ? roundtripLostText(rt) : '';
-  return `rhwp 가 이 문서의 일부를 다루지 못해 방을 만들지 않았습니다${lost ? `: ${lost}` : ''}`;
+  const skipped = rt?.sourceSkipped && rt.sourceSkipped !== 'no-source' ? rt.sourceSkipped : undefined;
+  const gap = skipped ?? rt?.sourceWeak;
+  const note = gap ? (BLOCKED_SOURCE_NOTE[gap] ?? gap) : '';
+  if (gap && !(rt?.lost ?? []).some((l) => l.kind !== 'layout')) return `원본 대조를 ${skipped ? '하지 못해' : '일부만 해'} 방을 만들지 않았습니다: ${note}`;
+  return `rhwp 가 이 문서의 일부를 다루지 못해 방을 만들지 않았습니다${lost ? `: ${lost}` : ''}${note ? ` (${note})` : ''}`;
 }

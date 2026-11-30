@@ -97,7 +97,8 @@ node server/server.mjs
 - `url` 방식이면 연결 중 다시 묻기(`COLLAB_AUTH_RECHECK`)를 끌 수 없습니다.
 - 왕복 점검(`COLLAB_ROUNDTRIP`)과 잃음 보고(`COLLAB_CONTENT_LOSS`)의 기본이 `block` 입니다. 원본에서 빠지는 것이 있는 문서로는
   방을 만들지 않고, rhwp 가 저장하며 잃는 것이 있으면 저장본을 쓰지도 내주지도 않습니다. 그래서 정본이 켜져 있고 점검을 할 수
-  있는 빌드여야 합니다. `warn`·`off` 를 고르면 시작은 하되 경고 한 줄을 남깁니다.
+  있는 빌드여야 합니다. `warn`·`off` 를 고르면 시작은 하되 경고 한 줄을 남깁니다. `block` 은 올린 원본과 견주지 못했거나 일부만
+  견준 문서도 막습니다(`COLLAB_ROUNDTRIP_SOURCE`).
 - 권한(`scope`)도 역할(`roles`)도 없는 토큰은 들어오지 못합니다(개발 꼴에서는 편집 권한으로 봅니다).
 - 모든 방 토큰(`room` 이 `*`)은 방 만들기에만 받습니다(`COLLAB_WILDCARD_ROOM=create`). 방에 들어가거나 문서를 받을 토큰은
   방마다(`room` 에 방 이름) 만듭니다. `any` 로 켜면 시작은 하되 경고 한 줄을 남깁니다(`hs256` 만 — `url` 방식은 바깥 시스템이
@@ -230,9 +231,10 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 | `COLLAB_EMBED_ONLY` | 없음 | `1` 이면 부품 전용 모드: 편집기는 `COLLAB_EMBED_ORIGINS` 의 페이지 안(iframe)에서만 열리고, 업로드 페이지와 "공동편집 시작" 메뉴는 꺼집니다 |
 | `COLLAB_EMBED_ORIGINS` | 없음 | 편집기를 iframe 으로 넣을 수 있는 페이지 출처(쉼표로 구분, 예: `https://docs.example.com`). `self`(같은 출처만), `none`(어디에도 넣지 못함)도 됩니다. 주면 편집기·업로드 페이지에 `frame-ancestors` 로 실어 그 밖의 페이지가 넣는 것을 브라우저가 막습니다(부품 전용이 아니어도). 운영 꼴에서는 꼭 줍니다 |
 | `COLLAB_CSP` | 없음 | 편집기 HTML 의 전체 Content-Security-Policy. `recommended` 면 빌드한 편집기가 쓰는 것만 허용하는 정책(규약 §6), 그 밖의 값이면 그 문자열 그대로. `frame-ancestors` 는 `COLLAB_EMBED_ORIGINS` 로 덧붙이므로 직접 쓰지 않습니다. `recommended` 면 업로드 페이지에도 그 페이지만 허용하는 정책을 겁니다 |
-| `COLLAB_ROUNDTRIP` | 개발 꼴 `warn`, 운영 꼴 `block` | 파일로 방을 만들 때 rhwp 가 문서의 모든 부분을 다룰 수 있는지 점검합니다. 두 가지를 봅니다: 올린 원본과 rhwp 가 처음 저장한 것을 견줘 **rhwp 로 저장하면 편집하지 않아도 사라지는 것**(모르는 조각·변경 추적·이력·서명 등)과, 모든 부분을 rhwp 의 모델에서 다시 써서 **그 부분을 편집하면 사라질 수 있는 것**입니다. 안내도 둘을 나눠 보입니다. `warn` 은 방을 먼저 만들고 뒤에서 점검해 결과를 방에 알리고, `block` 은 점검이 끝날 때까지 기다려 통과하지 못한(또는 시간 안에 끝나지 않은) 문서로 방을 만들지 않고, `off` 는 점검하지 않습니다. `block` 은 내용 손실만 막고, 배치(`COLLAB_ROUNDTRIP_LAYOUT`) 경고는 경고로만 알립니다 |
+| `COLLAB_ROUNDTRIP` | 개발 꼴 `warn`, 운영 꼴 `block` | 파일로 방을 만들 때 rhwp 가 문서의 모든 부분을 다룰 수 있는지 점검합니다. 두 가지를 봅니다: 올린 원본과 rhwp 가 처음 저장한 것을 견줘 **rhwp 로 저장하면 편집하지 않아도 사라지는 것**(모르는 조각·변경 추적·이력·서명 등)과, 모든 부분을 rhwp 의 모델에서 다시 써서 **그 부분을 편집하면 사라질 수 있는 것**입니다. 안내도 둘을 나눠 보입니다. `warn` 은 방을 먼저 만들고 뒤에서 점검해 결과를 방에 알리고, `block` 은 점검이 끝날 때까지 기다려 통과하지 못한(또는 시간 안에 끝나지 않은) 문서로 방을 만들지 않고, `off` 는 점검하지 않습니다. `block` 은 내용 손실만 막고, 배치(`COLLAB_ROUNDTRIP_LAYOUT`) 경고는 경고로만 알립니다. 올린 원본의 한 조각을 읽지 못하면(파일이 일부 망가짐) 그 조각을 "저장하면 사라지는 부분"으로 셉니다 |
 | `COLLAB_ROUNDTRIP_TIMEOUT_MS` | `15000` | 왕복 점검 시간 상한(ms). 점검은 따로 둔 작업자에서 돌고, 넘으면 "점검 못 함(시간 초과)"으로 둡니다 |
 | `COLLAB_ROUNDTRIP_LAYOUT` | `on` | 왕복 점검 다음에 배치(쪽 수·문단·개체 위치)도 같은지 봅니다. 같은 시간 상한 안에서 돌고, 시간이 모자라면 배치만 "점검 못 함"으로 둡니다. `off` 는 배치를 보지 않습니다 |
+| `COLLAB_ROUNDTRIP_SOURCE` | `require` | `COLLAB_ROUNDTRIP=block` 일 때 올린 원본과 견주지 못했거나(파일 구조를 읽지 못함 등) 일부만 견준 문서로도 방을 만들지 않습니다. `optional` 은 안내만 하고 만듭니다(운영 꼴에서는 받아들인 위험으로 경고). 따로 받기로 한 원래 암호 문서(`COLLAB_ALLOW_ENCRYPTED`)는 견줄 원본이 없어 막지 않습니다 |
 | `COLLAB_RANGE_CHECK` | `live` | 되돌리기 등이 보낸 "이 범위만 바꿈" 표시를 서버가 확인하는 방식. `live` 는 결과를 읽기 전에 지금 문서에서 비교 기준을 만들어 큰 문서에서 빠르고, `reload` 는 예전 방식(기준을 다시 읽어 만듦)입니다. 판정은 같습니다. 문제가 보일 때 `reload` 로 되돌리세요 |
 | `COLLAB_LOG_IDS` | 개발 `plain`, 운영 `hash` | 서버 로그에 방 이름·사용자 식별자(sub)·표시 이름을 어떻게 남길지. `hash` 는 같은 값이 같은 짧은 해시가 되어 운영자가 이어 볼 수 있고, `off` 는 남기지 않습니다. 문서 내용과 토큰은 어느 설정에서도 남기지 않습니다(규약 §6) |
 | `COLLAB_LOG_SALT` | 없음 | `hash` 의 열쇠(16바이트 이상, `COLLAB_LOG_SALT_FILE` 로 파일에서도). 주면 서버를 다시 띄워도 해시가 같습니다. 찾을 값의 해시는 `COLLAB_LOG_SALT=… node server/log-ids.mjs sub <값>` |

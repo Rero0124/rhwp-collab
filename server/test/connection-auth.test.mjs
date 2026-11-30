@@ -284,7 +284,7 @@ test('POST /admin/disconnect: 관리 키만(없음 401 missing, 틀림·사용�
   for (const x of [a, b, c]) await x.until('welcome');
   res = await post({ room: room1 });
   assert.equal(res.status, 200);
-  assert.deepEqual(await res.json(), { disconnected: 2 });
+  assert.deepEqual(await res.json(), { disconnected: 2, revoked: null }, '방만 주면 사람을 거두지 않는다(10단계 R4)');
   for (const x of [a, b]) {
     assert.deepEqual(await x.until('unauthorized'), { type: 'unauthorized', reason: 'revoked' });
     assert.equal(await x.closed, 4401);
@@ -296,12 +296,15 @@ test('POST /admin/disconnect: 관리 키만(없음 401 missing, 틀림·사용�
   await a2.until('welcome');
   await d.until('welcome');
   res = await post({ sub: 'a' });
-  assert.deepEqual(await res.json(), { disconnected: 2 });
+  const bySub = await res.json();
+  assert.equal(bySub.disconnected, 2);
+  assert.equal(bySub.revoked?.sub, 'a', 'sub 를 주면 끊은 토큰의 exp + 허용 오차까지 거둔다(10단계 R4 — revoke.test.mjs)');
+  assert.equal(typeof bySub.revoked?.until, 'number');
   for (const x of [a2, c]) assert.deepEqual(await x.until('unauthorized'), { type: 'unauthorized', reason: 'revoked' });
   assert.ok(d.open());
   // 방과 sub 를 함께 주면 둘 다 맞는 것만
   res = await post({ room: room2, sub: 'd' });
-  assert.deepEqual(await res.json(), { disconnected: 0 });
+  assert.deepEqual(await res.json(), { disconnected: 0, revoked: null }, '끊은 연결도 until 도 없으면 거두지 않는다');
   await d.close();
 });
 

@@ -105,6 +105,11 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 닿지 못하거나, 시간 제한(`COLLAB_AUTH_URL_TIMEOUT_MS`, 기본 5000ms, 100~60000) 안에 답하지 않거나, 5xx 를 주거나, 답이 형식에
 맞지 않으면 `unavailable` 이다.
 
+**넘겨주기는 따르지 않는다(10단계 R7).** 확인 호출은 3xx 넘겨주기를 따르지 않고 `unavailable` 로 본다(웹훅과 같다) — 따르면
+토큰과 자기 증명 머리가 넘겨준 주소로 가고, 그 주소의 답으로 통과할 수 있다. 넘겨주기를 따르지 않는 호출(mTLS·CA 를 쓰는 호출,
+끼운 fetch)도 3xx 답의 본문은 보지 않는다. 통과(`ok: true`)는 2xx 답에서만 받는다. 거절(`ok: false`)은 상태 코드와 상관없이 답의
+`reason` 으로 본다. 인증 서버 주소를 옮겼으면 `COLLAB_AUTH_URL` 을 새 주소로 바꾼다.
+
 **이 서버의 자기 증명(9단계 Q5).** 인증 서버가 호출하는 쪽이 이 공동편집 서버인지 가릴 수 있게 둘 중 하나 또는 둘 다를 준다.
 
 - 공유 비밀 머리: `COLLAB_AUTH_URL_SECRET`(또는 `_FILE`, 32바이트 이상, 관리 키와 다름)을 호출마다 싣는다. 머리는
@@ -135,7 +140,7 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 - 토큰의 `exp` 가 지나면 `expired`. 끊는 시각은 확인이 통과하는 마지막 시각과 같다(`hs256` 은 `exp` + 시계 오차 30초, url
   확인은 답의 `exp`).
 - url 확인을 다시 물어(§2.3) 거절이면 그 `reason`, 방에 들어갈 권한이 없어졌으면 `scope`, 권한·`sub`·이름이 바뀌었으면 `changed`.
-- 바깥 시스템이 관리 API 로 끊으면 `revoked`(§5).
+- 바깥 시스템이 관리 API 로 끊으면 `revoked`(§5). 그 사람(`sub`)을 끊었으면 그 토큰이 통과하는 마지막 시각까지 다시 붙는 `hello` 도 `revoked`(10단계 R4).
 
 | `reason` | 뜻 | 클라이언트 |
 |---|---|---|
@@ -146,7 +151,7 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 | `scope` | 방에 들어갈 권한(view·form·comment·edit)이 없다 | 포기, 안내 |
 | `no-room` | 없는 방이다. 인증을 켜면 방은 서버가 만든다(§5). 9단계 P6: 방을 지울 때 열린 연결도 이것으로 끊는다 | 포기, 안내 |
 | `unavailable` | 바깥 인증 서버에 닿지 못했다 | 연결 끊김과 같이 백오프로 다시 붙는다 |
-| `revoked` | 바깥 시스템이 관리 API 로 이 연결을 끊었다(권한 회수·계정 막기 등) | 포기, 안내 |
+| `revoked` | 바깥 시스템이 관리 API 로 이 연결을 끊었다(권한 회수·계정 막기 등). 끊은 사람이 그 시각 전에 다시 들어오려 해도 같다(§5) | 포기, 안내 |
 | `changed` | 연결 중 다시 물은 확인 결과의 권한·`sub`·이름이 바뀌었다 | 지금 토큰(`getToken({reason: "reconnect"})`)으로 곧바로 다시 붙는다 — 새 권한으로 들어온다 |
 
 토큰을 확인한 뒤에 방이 있는지 본다(토큰 없이 방 이름을 떠보지 못하게). 포기할 때는 보내지 못한 편집이 있으면 그
@@ -503,6 +508,11 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   본다. 거절(401·403, 그 밖에 본문 없이 정할 수 있는 501·503)하면 `Connection: close` 로 답하고, 오고 있는 본문은 잠깐만
   읽어 버리다가(2초·1MiB 까지) 연결을 끊는다.
 - 본문: HWP 또는 HWPX 파일 바이트 그대로.
+- **원본 대조는 올린 바이트에 대해 한다(10단계 R9).** 편집기가 rhwp 로 다시 쓴 바이트를 올리면 원본에만 있던 것은 견줄 수 없다.
+  편집기의 "공동편집 시작"은 연 원본 파일을 그대로 올리고(연 뒤 고치지 않았을 때 — 업로드와 같은 길), 연 뒤 고친 문서만 다시 쓴
+  바이트를 `X-Collab-Start: editor` 와 함께 올린다. 서버 설정 `COLLAB_EDITOR_START=off`(운영 꼴 기본)면 그 표시가 붙은 요청은
+  `422 {error: "editor-start", reason: "editor-start"}`(토큰을 확인한 뒤, 본문을 읽기 전). 표시는 정직한 클라이언트의 표시일
+  뿐이다 — 일부러 다시 쓴 파일을 표시 없이 올리는 것(rhwp 로 따로 저장해 올리는 것과 같다)은 막지 않는다.
 - 서버는 정본으로 열어 검사한 뒤 새 방을 만든다. 올린 바이트가 그 방의 처음 기준점(0세대 base)이다. 방 이름은 서버가
   정한다(128비트 무작위, base64url 22자).
 - `201 {room, invite?, inviteExpiresAt?}`. 서버가 토큰을 만들 수 있으면(`hs256`) `invite` 에 그 방 전용 초대 토큰을 권한마다
@@ -639,11 +649,24 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   않으면 관리 API 는 받지 않는다(401). 사용자 토큰으로는 부를 수 없다. 서버는 **본문을 읽기 전에** 관리 키를 보고, 거절하면
   `POST /rooms` 와 같이 본문을 읽지 않고 닫는다. 같은 출처가 아닌 브라우저 요청은 Origin 허용 목록을 따른다.
   관리 키는 서버끼리만 쓴다 — 브라우저·클라이언트에 주지 않는다. 이 꼴(관리 키, `/admin/…`)은 다른 관리 API 도 같다.
-- 본문: JSON `{room?, sub?}` — 하나 이상(비지 않은 문자열). `room` 이면 그 방의 연결, `sub` 이면 그 사용자의 모든 방의 연결,
-  둘 다면 둘 다 맞는 연결. `sub` 는 확인 결과의 `sub` 다(초대 토큰처럼 서버가 연결마다 꼬리를 붙인 `invite~…` 도 `invite` 로 맞는다).
-- `200 {disconnected: 끊은 연결 수}`. 끊긴 연결은 `unauthorized {reason: "revoked"}` 를 받고 4401 로 닫힌다(§2.4).
-- 실패: 401(관리 키 없음 `missing`·틀림 `invalid`), 400(본문이 JSON 이 아니거나 `room`·`sub` 가 없음), 405(POST 가 아님).
-- 서버를 직접 띄우는 바깥 시스템은 `startServer(…).disconnect({room?, sub?}, reason = "revoked")` 로 같은 일을 한다.
+- 본문: JSON `{room?, sub?, until?}` — `room`·`sub` 하나 이상(비지 않은 문자열). `room` 이면 그 방의 연결, `sub` 이면 그 사용자의
+  모든 방의 연결, 둘 다면 둘 다 맞는 연결. `sub` 는 확인 결과의 `sub` 다(초대 토큰처럼 서버가 연결마다 꼬리를 붙인 `invite~…` 도
+  `invite` 로 맞는다).
+- **다시 들어오기 막기(10단계 R4):** `sub` 를 주면 그 사람을 거둔다. 그 시각까지 그 `sub` 는 `hello`(§2.4 `unauthorized revoked`)와
+  HTTP 확인(`403 {error: "unauthorized", reason: "revoked"}` — 문서 받기, 방 만들기 등)에서 거절된다. 같은 토큰도, 같은 `sub` 로
+  새로 발급한 토큰도 같다. `room` 을 함께 주면 그 방에서만 거둔다.
+  - 그 시각: 끊은 연결의 토큰 `exp` + 확인 방식의 허용 오차(`hs256` 30초, url 확인 0) 가운데 가장 늦은 것 — 끊은 토큰이 서버를
+    통과할 수 있는 마지막 시각이다. `until`(초, NumericDate)을 주면 그것과 견줘 늦은 쪽. 끊은 연결이 없고 `until` 도 없으면
+    언제까지 막을지 몰라 거두지 않는다. `room` 만 주면 연결만 끊고 사람은 거두지 않는다(방을 비우는 일).
+  - **한계:** 이 목록은 서버 메모리에만 있다. 서버를 다시 띄우면 비므로, 그 뒤로는 거둔 사람도 아직 만료되지 않은 토큰으로 다시
+    들어올 수 있다. 서버가 토큰을 만드는 `hs256` 은 토큰을 따로 거둘 길이 없으니 수명을 짧게(토큰 수명이 거두지 못하는 가장 긴
+    시간이다) 발급하고, 거둔 사람에게 새 토큰을 주지 않는다. url 확인은 바깥 시스템이 매번(연결 중에도 `COLLAB_AUTH_RECHECK`
+    마다) 판단하므로 바깥 시스템에서 거두면 된다.
+- `200 {disconnected: 끊은 연결 수, revoked: {sub, room?, until} | null}`. 끊긴 연결은 `unauthorized {reason: "revoked"}` 를 받고
+  4401 로 닫힌다(§2.4).
+- 실패: 401(관리 키 없음 `missing`·틀림 `invalid`), 400(본문이 JSON 이 아니거나 `room`·`sub` 가 없음, `until` 이 지금보다 뒤의 숫자가
+  아니거나 `sub` 없이 옴), 405(POST 가 아님).
+- 서버를 직접 띄우는 바깥 시스템은 `startServer(…).disconnect({room?, sub?, until?}, reason = "revoked")` 로 같은 일을 한다(같은 규칙으로 거두고, 끊은 연결 수를 돌려준다).
 
 ### `POST /admin/drain` — 판 올리기 준비(비우기) (9단계 Q7, 서버끼리)
 
@@ -656,6 +679,22 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   있으면 저장본을 쓴다) → 새 판으로 띄움. 새 판의 서버는 저장소의 방을 새 엔진의 새 세대로 연다(저장본이 마지막 seq 를 덮으면
   그것을, 아니면 기록을 새 엔진으로 재생해 새 기준점으로 — 3단계 S3-3). 서버에 확정된 편집은 남고, 확정되지 않은 편집은 그
   편집기 화면에만 남는다.
+
+### `GET /admin/rooms` — 방 목록 (10단계 R12, 서버끼리)
+
+- 저장 알림(아래)을 놓쳤을 때 맞춰 보는 길이다. 알림은 몇 번 다시 보낸 뒤 로그만 남기므로, 바깥 시스템이 멈춰 있던 동안의 알림은
+  오지 않는다. 다시 떴을 때나 주기적으로 이 목록을 보고, 받아 둔 seq 보다 `savedSeq` 가 크면 `GET /rooms/{room}/document` 로 받는다.
+- 인증: 관리 키만(`POST /admin/disconnect` 와 같다). 본문 없음. 같은 출처가 아닌 브라우저 요청은 Origin 허용 목록을 따른다.
+- `200 {rooms: [{room, loaded, seq, generation, savedSeq, docLoss?, participants?}]}`(방 이름 차례).
+  - `loaded`: 메모리에 있는 방(`true` — `participants` 는 들어와 있는 연결 수)인지, 저장소(`COLLAB_DATA_DIR`)에만 있는 방(`false`)인지.
+    목록을 본다고 방을 메모리로 올리지 않는다.
+  - `seq`: 그 방의 마지막 편집 seq. 저장소에만 있는 방은 편집 기록의 마지막 줄(쓰다 만 줄은 건너뜀).
+  - `savedSeq`: 받아 갈 수 있는 사용자 저장본의 seq(`GET …/document` 가 그 seq 에서 그 바이트를 준다 — 저장 알림의 `seq` 와 같은 뜻).
+    저장소가 없는 서버는 그 방에서 마지막으로 내보낸 판. 아직 없으면 `null`. `seq` 보다 작으면 그 뒤 편집이 있고 새 저장(과 알림)이
+    따른다.
+  - `docLoss`: 마지막 저장의 잃음 보고 `{seq, count}`(9단계 P2). `COLLAB_CONTENT_LOSS=block` 이라 그 판의 저장본을 쓰지 않았으면
+    `docLoss.seq` 가 `savedSeq` 보다 크다.
+- 실패: 401(관리 키 없음 `missing`·틀림 `invalid`), 403(Origin), 405(GET 이 아님).
 
 ### `DELETE /rooms/{room}` — 방 지우기 (9단계 P6, 서버끼리)
 
@@ -693,6 +732,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
     있을 때만이다.
 - **서명:** 머리 `X-Collab-Timestamp: <유닉스 초>`, `X-Collab-Signature: sha256=<hex HMAC-SHA256(웹훅 비밀, "<timestamp>.<본문>")>`,
   `X-Collab-Delivery: <id>`. 받는 쪽은 같은 계산으로 시간이 드러나지 않게 견주고, timestamp 가 오래된(예: 5분) 알림은 버린다.
+- **놓친 알림:** 다시 보내기까지 실패한 알림은 오지 않는다. 바깥 시스템은 `GET /admin/rooms`(§5, 10단계 R12)의 `savedSeq` 를 받아 둔
+  seq 와 견줘 맞춘다.
 - **보내기:** 2xx 면 끝. 아니면(3xx 는 따라가지 않는다, 시간 초과 5초·연결 실패 포함) 1초·5초·25초 뒤 같은 `id` 로 다시 보낸다
   (서명은 그때 시각으로). 그래도 안 되면 로그만 남긴다. 보내기는 방의 처리 사슬 밖에서 돌아 편집·저장은 알림을 기다리지 않는다.
   서버를 닫을 때는 다시 보내기를 멈추고 보내는 중인 것만 기다린다.
@@ -708,8 +749,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 ### 그 밖
 
 - `GET /upload`: 업로드 페이지(`#token=<create 토큰>` 으로 연다). 방을 만들고 권한별 링크를 보여 준다.
-- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed, draining?}`(`draining: true` 는 판 올리기 준비 중 — 9단계 Q7). `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
-  암호 문서를 받는지(`COLLAB_ALLOW_ENCRYPTED`), `distributionAllowed` 는 배포용 문서를 받는지(`COLLAB_ALLOW_DISTRIBUTION`, 9단계). 인증 없이 누구나 볼 수 있으므로 비밀이 아닌 설정만 싣는다. 편집기는 이것으로
+- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed, editorStart, draining?}`(`draining: true` 는 판 올리기 준비 중 — 9단계 Q7). `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
+  암호 문서를 받는지(`COLLAB_ALLOW_ENCRYPTED`), `distributionAllowed` 는 배포용 문서를 받는지(`COLLAB_ALLOW_DISTRIBUTION`, 9단계), `editorStart` 는 편집기에서 고친 문서로 방을 만들 수 있는지(`on`·`off` — `COLLAB_EDITOR_START`, 10단계 R9). 인증 없이 누구나 볼 수 있으므로 비밀이 아닌 설정만 싣는다. 편집기는 이것으로
   "공동편집 시작" 메뉴를 보일지, 토큰이 필요한지 정한다.
 - 그 밖의 `GET`: `COLLAB_STATIC_DIR` 의 정적 파일(빌드한 편집기). 같은 출처로 띄우면 편집기 주소는
   `https://호스트/?collab#token=…&room=…` 이다(값이 빈 `collab` = 같은 출처 `wss://호스트/` — 서버가 웹소켓 경로를 정했으면
@@ -753,7 +794,8 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
 - **운영 꼴(9단계 P4, `COLLAB_PROFILE=production`):** 닫힌 쪽이 기본이다. 인증이 꺼졌거나(없음·`none`), 출처 목록
   (`COLLAB_ALLOWED_ORIGINS`)이 없거나, url 확인인데 다시 묻기(`COLLAB_AUTH_RECHECK`)를 껐거나, `COLLAB_ROUNDTRIP=block` 인데
   정본이 꺼졌거나 빌드에 점검 보조가 없으면 서버가 시작하지 않는다(까닭을 모아 알린다). 왕복 점검(`COLLAB_ROUNDTRIP`)과 잃음
-  보고(`COLLAB_CONTENT_LOSS`)의 기본은 `block` 이다(10단계 R6 — `warn`·`off` 를 고르면 받아들인 위험 경고). 권한(`scope`)도 역할(`roles`)도 없는
+  보고(`COLLAB_CONTENT_LOSS`)의 기본은 `block` 이다(10단계 R6 — `warn`·`off` 를 고르면 받아들인 위험 경고). 편집기에서 고친
+  문서로 방을 시작하지 않는다(`COLLAB_EDITOR_START=off`, 10단계 R9 — §5 `POST /rooms`, `on` 을 고르면 받아들인 위험 경고). 권한(`scope`)도 역할(`roles`)도 없는
   토큰·확인 답은 아무 권한도 없다(§2.2). 모든 방 토큰(`room: "*"`)은 방 만들기에만 받는다(`COLLAB_WILDCARD_ROOM=create`, §2.2 —
 `any` 로 켜면 받아들인 위험 경고). 초대 토큰은 기본으로 만들지 않는다(`COLLAB_INVITES=on` 으로 켠다). 서버를 직접
   띄우며 확인 방식을 넘기면 `hs256Auth`·`urlAuth` 를 `{strict: true}` 로 만든다(아니면 시작하지 않는다). 암호 문서·배포용 문서

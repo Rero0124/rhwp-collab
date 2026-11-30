@@ -116,6 +116,9 @@ const MAX_DOCUMENT_PASSWORD = 256;
  * (옛 클라이언트, '%' 가 든 ASCII 암호와 헷갈리지 않게). 없거나 빈 값이면 null. 잘못된 인코딩·모르는 인코딩 이름·너무 긴
  * 암호는 400 bad-password. 암호는 저장하지도 기록하지도 않는다.
  */
+/** 10단계 R9: 편집기의 "공동편집 시작"이 다시 쓴 바이트를 올린다는 표시(`X-Collab-Start: editor`) */
+const fromEditor = (req) => String(req.headers['x-collab-start'] ?? '').trim().toLowerCase() === 'editor';
+
 function documentPassword(req) {
   const raw = req.headers['x-collab-document-password'];
   if (typeof raw !== 'string' || raw === '') return null;
@@ -311,6 +314,13 @@ export function startServer({
   inviteTtlSec = parseDuration(process.env.COLLAB_INVITE_TTL, 86_400),
   // 9단계 P4: POST /rooms 가 초대 토큰을 만들지 — on | off. 운영 꼴의 기본은 off(토큰은 바깥 시스템이 발급)
   invites = process.env.COLLAB_INVITES || (profile === 'production' ? 'off' : 'on'),
+  /**
+   * 10단계 R9: 편집기에서 공동편집을 시작할지 — on(개발 꼴 기본) | off(운영 꼴 기본). 편집기가 올리는 것은 rhwp 가 이미 다시 쓴
+   * 바이트라 원본에만 있던 것을 견줄 수 없다. off 면 그 표시(`X-Collab-Start: editor`)가 붙은 POST /rooms 는 422 editor-start,
+   * 인증을 끈 서버의 hello 도 없는 방에는 no-room(인증을 켠 서버처럼 방은 POST /rooms 로만 생긴다). 편집기의 "공동편집 시작"이
+   * 연 원본 바이트를 그대로 올리는 것은 업로드와 같아 받는다
+   */
+  editorStart = process.env.COLLAB_EDITOR_START || (profile === 'production' ? 'off' : 'on'),
   // 5단계 D5: 암호 문서를 받을지. 기본은 막는다(POST /rooms 400 encrypted, 플러그인은 base 를 올리지 않음)
   allowEncrypted = process.env.COLLAB_ALLOW_ENCRYPTED === '1',
   // 9단계 P1: 배포용(복사·인쇄 제한) HWP 를 받을지. 기본은 막는다(POST /rooms 422 distribution) — rhwp 는 저장할 때 이 보호를
@@ -408,11 +418,12 @@ export function startServer({
   // 9단계 P4: 운영 꼴은 빠진 설정이 있으면 시작하지 않고, 개발 꼴은 열린 설정을 한 줄로 알린다(server/profile.mjs)
   if (!PROFILES.includes(profile)) throw new Error(`COLLAB_PROFILE 은 ${PROFILES.join(' | ')} 중 하나다 (지금 ${profile})`);
   if (!['on', 'off'].includes(invites)) throw new Error(`COLLAB_INVITES 는 on | off 중 하나다 (지금 ${invites})`);
+  if (!['on', 'off'].includes(editorStart)) throw new Error(`COLLAB_EDITOR_START 는 on | off 중 하나다 (지금 ${editorStart})`);
   const production = profile === 'production';
   /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
   const strictScope = production || auth.strict === true;
   {
-    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode, roundtripSource });
+    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode, roundtripSource, editorStart });
     if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
     if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
     else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);
@@ -585,7 +596,7 @@ export function startServer({
 
   /** hello 를 통과한 연결의 인증 타이머를 건다. user = authorizeHello 의 답 */
   const armConnectionAuth = (ws, token, user) => {
-    ws.auth = { token, sub: user.authSub ?? null, name: user.authName ?? null, scope: scopeKey(user.scope), expTimer: null, recheckTimer: null };
+    ws.auth = { token, sub: user.authSub ?? null, name: user.authName ?? null, scope: scopeKey(user.scope), exp: typeof user.exp === 'number' ? user.exp : null, expTimer: null, recheckTimer: null };
     scheduleExpiry(ws, user.exp);
     if (auth.recheck && authRecheckSec > 0) scheduleRecheck(ws);
   };
@@ -593,6 +604,7 @@ export function startServer({
   const scheduleExpiry = (ws, exp) => {
     clearTimeout(ws.auth.expTimer);
     ws.auth.expTimer = null;
+    ws.auth.exp = typeof exp === 'number' ? exp : null;
     if (typeof exp !== 'number') return;
     const wait = (exp + (auth.tolerance ?? 0)) * 1000 - Date.now();
     ws.auth.expTimer = wait > MAX_TIMER_MS
@@ -633,16 +645,48 @@ export function startServer({
     scheduleRecheck(ws);
   };
 
-  /** 방·sub 가 맞는 연결을 모두 끝낸다(관리 API, 방 지우기) → 끊은 수. 둘 다 null 이면 모든 연결. */
-  const disconnectWhere = ({ room = null, sub = null } = {}, reason = 'revoked') => {
+  /**
+   * 방·sub 가 맞는 연결을 모두 끝낸다(관리 API, 방 지우기) → 끊은 수. 둘 다 null 이면 모든 연결. onEach 는 끊은 연결마다
+   * (R4: 끊은 토큰의 exp 를 모은다).
+   */
+  const disconnectWhere = ({ room = null, sub = null } = {}, reason = 'revoked', onEach = null) => {
     let n = 0;
     for (const ws of wss.clients) {
       if (!ws.meta || ws.ended) continue;
       if (room !== null && ws.meta.room !== room) continue;
       if (sub !== null && ws.meta.sub !== sub && ws.auth?.sub !== sub) continue;
-      if (endConnection(ws, reason, '관리 요청으로 끊음')) n += 1;
+      const exp = ws.auth?.exp ?? null;
+      if (endConnection(ws, reason, '관리 요청으로 끊음')) { n += 1; onEach?.({ exp }); }
     }
     return n;
+  };
+
+  /**
+   * 10단계 R4: 관리 API 로 끊은 사람(sub)을 그 토큰이 통과하는 마지막 시각(exp + 확인 방식의 허용 오차)까지 hello·HTTP 확인에서
+   * revoked 로 거절한다 — 그러지 않으면 끊긴 사람이 아직 유효한 같은 토큰으로 곧바로 다시 들어온다(서버가 토큰을 만드는
+   * hs256 은 따로 거둘 길이 없다). 메모리 목록이라 서버를 다시 띄우면 빈다(토큰 수명을 짧게 두면 받아들일 만하다).
+   * 열쇠 = (방 또는 '*', sub) → 그 시각(초). 지난 것은 볼 때마다 지운다.
+   */
+  const revoked = new Map();
+  const revokeKey = (room, sub) => `${room ?? '*'}\u0000${sub}`;
+  const pruneRevoked = (nowSec = Date.now() / 1000) => { for (const [k, until] of revoked) if (until <= nowSec) revoked.delete(k); };
+  const revokeSub = (room, sub, until) => {
+    const k = revokeKey(room, sub);
+    revoked.set(k, Math.max(revoked.get(k) ?? 0, until));
+    pruneRevoked();
+  };
+  /** sub 가 이 방(또는 모든 방)에서 거두어졌는가 → 거둔 시각까지면 그 시각(초), 아니면 null */
+  const revokedUntil = (room, sub) => {
+    if (!sub || revoked.size === 0) return null;
+    pruneRevoked();
+    const a = revoked.get(revokeKey(null, sub)) ?? 0;
+    const b = room ? (revoked.get(revokeKey(room, sub)) ?? 0) : 0;
+    const until = Math.max(a, b);
+    return until > 0 ? until : null;
+  };
+  const checkRevoked = (room, sub) => {
+    const until = revokedUntil(room, sub);
+    if (until !== null) throw new AuthError('revoked', `관리 요청으로 거둔 권한이다(${new Date(until * 1000).toISOString()} 까지)`);
   };
 
   /**
@@ -673,6 +717,35 @@ export function startServer({
     if (draining !== was) log(`판 올리기 준비 ${draining ? '켬(새 입장·새 방을 막음)' : '끔'} — 방 ${out.rooms}, 참여자 ${out.participants}`);
     return out;
   };
+  /**
+   * 10단계 R12: GET /admin/rooms(관리 키만) — 저장 알림을 놓쳤을 때 맞춰 볼 방 목록. 메모리의 방과 저장소에만 있는 방.
+   * → {rooms: [{room, loaded, seq, generation, savedSeq, docLoss?, participants?}]}. savedSeq 는 받아 갈 수 있는 사용자 저장본의 seq
+   * (저장소가 없으면 그 방에서 마지막으로 내보낸 판), docLoss 는 마지막 저장의 잃음 보고 {seq, count}(block 이면 그 seq 의 저장본은
+   * 없다 — savedSeq 보다 크다).
+   */
+  const adminRooms = async () => {
+    const out = [];
+    for (const room of rooms.values()) {
+      const lossSeq = room.contentLoss?.seq ?? (room.docLossSeq ?? null);
+      out.push({
+        room: room.name, loaded: true, seq: room.seq, generation: room.generation ?? 0,
+        savedSeq: store ? (Number.isInteger(room.docSeq) ? room.docSeq : null) : (room.lastDoc?.seq ?? null),
+        ...(room.contentLoss?.count && Number.isInteger(lossSeq) ? { docLoss: { seq: lossSeq, count: room.contentLoss.count } } : {}),
+        participants: room.clients.size,
+      });
+    }
+    if (store && typeof store.rooms === 'function' && typeof store.summary === 'function') {
+      for (const name of await store.rooms()) {
+        if (rooms.has(name)) continue;
+        const s = await store.summary(name).catch(() => null);
+        if (!s) continue;
+        out.push({ room: name, loaded: false, seq: s.seq, generation: s.generation, savedSeq: s.docSeq, ...(s.docLoss ? { docLoss: s.docLoss } : {}) });
+      }
+    }
+    out.sort((a, b) => (a.room < b.room ? -1 : a.room > b.room ? 1 : 0));
+    return { rooms: out };
+  };
+
   /** POST /admin/drain 본문 {on: true|false}(관리 키만) → {draining, rooms, participants} */
   const adminDrain = async (req, raw) => {
     let body;
@@ -681,16 +754,42 @@ export function startServer({
     return setDraining(body.on);
   };
 
+  /**
+   * POST /admin/disconnect 본문 {room?, sub?, until?} — room·sub 하나 이상. 10단계 R4: sub 가 있으면 그 sub 를(room 이 있으면 그
+   * 방에서만) 거둔다 — 끊은 연결의 토큰 exp + 허용 오차 가운데 가장 늦은 시각까지, 또는 until(초, NumericDate)을 주면 그것과
+   * 견줘 늦은 쪽까지. 끊은 연결도 until 도 없으면 언제까지 막을지 몰라 거두지 않는다(revoked: null). room 만 주면 거두지 않는다.
+   */
   const adminDisconnect = async (req, raw) => {
     let body;
     try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'bad-json', '본문이 JSON 이 아니다'); }
     const room = body?.room ?? null;
     const sub = body?.sub ?? null;
+    const given = body?.until ?? null;
     const bad = (v) => v !== null && (typeof v !== 'string' || v === '');
     if (bad(room) || bad(sub) || (room === null && sub === null)) throw new HttpError(400, 'bad-request', 'room 또는 sub(비지 않은 문자열)가 필요하다');
-    const disconnected = disconnectWhere({ room, sub }, 'revoked');
-    log(`관리 요청(관리 키): 연결 끊기${room !== null ? ` room=${ids.room(room)}` : ''}${sub !== null ? ` sub=${ids.sub(sub)}` : ''} → ${disconnected}`);
-    return { disconnected };
+    const nowSec = Date.now() / 1000;
+    if (given !== null && !(typeof given === 'number' && Number.isFinite(given) && given > nowSec)) throw new HttpError(400, 'bad-request', 'until 은 지금보다 뒤의 시각(초, NumericDate)이다');
+    if (given !== null && sub === null) throw new HttpError(400, 'bad-request', 'until 은 sub 와 함께 준다');
+    const out = disconnectPeople({ room, sub, until: given });
+    log(`관리 요청(관리 키): 연결 끊기${room !== null ? ` room=${ids.room(room)}` : ''}${sub !== null ? ` sub=${ids.sub(sub)}` : ''} → ${out.disconnected}${out.revoked ? `, ${new Date(out.revoked.until * 1000).toISOString()} 까지 거둠` : ''}`);
+    return out;
+  };
+
+  /** 관리 API 와 startServer(…).disconnect 가 함께 쓰는 끊기 + 거두기(R4) → {disconnected, revoked} */
+  const disconnectPeople = ({ room = null, sub = null, until = null } = {}, reason = 'revoked') => {
+    let latest = 0;
+    const disconnected = disconnectWhere({ room, sub }, reason, ({ exp }) => {
+      if (typeof exp === 'number') latest = Math.max(latest, exp + (auth.tolerance ?? 0));
+    });
+    let revokedOut = null;
+    if (sub !== null && reason === 'revoked') {
+      const at = Math.max(latest, typeof until === 'number' && Number.isFinite(until) ? until : 0);
+      if (at > Date.now() / 1000) {
+        revokeSub(room, sub, at);
+        revokedOut = { sub, ...(room !== null ? { room } : {}), until: at };
+      }
+    }
+    return { disconnected, revoked: revokedOut };
   };
 
   /**
@@ -701,6 +800,7 @@ export function startServer({
     const token = typeof msg.token === 'string' ? msg.token : '';
     if (!token) throw new AuthError('missing', '토큰이 없다');
     const user = normalizeUser(await auth.verify(token, msg.room), auth.roleMap ?? null, { strict: strictScope });
+    checkRevoked(msg.room, user.sub); // R4: 관리 API 로 거둔 사람(토큰의 sub 그대로 — 나눠 쓰는 토큰의 꼬리를 붙이기 전)
     if (!JOIN_SCOPES.some((s) => user.scope.includes(s))) throw new AuthError('scope', `방에 들어갈 권한이 없다 (${user.scope.join(' ') || '없음'})`);
     // 방은 서버가 만든다(D3) — 인증을 켜면 없는 방에 hello 로 들어갈 수 없다. 토큰을 확인한 뒤에 본다(방이 있는지 떠보지 못하게).
     if (!rooms.has(msg.room) && !(await storeHas(msg.room))) throw new AuthError('no-room', '없는 방');
@@ -731,7 +831,17 @@ export function startServer({
       const raw = typeof msg.name === 'string' ? msg.name : '';
       const name = entryName(raw);
       // 인증을 끈 서버는 welcome.user 를 싣지 않는다 — 다만 입장 이름이 hello 의 이름과 다르면 알려 준다
-      return joinRoom(ws, msg, { sub: null, name, scope: ['edit'], announce: name !== raw });
+      const join = () => joinRoom(ws, msg, { sub: null, name, scope: ['edit'], announce: name !== raw });
+      // 10단계 R9: 편집기 시작을 끈 서버는 첫 참여자의 기준점으로 방을 만들지 않는다 — 인증을 켠 서버처럼 방은 POST /rooms 로만
+      if (editorStart === 'off' && !rooms.has(msg.room)) {
+        storeHas(msg.room).then((has) => {
+          if (ws.readyState !== ws.OPEN || closed) return;
+          if (!has) return unauthorized(ws, 'no-room', '없는 방(COLLAB_EDITOR_START=off — 방은 문서를 올려 만든다)');
+          join();
+        }, (error) => unauthorized(ws, 'unavailable', `저장소 확인 실패: ${error?.message ?? error}`));
+        return;
+      }
+      return join();
     }
     authorizeHello(msg).then(
       (user) => {
@@ -1399,6 +1509,7 @@ export function startServer({
     const m = /^Bearer\s+(\S+)\s*$/i.exec(req.headers.authorization ?? '');
     if (!m) throw new AuthError('missing', '토큰이 없다');
     const user = normalizeUser(await auth.verify(m[1], room), auth.roleMap ?? null, { strict: strictScope });
+    checkRevoked(room, user.sub); // R4: 관리 API 로 거둔 사람
     if (!scopes.some((s) => user.scope.includes(s))) throw new AuthError('scope', `권한이 없다 (${scopes.join('·')} 필요)`);
     return user;
   };
@@ -1497,6 +1608,8 @@ export function startServer({
    */
   const beforeCreateRoom = async (req) => {
     const user = await authorizeHttp(req, null, ['create']);
+    // 10단계 R9: 편집기가 다시 쓴 바이트(편집기의 표시 — 정직한 클라이언트의 표시일 뿐, 원본 대조는 올린 바이트에 대해 한다)
+    if (editorStart === 'off' && fromEditor(req)) throw new HttpError(422, 'editor-start', '편집기에서 다시 쓴 문서로는 방을 만들지 않는다 — 원본 파일을 올린다(서버 설정 COLLAB_EDITOR_START)', { reason: 'editor-start' });
     if (!canonical) throw new HttpError(501, 'no-canonical', '정본(COLLAB_CANONICAL)이 꺼져 있어 파일을 검사할 수 없다');
     if (closed) throw new HttpError(503, 'closing', '서버를 닫는 중이다');
     if (draining) throw new HttpError(503, 'draining', '서버를 새 판으로 올리려고 새 방을 받지 않는다 — 잠시 뒤 다시 만든다');
@@ -1580,7 +1693,7 @@ export function startServer({
     keepCanonDigest(room, 0, res.digest);
     rooms.set(name, room);
     scheduleUnload(room);
-    log(`[${ids.room(name)}] 방 생성(파일 ${raw.length}B, ${formatOf(raw)})${user.sub ? ` by ${ids.sub(user.sub)}` : ''} 정본 ${res.digest.slice(0, 12)}${store ? ' (저장)' : ''}${room.encryptedSource ? ' — 경고: 원래 암호 문서, 암호 없이 보관' : ''}`);
+    log(`[${ids.room(name)}] 방 생성(파일 ${raw.length}B, ${formatOf(raw)})${user.sub ? ` by ${ids.sub(user.sub)}` : ''} 정본 ${res.digest.slice(0, 12)}${store ? ' (저장)' : ''}${room.encryptedSource ? ' — 경고: 원래 암호 문서, 암호 없이 보관' : ''}${fromEditor(req) ? ' — 편집기에서 시작(다시 쓴 바이트라 원본 대조 없음)' : ''}`);
     if (roundtripLater) room.roundtripCheck = roundtripInBackground(room, packed);
     return { room: name, ...makeInvites(name), ...(roundtripLater ? { roundtrip: { pending: true } } : room.roundtrip ? { roundtrip: room.roundtrip } : {}),
       // 7단계 C: 원래 암호 문서였던 방 — 업로드 페이지가 내려받기에 암호 칸을 보인다
@@ -1684,12 +1797,12 @@ export function startServer({
     api: {
       beforeCreate: beforeCreateRoom, createRoom: createRoomFromFile, download: downloadDocument, contentLoss: documentContentLoss,
       // 9단계 P3: 관리 API — 본문을 읽기 전에 관리 키를 본다
-      beforeAdmin: (req) => authorizeManage(req, null), disconnect: adminDisconnect, drain: adminDrain,
+      beforeAdmin: (req) => authorizeManage(req, null), disconnect: adminDisconnect, drain: adminDrain, rooms: adminRooms,
       // 9단계 P6: 방 지우기·받아 간 뒤 지우기(관리 키만)
       deleteRoom: adminDeleteRoom, taken: adminTaken,
     },
     staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log, logPath: ids.path,
-    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, ...(draining ? { draining: true } : {}), ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
+    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, editorStart, ...(draining ? { draining: true } : {}), ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
     embedOnly: embedOnly ? { origins: embedOrigins } : null,
     // 9단계 P7: 편집기 HTML·업로드 페이지의 Content-Security-Policy
     htmlCsp, uploadCsp: uploadPageCsp,
@@ -1783,7 +1896,8 @@ export function startServer({
     /** 실제로 열린 포트 (port: 0 으로 띄웠을 때) */
     get port() { return httpServer.address().port; },
     /** 9단계 P3: 방·sub 가 맞는 열린 연결을 끊는다(서버를 직접 띄우는 바깥 시스템용, 관리 API 와 같음) → 끊은 수 */
-    disconnect: ({ room = null, sub = null } = {}, reason = 'revoked') => disconnectWhere({ room, sub }, reason),
+    /** 관리 API 와 같다(R4: sub 를 주면 거둔다) → 끊은 연결 수 */
+    disconnect: ({ room = null, sub = null, until = null } = {}, reason = 'revoked') => disconnectPeople({ room, sub, until }, reason).disconnected,
     /** 9단계 P6: 방을 지운다(관리 API 와 같음) → {deleted, disconnected} | {changed} | null */
     deleteRoom: (name, { expectSeq } = {}) => deleteRoom(name, '직접 부름', { expectSeq }),
     /** 9단계 Q7: 판 올리기 준비(관리 API POST /admin/drain 과 같음) → {draining, rooms, participants} */

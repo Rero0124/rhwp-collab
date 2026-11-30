@@ -1649,7 +1649,7 @@ index 9f2c8150..fff93d05 100644
  
  function openDb(): Promise<IDBDatabase | null> {
 diff --git a/rhwp-studio/src/main.ts b/rhwp-studio/src/main.ts
-index 50b4215d..ebbef6ad 100644
+index 50b4215d..88ab5145 100644
 --- a/rhwp-studio/src/main.ts
 +++ b/rhwp-studio/src/main.ts
 @@ -6,8 +6,9 @@ import { isPdfInput, type PdfInputSource } from './core/pdf-open';
@@ -1745,7 +1745,17 @@ index 50b4215d..ebbef6ad 100644
    throw new Error(`허용되지 않은 플러그인: ${id}`);
  }
  
-@@ -368,7 +406,12 @@ const plugins = new PluginHostRegistry({
+@@ -363,12 +401,24 @@ const sidePanels = chromeMode !== 'embed' && sidePanelRoot
+   ))
+   : undefined;
+ 
++// cc-rhwp(10단계 R9): 사용자가 연 원본 파일 바이트 — 연 뒤 고치지 않은 동안만(처음 고치거나 문서가 바뀌면 버린다). 공동편집
++// "시작"이 rhwp 가 다시 쓴 바이트 대신 올린다. 열 때 읽은 바이트를 그대로 붙잡을 뿐 복사하지 않는다.
++let openedSource: { bytes: Uint8Array; fileName: string; generation: number } | null = null;
++eventBus.on('document-dirty-changed', (change) => { if ((change as { dirty?: boolean } | undefined)?.dirty) openedSource = null; });
++
+ const plugins = new PluginHostRegistry({
+   wasm,
    automation,
    eventBus,
    getInputHandler: () => inputHandler,
@@ -1753,13 +1763,15 @@ index 50b4215d..ebbef6ad 100644
 +  // cc-rhwp: suppressDialogs 를 열기 경로로 넘긴다(생략하면 종전과 같다).
 +  loadDocument: (bytes, fileName, options) => loadBytes(bytes, fileName ?? 'document.hwp', null, undefined, {
 +    suppressDialogs: options?.suppressDialogs,
++    // cc-rhwp(10단계 R9): 플러그인이 연 문서(공동편집 방의 문서 등)는 사용자가 연 원본이 아니다
++    keepOpenedSource: false,
 +    // cc-rhwp(8단계 E4): 원래 암호 문서였던 공동편집 방의 문서 — 저장할 때 암호를 묻는다
 +    requirePasswordForSave: options?.requirePasswordForSave,
 +  }),
    createBlankDocument: async (options) => {
      if (options?.confirmUnsaved && !await canReplaceCurrentDocument()) return false;
      await createNewDocument();
-@@ -376,6 +419,43 @@ const plugins = new PluginHostRegistry({
+@@ -376,6 +426,45 @@ const plugins = new PluginHostRegistry({
    },
    resolve: resolvePlugin,
    sidePanels,
@@ -1786,6 +1798,8 @@ index 50b4215d..ebbef6ad 100644
 +  guardUnload: (_pluginId, check) => documentState.guardUnload(check),
 +  // cc-rhwp(5단계 D3·D5): 지금 문서의 보호 상태 — 암호를 풀고 연 문서는 공동편집 방으로 올리지 않는다
 +  documentProtection: () => ({ requiresPasswordForSave: wasm.requiresPasswordForSave }),
++  // cc-rhwp(10단계 R9): 연 원본 파일 — 지금 문서의 것일 때만
++  openedSource: () => (openedSource && openedSource.generation === wasm.documentGeneration ? { bytes: openedSource.bytes, fileName: openedSource.fileName } : null),
 +  // cc-rhwp(4단계): 공동편집 되돌리기 훅 — 걸면 기록을 멈추지 않고 훅이 위치를 옮기고 막힘을 판정한다.
 +  enableCollabUndo: (_pluginId, hook) => {
 +    const controller = inputHandler?.setCollabHistory(hook) ?? null;
@@ -1803,7 +1817,7 @@ index 50b4215d..ebbef6ad 100644
    selectTextRange: (range) => {
      if (!inputHandler) return false;
      navigateToSearchHit(inputHandler, {
-@@ -478,6 +558,9 @@ function autosaveScheduleFromUserSettings(): AutosaveScheduleSettings {
+@@ -478,6 +567,9 @@ function autosaveScheduleFromUserSettings(): AutosaveScheduleSettings {
  }
  
  function handleAutosaveStatus(status: AutosaveStatus): void {
@@ -1813,7 +1827,7 @@ index 50b4215d..ebbef6ad 100644
    const message = document.getElementById('sb-message');
    if (!message) return;
    if (autosaveStatusRestoreTimer) {
-@@ -564,6 +647,8 @@ function prepareCanvasKitLocalFonts(fontNames: readonly string[] | undefined, re
+@@ -564,6 +656,8 @@ function prepareCanvasKitLocalFonts(fontNames: readonly string[] | undefined, re
      ? rendererSession?.getCanvasKitRenderer() ?? null
      : null;
    if (!renderer || (!fontNames?.length && !refresh)) return;
@@ -1822,7 +1836,7 @@ index 50b4215d..ebbef6ad 100644
    const requestedFonts = [...(fontNames ?? [])];
    void (async () => {
      await loadStoredLocalFonts();
-@@ -693,9 +778,12 @@ async function initialize(): Promise<void> {
+@@ -693,9 +787,12 @@ async function initialize(): Promise<void> {
            try {
              // 저장된 Local Font Access 권한이 있으면 첫 replay부터 원 face의 SFNT bytes를
              // CanvasKit에 전달한다. CSS local()에서 EBDT face가 두부로 바뀌는 경로를 타지 않는다.
@@ -1838,7 +1852,7 @@ index 50b4215d..ebbef6ad 100644
            } catch (error) {
              // 로컬 권한이 만료됐거나 face 읽기에 실패해도 portable bundled face로 계속 연다.
              console.warn(
-@@ -764,6 +852,7 @@ async function initialize(): Promise<void> {
+@@ -764,6 +861,7 @@ async function initialize(): Promise<void> {
        },
      });
      inputHandler.setEditMode(editMode);
@@ -1846,7 +1860,7 @@ index 50b4215d..ebbef6ad 100644
      documentAgent?.dispose();
      documentAgent = new DocumentAgentController({
        wasm,
-@@ -1121,6 +1210,8 @@ function setupFileInput(): void {
+@@ -1121,6 +1219,8 @@ function setupFileInput(): void {
        return;
      }
  
@@ -1855,7 +1869,7 @@ index 50b4215d..ebbef6ad 100644
      if (isImage) {
        // [#1439] 이미지 드롭은 로컬 파일을 읽어 편집 중인 문서에 끼워 넣는 편집 동작이므로
        // 명시 동의를 유지한다. 문서 드롭은 열기 동작이라 확인 없이 바로 연다.
-@@ -1313,8 +1404,29 @@ function setupEventListeners(): void {
+@@ -1313,8 +1413,29 @@ function setupEventListeners(): void {
      }
    });
  
@@ -1885,7 +1899,7 @@ index 50b4215d..ebbef6ad 100644
      wasm.invalidateCanvasMetricFonts();
      const documentGeneration = wasm.documentGeneration;
      const hostGeneration = getHostFontState().generation;
-@@ -1343,6 +1455,7 @@ function setupEventListeners(): void {
+@@ -1343,6 +1464,7 @@ function setupEventListeners(): void {
        clearDeclaredLocalPrograms();
      }
      if (!canvasView || wasm.pageCount === 0) return;
@@ -1893,7 +1907,7 @@ index 50b4215d..ebbef6ad 100644
      const state = getLocalFontState();
      const generation = `${state.detectedAt ?? 'none'}:${state.source ?? 'none'}:${state.count}`;
      if (generation === lastAppliedLocalFontGeneration) return;
-@@ -1535,11 +1648,13 @@ async function initializeDocument(
+@@ -1535,11 +1657,13 @@ async function initializeDocument(
    try {
      signal.throwIfAborted();
      // 이미 승인된 snapshot을 권한 prompt 없이 준비한 뒤 프로그램을 선택한다.
@@ -1909,16 +1923,21 @@ index 50b4215d..ebbef6ad 100644
        await promptLocalFontsIfNeeded(displayName);
        signal.throwIfAborted();
      }
-@@ -1821,7 +1936,7 @@ async function loadBytes(
+@@ -1821,10 +1945,12 @@ async function loadBytes(
    fileName: string,
    fileHandle: typeof wasm.currentFileHandle,
    startTime = performance.now(),
 -  options: { signal?: AbortSignal; dataReadProgressShown?: boolean; skipRecent?: boolean; suppressDialogs?: boolean; pdfSource?: PdfInputSource; recoveryCipher?: RecoveryCipher; validateBeforeOpen?: () => Promise<void> } = {},
-+  options: { signal?: AbortSignal; dataReadProgressShown?: boolean; skipRecent?: boolean; suppressDialogs?: boolean; pdfSource?: PdfInputSource; recoveryCipher?: RecoveryCipher; validateBeforeOpen?: () => Promise<void>; requirePasswordForSave?: { emptyPassword?: EmptySavePasswordPolicy } } = {},
++  options: { signal?: AbortSignal; dataReadProgressShown?: boolean; skipRecent?: boolean; suppressDialogs?: boolean; pdfSource?: PdfInputSource; recoveryCipher?: RecoveryCipher; validateBeforeOpen?: () => Promise<void>; requirePasswordForSave?: { emptyPassword?: EmptySavePasswordPolicy }; keepOpenedSource?: boolean } = {},
  ): Promise<void> {
    // 바이트로 여는 모든 경로(파일 열기 · ?url= · 자동저장 복구 · 호스트 API)의 공통 깔때기다.
    const signal = options.signal ?? beginDocumentOpen();
-@@ -1858,6 +1973,7 @@ async function loadBytes(
++  // cc-rhwp(10단계 R9): 새로 여는 동안 옛 문서의 원본을 붙잡지 않는다
++  openedSource = null;
+   try {
+     signal.throwIfAborted();
+     const pdf = Boolean(options.pdfSource) || isPdfInput(data, fileName);
+@@ -1858,6 +1984,7 @@ async function loadBytes(
          wasm.requiresPasswordForSave = true;
          wasm.setRecoveryCipher(options.recoveryCipher);
        }
@@ -1926,7 +1945,18 @@ index 50b4215d..ebbef6ad 100644
        prepareCanvasRendererDocument(signal);
        // 문서가 갈렸다 — 빌린 핸들을 쥔 플러그인에 새 lease 를 준다. 알리지 않으면 그쪽만 옛
        // 문서를 계속 만진다(세대 검사가 잡아 DOCUMENT_RELEASED 로 끊긴다).
-@@ -1995,9 +2111,20 @@ async function renderRecentSubmenu(): Promise<void> {
+@@ -1869,6 +1996,10 @@ async function loadBytes(
+       // 칸 좌표를 그대로 들고 살아남았다(`cachedTableRef` 는 `{sec, ppi, ci}` 라 문서가
+       // 바뀌어도 신선도 검사를 통과한다 — 3184241).
+       eventBus.emit('document-swapped');
++      // cc-rhwp(10단계 R9): 사용자가 연 원본(자동 저장 복구·PDF 가져오기·플러그인이 연 문서는 빼고)
++      if (!pdf && !options.recoveryCipher && options.keepOpenedSource !== false) {
++        openedSource = { bytes: data, fileName, generation: wasm.documentGeneration };
++      }
+       await updateLoadProgress(45, '자동 저장 준비 중...', signal);
+       forgetConvertedHmlSaveHandle(fileHandle);
+       forgetConvertedPdfSaveHandle(fileHandle);
+@@ -1995,9 +2126,20 @@ async function renderRecentSubmenu(): Promise<void> {
    panel.closest('.md-sub')?.classList.toggle('disabled', recents.length === 0);
  }
  
@@ -1948,7 +1978,7 @@ index 50b4215d..ebbef6ad 100644
  }
  
  async function offerAutosaveRecoveryIfIdle(): Promise<void> {
-@@ -2306,6 +2433,14 @@ void initPromise.then(() => {
+@@ -2306,6 +2448,14 @@ void initPromise.then(() => {
    if (__RHWP_AI__ && sidePanels && window.parent === window) {
      plugins.load('ai-assistant').catch((error) => console.error('[main] AI 도우미 로드 실패', error));
    }
@@ -2029,7 +2059,7 @@ index 00000000..011add1c
 +  };
 +}
 diff --git a/rhwp-studio/src/plugin/host.ts b/rhwp-studio/src/plugin/host.ts
-index 07a99843..9b571a2e 100644
+index 07a99843..00be0dd3 100644
 --- a/rhwp-studio/src/plugin/host.ts
 +++ b/rhwp-studio/src/plugin/host.ts
 @@ -15,6 +15,8 @@ import type { StudioAutomation } from '@/automation/types';
@@ -2059,7 +2089,7 @@ index 07a99843..9b571a2e 100644
    createBlankDocument: (options?: { confirmUnsaved?: boolean }) => Promise<boolean>;
    /**
     * id 로 플러그인을 가져온다. **allowlist 는 이 훅이 쥔다** — 여기서 거절하면 호스트는
-@@ -57,8 +61,38 @@ export interface PluginHostDeps {
+@@ -57,8 +61,40 @@ export interface PluginHostDeps {
    sidePanels?: SidePanelRegistry;
    /** 편집기 선택 이동. 찾기 대화상자와 같은 경로를 쓰도록 studio 가 넘긴다. */
    selectTextRange?: (range: PluginTextRange) => boolean;
@@ -2083,6 +2113,8 @@ index 07a99843..9b571a2e 100644
 +  guardUnload?: (pluginId: string, check: () => boolean) => () => void;
 +  /** 지금 문서의 보호 상태(cc-rhwp 5단계 D3·D5). 없으면 보호 없음으로 본다. */
 +  documentProtection?: () => { requiresPasswordForSave: boolean };
++  /** 연 원본 파일(cc-rhwp 10단계 R9). 없으면 언제나 `null`. */
++  openedSource?: () => { bytes: Uint8Array; fileName: string } | null;
 +  /** 공동편집 되돌리기 훅(cc-rhwp 4단계). 없거나 `null` 이면 지원하지 않는 것. */
 +  enableCollabUndo?: (pluginId: string, hook: CollabHistoryHook) => { controller: CollabHistoryController; release: () => void } | null;
 +  /** 글꼴 정책(cc-rhwp S3-1). 반환값은 해제 함수. 없으면 정책 요청은 아무 일도 하지 않는다. */
@@ -2098,7 +2130,7 @@ index 07a99843..9b571a2e 100644
  /** `getSelectionText` 가 한 번에 돌려주는 글자 수 상한. */
  const SELECTION_TEXT_MAX_CHARS = 20000;
  
-@@ -69,7 +103,8 @@ const UNLOAD_TX_POLL_MS = 20;
+@@ -69,7 +105,8 @@ const UNLOAD_TX_POLL_MS = 20;
  function emptyLedger(): PluginLedger {
    return {
      commands: new Set(), menuItems: new Set(),
@@ -2108,7 +2140,7 @@ index 07a99843..9b571a2e 100644
    };
  }
  
-@@ -238,8 +273,8 @@ class PluginHostFacade implements PluginHost {
+@@ -238,8 +275,8 @@ class PluginHostFacade implements PluginHost {
      };
    }
  
@@ -2119,7 +2151,7 @@ index 07a99843..9b571a2e 100644
    }
  
    createBlankDocument(options?: { confirmUnsaved?: boolean }): Promise<boolean> {
-@@ -290,6 +325,14 @@ class PluginHostFacade implements PluginHost {
+@@ -290,6 +327,14 @@ class PluginHostFacade implements PluginHost {
  
    events = {
      on: (name: string, cb: (payload?: unknown) => void): (() => void) => {
@@ -2134,7 +2166,7 @@ index 07a99843..9b571a2e 100644
        const off = this.deps.eventBus.on(name, cb);
        this.ledger.eventUnsubs.push(off);
        return off;
-@@ -305,6 +348,162 @@ class PluginHostFacade implements PluginHost {
+@@ -305,6 +350,166 @@ class PluginHostFacade implements PluginHost {
      return off;
    }
  
@@ -2191,6 +2223,10 @@ index 07a99843..9b571a2e 100644
 +
 +  documentProtection(): { requiresPasswordForSave: boolean } {
 +    return { requiresPasswordForSave: this.deps.documentProtection?.().requiresPasswordForSave === true };
++  }
++
++  openedSource(): { bytes: Uint8Array; fileName: string } | null {
++    return this.deps.openedSource?.() ?? null;
 +  }
 +
 +  setFontPolicy(policy: 'bundled-only'): () => void {
@@ -2297,7 +2333,7 @@ index 07a99843..9b571a2e 100644
    /** 문서가 교체됐음을 이 플러그인에 알린다. 호스트도 외부 교체 때 부른다. */
    notifySwap(): void {
      const lease = this.borrowDocument();
-@@ -435,6 +634,18 @@ export class PluginHostRegistry {
+@@ -435,6 +640,18 @@ export class PluginHostRegistry {
      for (const off of ledger.uiUnsubs.reverse()) {
        try { off(); } catch { /* noop */ }
      }
@@ -2316,7 +2352,7 @@ index 07a99843..9b571a2e 100644
      for (const off of ledger.swapUnsubs.reverse()) {
        try { off(); } catch { /* noop */ }
      }
-@@ -448,6 +659,10 @@ export class PluginHostRegistry {
+@@ -448,6 +665,10 @@ export class PluginHostRegistry {
        this.deps.automation.unregisterCommand(commandId);
      }
      ledger.uiUnsubs.length = 0;
@@ -2328,7 +2364,7 @@ index 07a99843..9b571a2e 100644
      ledger.eventUnsubs.length = 0;
      ledger.menuItems.clear();
 diff --git a/rhwp-studio/src/plugin/types.ts b/rhwp-studio/src/plugin/types.ts
-index 571e2b4d..7a82c753 100644
+index 571e2b4d..46eff188 100644
 --- a/rhwp-studio/src/plugin/types.ts
 +++ b/rhwp-studio/src/plugin/types.ts
 @@ -9,6 +9,7 @@
@@ -2380,7 +2416,7 @@ index 571e2b4d..7a82c753 100644
    /**
     * 빈 문서로 교체한다. 끝날 때까지 기다릴 수 있다. `confirmUnsaved` 면 메뉴의 「새 문서」처럼
     * 저장 안 된 변경을 먼저 묻는다 — 사용자가 취소하면 `false` 이고 문서는 그대로다.
-@@ -173,6 +199,107 @@ export interface PluginHost {
+@@ -173,6 +199,114 @@ export interface PluginHost {
  
    /** 문서가 교체되면 새 lease 를 받는다. 반환값은 해지 함수다. */
    onDocumentSwap(cb: (lease: DocumentLease) => void): () => void;
@@ -2456,6 +2492,13 @@ index 571e2b4d..7a82c753 100644
 +  documentProtection(): { requiresPasswordForSave: boolean };
 +
 +  /**
++   * 연 원본 파일(cc-rhwp 10단계 R9, 읽기만 — 바이트를 바꾸지 않는다). 사용자가 파일·주소·호스트 API 로 연 바이트를 연 뒤
++   * 고치지 않은 동안만 준다. 처음 고치면(저장해도 다시 생기지 않는다)·다른 문서로 바뀌면 버리고, 자동 저장 복구·PDF 가져오기·
++   * 플러그인이 연 문서는 처음부터 없다(`null`). 공동편집 "시작"이 rhwp 가 다시 쓴 바이트 대신 이것을 올려 서버가 원본과 견주게 한다.
++   */
++  openedSource(): { bytes: Uint8Array; fileName: string } | null;
++
++  /**
 +   * 캐럿을 옮긴다(선택은 접는다). 문서는 바꾸지 않는다. 문단·글자 번호가 범위 밖이면 가장 가까운 유효
 +   * 위치로 자른다. 화면이 없는 구성이거나 옮기지 못하면 `false`.
 +   */
@@ -2488,7 +2531,7 @@ index 571e2b4d..7a82c753 100644
  }
  
  /**
-@@ -212,6 +339,14 @@ export interface PluginLedger {
+@@ -212,6 +346,14 @@ export interface PluginLedger {
    swapUnsubs: Array<() => void>;
    /** `ui.registerSidePanel` 이 돌려준 해지 함수 */
    uiUnsubs: Array<() => void>;
@@ -2815,10 +2858,10 @@ index 00000000..5052f728
 +});
 diff --git a/rhwp-studio/tests/plugin-collab-api.test.ts b/rhwp-studio/tests/plugin-collab-api.test.ts
 new file mode 100644
-index 00000000..877ebd9b
+index 00000000..b1be0ec1
 --- /dev/null
 +++ b/rhwp-studio/tests/plugin-collab-api.test.ts
-@@ -0,0 +1,366 @@
+@@ -0,0 +1,390 @@
 +// cc-rhwp: 공동편집용 플러그인 API (docs/collab-stage2.md §6, R2).
 +// interceptDocumentCalls · applyExternal · suspendHistory · setCaret · isComposing.
 +//
@@ -3184,6 +3227,30 @@ index 00000000..877ebd9b
 +  assert.match(ih, /pluginOverlayLayer\(\)[\s\S]*#scroll-content[\s\S]*pointer-events:none[\s\S]*z-index:11/);
 +  const caret = source('src/engine/caret-renderer.ts');
 +  assert.match(caret, /toContentRect\(rect: CursorRect, zoom: number\)[\s\S]*clampCaretRect[\s\S]*calcPageLeft[\s\S]*getPageOffset/);
++});
++
++test('openedSource(cc-rhwp 10단계 R9): 호스트가 준 연 원본을 그대로 주고, 훅이 없으면 null', async () => {
++  const bytes = new Uint8Array([0x50, 0x4b, 3, 4]);
++  const h = harness();
++  (h.registry as unknown as { deps: Record<string, unknown> }).deps.openedSource = () => ({ bytes, fileName: '연 파일.hwpx' });
++  await h.registry.load('probe');
++  const got = h.host().openedSource();
++  assert.equal(got?.bytes, bytes, '복사하지 않고 붙잡은 바이트 그대로(읽기만)');
++  assert.equal(got?.fileName, '연 파일.hwpx');
++  await h.registry.unload('probe');
++  const bare = harness({ withHooks: false });
++  await bare.registry.load('probe');
++  assert.equal(bare.host().openedSource(), null);
++  await bare.registry.unload('probe');
++});
++
++test('main.ts(cc-rhwp 10단계 R9): 연 원본은 사용자가 연 문서만 붙잡고, 새로 열 때·처음 고칠 때·문서가 바뀌면 버린다', () => {
++  const main = source('src/main.ts');
++  assert.match(main, /eventBus\.on\('document-dirty-changed', \(change\) => \{ if \(\(change as \{ dirty\?: boolean \} \| undefined\)\?\.dirty\) openedSource = null; \}\);/);
++  assert.match(main, /const signal = options\.signal \?\? beginDocumentOpen\(\);\s*openedSource = null;/, '열기를 시작하면 옛 원본을 놓는다');
++  assert.match(main, /if \(!pdf && !options\.recoveryCipher && options\.keepOpenedSource !== false\) \{\s*openedSource = \{ bytes: data, fileName, generation: wasm\.documentGeneration \};/, 'PDF·자동 저장 복구·플러그인이 연 문서는 빼고');
++  assert.match(main, /loadDocument: \(bytes, fileName, options\) => loadBytes\([\s\S]{0,200}keepOpenedSource: false,/, '플러그인이 연 문서(공동편집 방)는 원본이 아니다');
++  assert.match(main, /openedSource: \(\) => \(openedSource && openedSource\.generation === wasm\.documentGeneration \? \{ bytes: openedSource\.bytes, fileName: openedSource\.fileName \} : null\),/, '지금 문서의 것일 때만');
 +});
 diff --git a/rhwp-studio/tests/plugin-collab-undo.test.ts b/rhwp-studio/tests/plugin-collab-undo.test.ts
 new file mode 100644

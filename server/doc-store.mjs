@@ -100,6 +100,42 @@ export class LocalDocStore {
     return JSON.parse(await fs.readFile(path.join(this.dir(room), 'meta.json'), 'utf8'));
   }
 
+  /**
+   * 10단계 R12: 메모리에 없는 방의 요약 → {generation, baseSeq, seq, docSeq, docLoss?} | null(기준점이 없으면). seq 는 기록의 마지막
+   * 줄(쓰다 만 줄은 건너뜀)의 seq, 기록이 없으면 baseSeq. 기록 파일은 끝에서부터 읽는다(한 줄이 커도 창을 넓혀 가며).
+   */
+  async summary(room) {
+    let meta;
+    try { meta = await this.readMeta(room); } catch { return null; }
+    let seq = meta.baseSeq;
+    let fh = null;
+    try {
+      fh = await fs.open(path.join(this.dir(room), 'log.jsonl'), 'r');
+      const { size } = await fh.stat();
+      for (let span = Math.min(size, 64 * 1024); span > 0; span = Math.min(size, span * 4)) {
+        const buf = Buffer.alloc(span);
+        await fh.read(buf, 0, span, size - span);
+        const lines = buf.toString('utf8').split('\n');
+        // 창의 첫 줄은 앞이 잘렸을 수 있다(창이 파일 전체일 때만 온전) — 뒤에서부터 읽을 수 있는 줄을 찾는다
+        const first = span === size ? 0 : 1;
+        let found = null;
+        for (let i = lines.length - 1; i >= first && found === null; i -= 1) {
+          if (!lines[i]) continue;
+          try { const item = JSON.parse(lines[i]); if (Number.isInteger(item?.seq)) found = item.seq; } catch { /* 쓰다 만 마지막 줄 */ }
+        }
+        if (found !== null) { seq = Math.max(seq, found); break; }
+        if (span === size) break;
+      }
+    } catch { /* 기록 없음 */ } finally {
+      await fh?.close();
+    }
+    return {
+      generation: meta.generation ?? 0, baseSeq: meta.baseSeq, seq,
+      docSeq: Number.isInteger(meta.docSeq) ? meta.docSeq : null,
+      ...(meta.docLoss ? { docLoss: { seq: meta.docLoss.seq, count: meta.docLoss.count } } : {}),
+    };
+  }
+
   /** @returns {Promise<Saved|null>} 기준점이 없으면 null */
   async load(room) {
     const dir = this.dir(room);

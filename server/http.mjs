@@ -3,8 +3,9 @@
 //   POST /rooms                  본문 = HWP/HWPX 바이트 → 201 {room, invite?, inviteExpiresAt?}
 //   GET  /rooms/{room}/document  → 200 최신 문서 파일(원본 형식)
 //   GET  /upload                 업로드 페이지(server/public/upload.html)
-//   GET  /healthz                → 200 {ok, auth, encryptedAllowed}
-//   POST /admin/disconnect       본문 {room?, sub?} → 200 {disconnected} — 관리 키만(9단계 P3, 서버끼리)
+//   GET  /healthz                → 200 {ok, auth, encryptedAllowed, distributionAllowed, editorStart, …}
+//   POST /admin/disconnect       본문 {room?, sub?, until?} → 200 {disconnected, revoked} — 관리 키만(9단계 P3·10단계 R4, 서버끼리)
+//   GET  /admin/rooms            → 200 {rooms: [{room, loaded, seq, generation, savedSeq, docLoss?}]} — 관리 키만(10단계 R12)
 //   GET  그 밖                    staticDir 의 정적 파일(빌드한 studio). 없으면 404
 //
 // 인증·방 처리는 server.mjs 가 넘기는 api 가 한다. 여기서는 경로, 본문 상한, 오류 응답, 정적 파일만 다룬다.
@@ -25,8 +26,8 @@ export class HttpError extends Error {
   }
 }
 
-/** 인증 실패 → HTTP 상태. 401 은 토큰을 다시 받으면 될 수 있는 것, 403 은 권한, 404 는 방이 없음. */
-const AUTH_STATUS = { missing: 401, invalid: 401, expired: 401, room: 403, scope: 403, 'no-room': 404, unavailable: 503 };
+/** 인증 실패 → HTTP 상태. 401 은 토큰을 다시 받으면 될 수 있는 것, 403 은 권한(관리 API 로 거둔 사람 revoked 포함 — 새 토큰도 그 시각까지 막힘), 404 는 방이 없음. */
+const AUTH_STATUS = { missing: 401, invalid: 401, expired: 401, room: 403, scope: 403, revoked: 403, 'no-room': 404, unavailable: 503 };
 
 export const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -200,6 +201,13 @@ export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originA
         }
         const body = await readBody(req, ADMIN_BODY_BYTES);
         return sendJson(res, 200, await api.disconnect(req, body));
+      }
+      // 10단계 R12: 방 목록(관리 키만) — 저장 알림을 놓쳤을 때 맞춰 본다
+      if (pathname === '/admin/rooms' && api.rooms) {
+        if (req.method !== 'GET') return sendJson(res, 405, { error: 'method' }, { allow: 'GET' });
+        if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' });
+        await api.beforeAdmin(req);
+        return sendJson(res, 200, await api.rooms(req), { 'cache-control': 'no-store' });
       }
       // 9단계 Q7: 판 올리기 준비(관리 키만) — 본문 {on}
       if (pathname === '/admin/drain' && api.drain) {

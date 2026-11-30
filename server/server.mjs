@@ -204,14 +204,16 @@ function blockedLossNotice(meta) {
   if (!d || !Number.isInteger(d.seq) || !(d.count > 0) || d.seq === meta.docSeq) return null;
   return { seq: d.seq, count: d.count, codes: lossCodes(d.losses) };
 }
-function summarizeContentLoss(r) {
+export function summarizeContentLoss(r) {
   if (!r || typeof r !== 'object' || !Array.isArray(r.losses)) return null;
   const str = (v, n) => (typeof v === 'string' ? v.slice(0, n) : undefined);
   const losses = r.losses.slice(0, 32).map((l) => ({
     code: str(l?.code, 40) ?? '?', subject: str(l?.subject, 40) ?? '?', path: str(l?.path, 200) ?? '', reason: str(l?.reason, 60) ?? '?',
     ...(Number.isInteger(l?.resourceId) ? { resourceId: l.resourceId } : {}), ...(str(l?.text, 300) ? { text: str(l.text, 300) } : {}),
   }));
-  return { count: Number.isInteger(r.count) ? r.count : losses.length, losses, known: Number.isInteger(r.known) ? r.known : 0 };
+  // 11단계 S3: 엔진이 끝내 모으지 못한 자리의 필드가 있으면 "필드 대조 일부만"(fieldCheck) — 잃음 수에는 넣지 않는다(붙이는 쪽이 고른다)
+  const partial = r.fieldCheck?.partial === true ? { fieldCheck: { partial: true, uncovered: Number.isInteger(r.fieldCheck.uncovered) ? r.fieldCheck.uncovered : 0 } } : {};
+  return { count: Number.isInteger(r.count) ? r.count : losses.length, losses, known: Number.isInteger(r.known) ? r.known : 0, ...partial };
 }
 
 /** 6단계 S2: 점검을 끝내지 못했다(시간 초과·워커 오류) — 결과를 모르므로 통과가 아니다 */

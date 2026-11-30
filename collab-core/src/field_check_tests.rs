@@ -100,7 +100,7 @@ fn roundtrip_check_reports_the_field_change_as_an_export_loss() {
 }
 
 fn key(range: (usize, usize)) -> FieldKey {
-    FieldKey { kind: "hyperlink", cell: false, name: String::new(), section: 0, para: 0, path: Vec::new(), range: Some(range) }
+    FieldKey { kind: "hyperlink", cell: false, name: String::new(), section: 0, path: vec![Seg::Para(0)], range: Some(range) }
 }
 
 #[test]
@@ -149,6 +149,44 @@ fn light_reread_lists_the_same_fields_as_a_full_reread() {
         let full = field_keys(&full_reread(&raw, None).unwrap());
         assert_eq!(light, full, "{name}: 가벼운 읽기 = 전체 읽기");
         assert_eq!(full, memory, "{name}: 편집 안 한 견본은 저장 뒤에도 같다");
-        assert!(check_saved(&c, &raw, None).is_empty(), "{name}");
+        let outcome = check_saved(&c, &raw, None);
+        assert!(outcome.entries.is_empty(), "{name}");
+        assert_eq!(outcome.uncovered, 0, "{name}: 모든 자리를 모은다");
     }
+}
+
+#[test]
+fn fields_in_footnotes_are_collected_and_a_lost_one_is_reported() {
+    // 11단계 S3: 머리말·꼬리말·각주·미주(그 안의 표 칸·글상자까지)의 필드도 같은 열쇠로 모아 견준다. 견본은 표 칸 안 각주에
+    // 하이퍼링크가 많은 HWP(HWP 저장은 필드를 바꾸지 않는다)
+    use crate::model::control::Control;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("samples");
+    let bytes = std::fs::read(dir.join("정책연구용역사업 중간진도보고서(살아있는 간장 기증자의 의학적 선별기준 연구).hwp")).unwrap();
+    let c = CollabCore::new(DocumentCore::from_bytes(&bytes).unwrap());
+    let (keys, uncovered) = collect(&c.document);
+    assert_eq!(uncovered, 0, "모든 자리를 모은다");
+    let in_notes = keys.iter().filter(|k| k.path.iter().any(|s| matches!(s, Seg::Footnote(_)))).count();
+    assert!(in_notes > 100, "각주 안 필드를 모은다: {in_notes}");
+    let raw = crate::collab::unpack_state(&c.export_state().unwrap()).unwrap().into_owned();
+    let outcome = check_saved(&c, &raw, None);
+    assert!(outcome.entries.is_empty() && outcome.uncovered == 0, "편집 안 한 저장은 같다: {:?}", outcome.entries);
+    // 저장본에서 각주 안 필드 하나의 범위가 사라진 꼴 — 구역 0 문단 225 의 첫 표, 칸 1 문단 0 의 첫 각주 문단 0
+    let mut saved = DocumentCore::from_bytes(&raw).unwrap();
+    let Some(Control::Table(table)) = saved.document.sections[0].paragraphs[225].controls.iter_mut().find(|c| matches!(c, Control::Table(_))) else { panic!("시험의 전제: 표") };
+    let Some(Control::Footnote(note)) = table.cells[1].paragraphs[0].controls.iter_mut().find(|c| matches!(c, Control::Footnote(_))) else { panic!("시험의 전제: 각주") };
+    assert!(note.paragraphs[0].field_ranges.pop().is_some(), "시험의 전제: 각주 문단의 필드");
+    let outcome = check_reread(&c, &saved);
+    assert_eq!(outcome.entries.len(), 1, "{:?}", outcome.entries);
+    assert_eq!(outcome.entries[0]["reason"], "missingAfterSave");
+    assert_eq!(outcome.entries[0]["path"], "section[0]/para[225]/table[0]/cell[1]/para[0]/footnote[0]/para[0]");
+}
+
+#[test]
+fn a_partial_field_check_is_left_in_the_summary_only_when_something_was_not_collected() {
+    let mut summary = json!({ "count": 0, "losses": [], "known": 0 });
+    add_to_summary(&mut summary, Outcome { entries: Vec::new(), uncovered: 0 });
+    assert!(summary.get("fieldCheck").is_none(), "다 모았으면 싣지 않는다");
+    add_to_summary(&mut summary, Outcome { entries: Vec::new(), uncovered: 3 });
+    assert_eq!(summary["fieldCheck"], json!({ "partial": true, "uncovered": 3 }));
+    assert_eq!(summary["count"], 0, "잃음 수는 그대로 — 붙이는 쪽이 고른다");
 }

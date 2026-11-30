@@ -2770,3 +2770,39 @@ fn recipe_field_ids_are_renumbered_when_they_collide_with_a_memo_outside_the_ran
     assert_eq!(ids.len(), 1);
     assert_ne!(ids[0], memo, "메모 번호는 비켜 간다");
 }
+
+#[test]
+fn overwriting_a_paragraph_end_link_keeps_the_empty_link_through_save() {
+    // 11단계 S2(업스트림 #9630 의 덮어 치기 꼴): 문단 끝 링크의 글 전부를 덮어 치면 링크는 빈 범위 [4..4] 로 글 앞에 남는다(덮어
+    // 친 글은 링크 밖 — 지금 규칙). 원시 위치가 빈 링크의 두 슬롯 앞에 들어가 범위와 거꾸로 되면, HWPX 는 저장만으로, HWP 는 같은
+    // 문단에 그림을 넣으면 저장에서 링크가 사라졌다. 0001 이 문단 끝 빈 하이퍼링크의 두 슬롯 뒤에 넣는다.
+    use crate::document_core::hyperlink::HyperlinkTarget;
+    let links = |c: &DocumentCore| -> Vec<(usize, usize)> {
+        c.collect_all_fields().iter().filter(|f| f.field.field_type == crate::model::control::FieldType::Hyperlink)
+            .map(|f| { let p = &c.document.sections[0].paragraphs[f.location.para_index]; let r = &p.field_ranges[f.field_range_index]; (r.start_char_idx, r.end_char_idx) }).collect()
+    };
+    let raw = |c: &DocumentCore| { let p = &c.document.sections[0].paragraphs[0]; (p.text.clone(), p.char_offsets.clone()) };
+    for hwpx in [false, true] {
+        for picture in [false, true] {
+            let mut start = blank();
+            if hwpx {
+                start = DocumentCore::from_bytes(&start.export_hwpx_native().unwrap()).unwrap();
+            }
+            let mut c = CollabCore::new(start);
+            c.insert_text_native(0, 0, 0, "앞 글 링크").unwrap();
+            c.insert_hyperlink_native(&HyperlinkTarget::body(0, 0), 4, 6, "https://example.com/a").unwrap();
+            c.replace_body_text_local_native(0, 0, 4, 2, "새글").unwrap();
+            assert_eq!(links(&c), vec![(4, 4)], "시험의 전제: 덮어 친 글은 링크 밖, 링크는 빈 범위");
+            if picture {
+                c.insert_picture_native(0, 0, 5, &[], &RED_PNG, 1500, 1500, 1, 1, "png", "", None, None).unwrap();
+            }
+            let tag = format!("{} {}", if hwpx { "HWPX" } else { "HWP" }, if picture { "덮어 친 뒤 그림" } else { "덮어 치기만" });
+            let bytes = if hwpx { c.export_hwpx_native().unwrap() } else { c.export_hwp_native().unwrap() };
+            let saved = DocumentCore::from_bytes(&bytes).unwrap();
+            assert_eq!(links(&saved), links(&c), "{tag}: 저장본에도 빈 링크가 남는다");
+            assert_eq!(raw(&saved), raw(&c), "{tag}: 메모리 원시 위치 = 저장본");
+            let (_, report) = c.export_state_with_report().unwrap();
+            assert_eq!(report["count"], 0, "{tag}: 잃음 보고 없음 {report}");
+        }
+    }
+}

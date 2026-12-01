@@ -9,7 +9,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
-import { startServer } from '../server.mjs';
+import { startServer, summarizeContentLoss } from '../server.mjs';
 import { DEFAULT_PKG } from '../canonical.mjs';
 import { LocalDocStore } from '../doc-store.mjs';
 import { hs256Auth } from '../auth.mjs';
@@ -80,4 +80,11 @@ test('block: fieldListChanged 도 잃음으로 센다 — 내려받기 422, 사�
     assert.equal(metaOf(dataDir, dir).docSeq, null, '저장본을 쓰지 않았다');
     assert.ok(!existsSync(path.join(dataDir, dir, 'doc.hwpx')));
   });
+});
+
+test('11단계 S3: 엔진이 끝내 모으지 못한 자리가 있으면 fieldCheck 를 그대로 넘긴다(잃음 수에는 넣지 않음)', () => {
+  const base = { count: 0, losses: [], known: 0 };
+  assert.deepEqual(summarizeContentLoss(base), { count: 0, losses: [], known: 0 }, '다 모았으면 싣지 않는다');
+  assert.deepEqual(summarizeContentLoss({ ...base, fieldCheck: { partial: true, uncovered: 2 } }), { count: 0, losses: [], known: 0, fieldCheck: { partial: true, uncovered: 2 } });
+  assert.deepEqual(summarizeContentLoss({ ...base, fieldCheck: { partial: false } }), base, 'partial 이 아니면 싣지 않는다');
 });

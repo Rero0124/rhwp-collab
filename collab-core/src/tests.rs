@@ -2806,3 +2806,78 @@ fn overwriting_a_paragraph_end_link_keeps_the_empty_link_through_save() {
         }
     }
 }
+
+/// 11단계 S2 보강: 문단 0 의 필드(종류, 범위)와 원시 위치 — 메모리와 저장본을 견준다
+fn s2_fields_and_raw(c: &DocumentCore) -> (Vec<(String, usize, usize)>, String, Vec<u32>) {
+    let p = &c.document.sections[0].paragraphs[0];
+    let mut fields: Vec<(String, usize, usize)> = p.field_ranges.iter().filter_map(|r| match p.controls.get(r.control_idx) {
+        Some(crate::model::control::Control::Field(f)) => Some((f.field_type_str().to_string(), r.start_char_idx, r.end_char_idx)),
+        _ => None,
+    }).collect();
+    fields.sort();
+    (fields, p.text.clone(), p.char_offsets.clone())
+}
+
+#[test]
+fn overwriting_a_whole_paragraph_link_keeps_the_empty_link_through_save() {
+    // 11단계 S2 보강: 링크가 문단 글 전부이면 덮어 칠 때 문단 글이 비어, 글 넣기가 "글이 빈 문단" 갈래로 간다. 그 갈래는 원시 위치를
+    // 컨트롤 수 × 8 로 두어 빈 링크의 끝 표지(컨트롤이 아님)를 세지 않았다 — 글이 원시 축에서 링크 안에 들어가, 같은 문단에 그림을
+    // 넣으면 저장에서 링크가 사라졌다(HWP·HWPX). 0001 이 빈 하이퍼링크의 끝 표지도 건너뛴다.
+    use crate::document_core::hyperlink::HyperlinkTarget;
+    for hwpx in [false, true] {
+        for replace in [true, false] {
+            for picture in [false, true] {
+                let mut start = blank();
+                if hwpx {
+                    start = DocumentCore::from_bytes(&start.export_hwpx_native().unwrap()).unwrap();
+                }
+                let mut c = CollabCore::new(start);
+                c.insert_text_native(0, 0, 0, "링크").unwrap();
+                c.insert_hyperlink_native(&HyperlinkTarget::body(0, 0), 0, 2, "https://example.com/a").unwrap();
+                if replace {
+                    c.replace_body_text_local_native(0, 0, 0, 2, "새글").unwrap();
+                } else {
+                    c.delete_text_native(0, 0, 0, 2).unwrap();
+                    c.insert_text_native(0, 0, 0, "새글").unwrap();
+                }
+                assert_eq!(s2_fields_and_raw(&c).0, vec![("hyperlink".to_string(), 0, 0)], "시험의 전제: 링크는 빈 범위로 글 앞");
+                if picture {
+                    c.insert_picture_native(0, 0, 1, &[], &RED_PNG, 1500, 1500, 1, 1, "png", "", None, None).unwrap();
+                }
+                let tag = format!("{} {} {}", if hwpx { "HWPX" } else { "HWP" }, if replace { "덮어 치기" } else { "지운 뒤 치기" }, if picture { "그림" } else { "그림 없음" });
+                let bytes = if hwpx { c.export_hwpx_native().unwrap() } else { c.export_hwp_native().unwrap() };
+                let saved = DocumentCore::from_bytes(&bytes).unwrap();
+                assert_eq!(s2_fields_and_raw(&saved), s2_fields_and_raw(&c), "{tag}: 메모리 = 저장본(필드·글·원시 위치)");
+                let (_, report) = c.export_state_with_report().unwrap();
+                assert_eq!(report["count"], 0, "{tag}: 잃음 보고 없음 {report}");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_emptied_paragraph_with_a_link_and_a_click_here_field_keeps_both_raw_positions() {
+    // S2 보강의 곁: 글이 빈 문단에 빈 링크와 빈 누름틀이 함께 있을 때 친 글 — 누름틀은 친 글을 품고(범위가 늘고) 링크는 글 앞에
+    // 남는다. 원시 위치가 두 필드의 범위와 맞아 저장본과 같아야 한다.
+    use crate::document_core::hyperlink::HyperlinkTarget;
+    for hwpx in [false, true] {
+        let mut start = blank();
+        if hwpx {
+            start = DocumentCore::from_bytes(&start.export_hwpx_native().unwrap()).unwrap();
+        }
+        let mut c = CollabCore::new(start);
+        c.insert_text_native(0, 0, 0, "링크").unwrap();
+        c.insert_hyperlink_native(&HyperlinkTarget::body(0, 0), 0, 2, "https://example.com/a").unwrap();
+        c.insert_click_here_field_at(0, 0, 2, "안내", "", "f", true).unwrap();
+        c.delete_text_native(0, 0, 0, 2).unwrap();
+        let before = s2_fields_and_raw(&c);
+        assert_eq!(before.1, "", "시험의 전제: 글이 빈 문단");
+        assert_eq!(before.0.len(), 2, "시험의 전제: 빈 링크와 빈 누름틀 {:?}", before.0);
+        c.insert_text_native(0, 0, 0, "새글").unwrap();
+        let tag = if hwpx { "HWPX" } else { "HWP" };
+        for (format, bytes) in [("HWP", c.export_hwp_native().unwrap()), ("HWPX", c.export_hwpx_native().unwrap())] {
+            let saved = DocumentCore::from_bytes(&bytes).unwrap();
+            assert_eq!(s2_fields_and_raw(&saved), s2_fields_and_raw(&c), "{tag} 문서 → {format} 저장: 메모리 = 저장본");
+        }
+    }
+}

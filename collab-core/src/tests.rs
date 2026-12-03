@@ -2881,3 +2881,108 @@ fn an_emptied_paragraph_with_a_link_and_a_click_here_field_keeps_both_raw_positi
         }
     }
 }
+
+/// 문단 0 의 하이퍼링크 범위·도형 글자 자리·글·원시 위치(S2 뒤 시험용)
+fn s2_link_shape_raw(c: &DocumentCore) -> (Vec<(usize, usize)>, Option<usize>, String, Vec<u32>) {
+    use crate::model::control::{Control, FieldType};
+    let p = &c.document.sections[0].paragraphs[0];
+    let links = p.field_ranges.iter().filter(|r| matches!(p.controls.get(r.control_idx), Some(Control::Field(f)) if f.field_type == FieldType::Hyperlink)).map(|r| (r.start_char_idx, r.end_char_idx)).collect();
+    let shape = p.controls.iter().zip(p.control_text_positions()).find_map(|(c, pos)| matches!(c, Control::Shape(_)).then_some(pos));
+    (links, shape, p.text.clone(), p.char_offsets.clone())
+}
+
+#[test]
+fn typing_after_an_inline_shape_at_an_empty_link_preserves_both_through_save() {
+    // 11단계 S2 뒤(업스트림 #9697 메인테이너 보완 2c42a932 의 회귀 시험을 옮김): 빈 링크와 같은 자리의 인라인 도형 직후(개체 뒤
+    // 입력)에 치면, 후행 컨트롤로 이미 센 링크 시작 표지를 다시 세지 않는다. 두 번 세면 HWP 를 다시 열면 원시 위치가 다르고, HWPX
+    // 를 다시 열면 빈 링크가 한 글자 뒤로 갔다.
+    use crate::document_core::hyperlink::HyperlinkTarget;
+    let mut c = CollabCore::new(blank());
+    c.insert_text_native(0, 0, 0, "앞링크").unwrap();
+    c.insert_hyperlink_native(&HyperlinkTarget::body(0, 0), 1, 3, "https://example.com/a").unwrap();
+    c.create_shape_control_native(0, 0, 3, 3000, 2000, 0, 0, true, "Square", "rectangle", false, false, &[]).unwrap();
+    c.delete_text_native(0, 0, 1, 2).unwrap();
+    let (links, shape, _, _) = s2_link_shape_raw(&c);
+    assert_eq!((links, shape), (vec![(1, 1)], Some(1)), "시험의 전제: 빈 링크와 도형이 글자 자리 1");
+    let (off, after) = crate::document_core::helpers::logical_to_text_offset(&c.document.sections[0].paragraphs[0], 2);
+    assert_eq!((off, after), (1, true), "시험의 전제: 논리 끝은 본문 한 글자와 인라인 도형 하나 뒤(개체 뒤 입력)");
+    c.insert_text_at_caret_native(0, 0, off, after, "새").unwrap();
+    let edited = s2_link_shape_raw(&c);
+    assert_eq!(edited.2, "앞새");
+    assert_eq!((edited.0.clone(), edited.1), (vec![(1, 1)], Some(1)), "도형은 새 글자 앞, 링크는 빈 범위 그대로");
+    for (format, bytes) in [("HWP", c.export_hwp_native().unwrap()), ("HWPX", c.export_hwpx_native().unwrap())] {
+        assert_eq!(s2_link_shape_raw(&DocumentCore::from_bytes(&bytes).unwrap()), edited, "{format}: 메모리 = 저장본(링크·도형 자리·글·원시 위치)");
+    }
+}
+
+#[test]
+fn typing_around_an_inline_shape_in_an_emptied_paragraph_with_an_empty_link_matches_the_saved_document() {
+    // 11단계 S2 뒤: "글이 빈 문단" 갈래(empty_link_ends)에도 같은 중복이 있는지 — 문단 글 전부인 링크 뒤에 인라인 도형을 두고 링크
+    // 글을 지워 빈 문단에 [빈 링크, 도형] 만 남긴 뒤, 도형 뒤(개체 뒤 입력)와 앞에 친다. 그 갈래는 컨트롤 수(링크 시작 표지를 한 번
+    // 셈) + 빈 링크 끝 표지라 시작 표지를 두 번 세지 않는다.
+    use crate::document_core::hyperlink::HyperlinkTarget;
+    for logical in [1usize, 0] {
+        let mut c = CollabCore::new(blank());
+        c.insert_text_native(0, 0, 0, "링크").unwrap();
+        c.insert_hyperlink_native(&HyperlinkTarget::body(0, 0), 0, 2, "https://example.com/a").unwrap();
+        c.create_shape_control_native(0, 0, 2, 3000, 2000, 0, 0, true, "Square", "rectangle", false, false, &[]).unwrap();
+        c.delete_text_native(0, 0, 0, 2).unwrap();
+        let (links, shape, text, _) = s2_link_shape_raw(&c);
+        assert_eq!((links, shape, text.as_str()), (vec![(0, 0)], Some(0), ""), "시험의 전제: 글이 빈 문단에 빈 링크와 도형");
+        let (off, after) = crate::document_core::helpers::logical_to_text_offset(&c.document.sections[0].paragraphs[0], logical);
+        c.insert_text_at_caret_native(0, 0, off, after, "새").unwrap();
+        let edited = s2_link_shape_raw(&c);
+        let tag = if logical == 1 { "도형 뒤" } else { "도형 앞" };
+        assert_eq!(edited.0, vec![(0, 0)], "{tag}: 링크는 빈 범위로 글 앞");
+        for (format, bytes) in [("HWP", c.export_hwp_native().unwrap()), ("HWPX", c.export_hwpx_native().unwrap())] {
+            assert_eq!(s2_link_shape_raw(&DocumentCore::from_bytes(&bytes).unwrap()), edited, "{tag} {format}: 메모리 = 저장본");
+        }
+    }
+}
+
+#[test]
+fn typing_before_an_inline_shape_after_a_link_end_keeps_raw_slots() {
+    // 11단계 S2 뒤(#9630 의 개체 앞 넣기 꼴): 글자처럼 놓인 도형 바로 앞에 치면 "개체 앞 넣기" 갈래가 글을 개체 앞에 둔다. 그 자리에서
+    // 끝나는 링크의 끝 표지와 개체보다 앞선 빈 링크의 끝 표지(컨트롤이 아님)는 세지 않아, 글이 원시 축에서 링크 안(끝 표지 앞)에
+    // 들어가 저장본과 원시 위치가 8 어긋났다. 경계 글을 품는 누름틀은 그대로다.
+    use crate::document_core::hyperlink::HyperlinkTarget;
+    // (이름, 글, 필드(링크면 Some(범위), 누름틀이면 None — 누름틀 자리), 도형 자리, 지울 범위, 칠 논리 자리)
+    type Case = (&'static str, &'static str, Result<(usize, usize), usize>, usize, Option<(usize, usize)>, usize);
+    let cases: [Case; 5] = [
+        ("빈 문단의 빈 링크, 도형 앞", "링크", Ok((0, 2)), 2, Some((0, 2)), 0),
+        ("앞 글 + 빈 링크, 도형 앞", "앞링크", Ok((1, 3)), 3, Some((1, 2)), 1),
+        ("링크 끝 = 도형 자리, 도형 앞", "앞링크", Ok((1, 3)), 3, None, 3),
+        ("빈 누름틀, 도형 앞(품음)", "앞", Err(1), 1, None, 1),
+        ("누름틀 끝 = 도형 자리, 도형 앞(품음)", "앞", Err(1), 1, None, 1),
+    ];
+    for (name, text, field, shape_at, del, logical) in cases {
+        let mut c = CollabCore::new(blank());
+        c.insert_text_native(0, 0, 0, text).unwrap();
+        match field {
+            Ok((a, b)) => {
+                c.insert_hyperlink_native(&HyperlinkTarget::body(0, 0), a, b, "https://example.com/a").unwrap();
+            }
+            Err(at) => {
+                c.insert_click_here_field_at(0, 0, at, "안내", "", "f", true).unwrap();
+                if name.starts_with("누름틀 끝") {
+                    c.insert_text_native(0, 0, at, "값").unwrap();
+                }
+            }
+        }
+        let shape_at = if name.starts_with("누름틀 끝") { shape_at + 1 } else { shape_at };
+        c.create_shape_control_native(0, 0, shape_at, 3000, 2000, 0, 0, true, "Square", "rectangle", false, false, &[]).unwrap();
+        if let Some((a, n)) = del {
+            c.delete_text_native(0, 0, a, n).unwrap();
+        }
+        let logical = if name.starts_with("누름틀 끝") { logical + 1 } else { logical };
+        let (off, after) = crate::document_core::helpers::logical_to_text_offset(&c.document.sections[0].paragraphs[0], logical);
+        assert!(!after, "{name}: 시험의 전제 — 도형 앞에 친다");
+        c.insert_text_at_caret_native(0, 0, off, after, "새").unwrap();
+        let fields = |d: &DocumentCore| -> Vec<(usize, usize)> { let p = &d.document.sections[0].paragraphs[0]; p.field_ranges.iter().map(|r| (r.start_char_idx, r.end_char_idx)).collect() };
+        let mem = (s2_link_shape_raw(&c), fields(&c));
+        for (format, bytes) in [("HWP", c.export_hwp_native().unwrap()), ("HWPX", c.export_hwpx_native().unwrap())] {
+            let saved = DocumentCore::from_bytes(&bytes).unwrap();
+            assert_eq!((s2_link_shape_raw(&saved), fields(&saved)), mem, "{name} {format}: 메모리 = 저장본(필드·도형 자리·글·원시 위치)");
+        }
+    }
+}

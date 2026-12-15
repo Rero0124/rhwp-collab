@@ -13,7 +13,7 @@ import { ENGINE_FINGERPRINT } from '../engine/catalog.ts';
 import { base64ToBytes, bytesToBase64 } from '../engine/codec.ts';
 import { AuthSession, buildHello, classifyUnauthorized, editLevel, type SessionUser, type TokenProvider, type UnauthorizedReason } from './auth.ts';
 import type { RoundtripResult } from './roundtrip.ts';
-import type { LimitedMessage, LogItem, ServerMessage, WelcomeMessage } from './protocol.ts';
+import type { DemoInfo, LimitedMessage, LogItem, ServerMessage, WelcomeMessage } from './protocol.ts';
 import { leaveText, resyncCauseText } from './texts.ts';
 
 // ── 바깥에서 받는 것 ─────────────────────────────────────────────────────
@@ -126,8 +126,10 @@ export type Notice =
   /** 10단계 R10: 잃음 보고로 서버가 저장본을 쓰지 않는다(count 곳, codes 종류) · 다시 쓴다(cleared) */
   | { code: 'content-loss'; count: number; codes: string[] }
   | { code: 'content-loss-cleared' }
-  /** 9단계 P5: 서버의 연결 수 한도에 걸렸다(scope: user = 같은 사람, address = 같은 주소) — retryAfterMs 뒤 다시 붙는다 */
-  | { code: 'limited'; scope: 'address' | 'user'; retryAfterMs: number }
+  /** 9단계 P5: 서버의 연결 수 한도에 걸렸다(scope: user = 같은 사람, address = 같은 주소, room = 데모 방의 참여자 수) — retryAfterMs 뒤 다시 붙는다 */
+  | { code: 'limited'; scope: 'address' | 'user' | 'room'; retryAfterMs: number }
+  /** 12단계 T3: 데모 서버의 방이다 — 문서는 곧 지워진다(처음 들어올 때 한 번) */
+  | { code: 'demo'; demo: DemoInfo }
   /** 9단계 Q7: 서버가 판 올리기를 준비한다 — 곧 끊긴다 */
   | { code: 'draining' };
 
@@ -342,6 +344,8 @@ export class CollabSession {
   /** 8단계 E4: 지금 방이 원래 암호 문서였나(welcome 마다 다시 정한다) */
   private _encryptedSource = false;
   private roundtripNoticed = false;
+  /** 12단계 T3: 데모 방 안내를 한 번만 */
+  private demoNoticed = false;
   /** 10단계 R10: 알린 잃음 보고(같은 것을 welcome·알림으로 거듭 받아도 한 번만) — null 이면 막혀 있지 않음 */
   private contentLossNoticed: string | null = null;
   private transport: Transport | null = null;
@@ -633,6 +637,7 @@ export class CollabSession {
     if (msg.encryptedSource) this.noticeEncrypted();
     if (msg.roundtrip && msg.roundtrip.ok !== true) this.noticeRoundtrip(msg.roundtrip);
     if (msg.contentLoss) this.noticeContentLoss(msg.contentLoss.count, msg.contentLoss.codes);
+    if (msg.demo && typeof msg.demo === 'object') this.noticeDemo(msg.demo);
     if (typeof msg.maxMessageBytes === 'number') this.maxMessageBytes = msg.maxMessageBytes;
     if (typeof msg.generation === 'number') this.generation = msg.generation;
     // S3-4: 다시 붙었는데 서버가 따라잡기를 못 해 주면(기준점이 그 뒤로 옮겨 감) 재동기화와 같다 — 미확정을 버린다.
@@ -828,6 +833,14 @@ export class CollabSession {
     this.encryptedNoticed = true;
     this.notice({ code: 'encrypted-source' });
   }
+  /** 12단계 T3: 데모 서버의 방 — 처음 들어올 때 한 번(재동기화·다시 붙기의 welcome 마다 되풀이하지 않는다) */
+  private noticeDemo(demo: DemoInfo): void {
+    if (this.demoNoticed) return;
+    this.demoNoticed = true;
+    const expiresAt = typeof demo.expiresAt === 'string' && Number.isFinite(Date.parse(demo.expiresAt)) ? demo.expiresAt : undefined;
+    const idleMs = Number.isFinite(demo.idleMs) && (demo.idleMs as number) > 0 ? demo.idleMs : undefined;
+    this.notice({ code: 'demo', demo: { ...(expiresAt ? { expiresAt } : {}), ...(idleMs ? { idleMs } : {}) } });
+  }
   /** 6단계 S2: 방을 열 때의 왕복 점검에 경고가 있던 문서 — 처음 들어올 때 한 번 */
   private noticeRoundtrip(result: RoundtripResult): void {
     if (this.roundtripNoticed) return;
@@ -950,7 +963,7 @@ export class CollabSession {
     const wait = Number.isFinite(msg.retryAfterMs) && msg.retryAfterMs > 0 ? Math.min(msg.retryAfterMs, 10 * 60_000) : RECONNECT_MAX_MS;
     if (msg.what === 'connections') {
       this.limitedRetryMs = wait;
-      this.notice({ code: 'limited', scope: msg.scope === 'user' ? 'user' : 'address', retryAfterMs: wait });
+      this.notice({ code: 'limited', scope: msg.scope === 'user' || msg.scope === 'room' ? msg.scope : 'address', retryAfterMs: wait });
       this.log('warn', `서버 연결 수 한도(${msg.scope ?? '?'}) — ${Math.round(wait / 1000)}초 뒤 다시 연결`);
       return;
     }

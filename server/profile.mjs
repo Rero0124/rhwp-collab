@@ -21,6 +21,8 @@
 //     저장 알림 주소가 https 가 아님(COLLAB_WEBHOOK_URL — 9단계 Q1, 이 컴퓨터 안의 주소는 뺀다), 로그에 방 이름·sub·표시 이름을
 //     그대로 남김(COLLAB_LOG_IDS=plain — 9단계 Q8, 운영 꼴 기본은 hash), 모든 방 토큰으로 방에 들어감(COLLAB_WILDCARD_ROOM=any — 9단계 Q13),
 //     block 이 올린 원본과 견주지 못한 문서도 만듦(COLLAB_ROUNDTRIP_SOURCE=optional — 10단계 R1), HWP3 받음(COLLAB_ALLOW_HWP3=1 — 10단계 R3)
+//   12단계 T3 데모 꼴(COLLAB_DEMO=1, server/demo.mjs)은 운영 꼴 위에 얹는다 — 위 검사를 그대로 받고, 출처 목록만 없어도 된다(없으면
+//     같은 출처만 받는다 — 목록을 준 운영 꼴보다 좁다). 데모만의 거절(저장소·서버가 토큰을 만들 수 없는 확인 방식·정본 꺼짐)은 server.mjs 가 본다
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { isLoopback } from './auth.mjs';
@@ -41,7 +43,7 @@ export function pkgHasRoundtripCheck(pkg) {
  * 설정, 운영 꼴에서는 받아들인 위험(둘 다 시작할 때 한 줄로 남긴다). 값은 startServer 가 받은 그대로다.
  */
 export function checkProfile({
-  profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, host,
+  profile, demo = false, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, host,
   roundtripSource = 'require', allowHwp3 = profile !== 'production',
   allowDistribution = false, encryptedDownload = 'require', stored = false, retentionDays = null, webhookUrl = null, logIdsMode = null, embedOrigins = [],
   contentLossMode = profile === 'production' ? 'block' : 'warn',
@@ -85,7 +87,7 @@ export function checkProfile({
     if (editorStart === 'on') risky.push('편집기에서 고친 문서로 공동편집을 시작함(COLLAB_EDITOR_START=on — 원본 대조 없이 방이 됨)');
     if (!authOn) errors.push('인증이 꺼져 있다 — COLLAB_AUTH(hs256 | url)를 정한다');
     if (builtIn && auth.strict !== true) errors.push('권한도 역할도 없는 토큰을 edit 로 보는 확인 방식이다 — 직접 만든 hs256Auth·urlAuth 는 { strict: true } 로 만든다');
-    if (!originsGiven) errors.push('COLLAB_ALLOWED_ORIGINS(편집기를 여는 페이지의 출처, 쉼표로 구분)가 없다');
+    if (!originsGiven && !demo) errors.push('COLLAB_ALLOWED_ORIGINS(편집기를 여는 페이지의 출처, 쉼표로 구분)가 없다');
     if (recheckOff) errors.push('url 확인인데 연결 중 다시 묻기를 껐다 — COLLAB_AUTH_RECHECK 를 0 보다 크게 둔다');
     if (roundtripBlockBroken) errors.push(`${canonical ? 'COLLAB_ROUNDTRIP=block 인데 이 빌드에 왕복 점검 보조가 없다' : 'COLLAB_ROUNDTRIP=block 인데 정본(COLLAB_CANONICAL)이 꺼져 있다'} — 운영 꼴 기본은 block 이다. 점검 없이 띄우려면 COLLAB_ROUNDTRIP=warn 또는 off 를 받아들인 위험으로 고른다`);
     if (embedOrigins.length === 0) errors.push('COLLAB_EMBED_ORIGINS(편집기를 iframe 으로 넣을 페이지의 출처 — 넣지 않으면 none, 같은 출처만이면 self)가 없다');

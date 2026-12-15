@@ -7,6 +7,11 @@
 //   POST /admin/disconnect       본문 {room?, sub?, until?} → 200 {disconnected, revoked} — 관리 키만(9단계 P3·10단계 R4, 서버끼리)
 //   GET  /admin/rooms            → 200 {rooms: [{room, loaded, seq, generation, savedSeq, docLoss?}]} — 관리 키만(10단계 R12)
 //   GET  그 밖                    staticDir 의 정적 파일(빌드한 studio). 없으면 404
+//   12단계 T3 데모 꼴(demo 를 줄 때만 — server/demo.mjs):
+//   GET  / (?collab 없이), /demo  데모 첫 화면(server/public/demo.html). ?collab 이 있는 / 는 그대로 편집기
+//   GET  /demo/info               → 200 {samples, maxUploadBytes, idleMs, maxAgeMs, maxParticipants}
+//   POST /demo/rooms              본문 {sample} → 201 {room, sample, expiresAt, idleMs, links}
+//   POST /demo/upload             본문 = HWP/HWPX 바이트(demo.maxUploadBytes 까지) → 201 {room, expiresAt, idleMs, links}
 //
 // 인증·방 처리는 server.mjs 가 넘기는 api 가 한다. 여기서는 경로, 본문 상한, 오류 응답, 정적 파일만 다룬다.
 import { createReadStream, promises as fs } from 'node:fs';
@@ -96,22 +101,27 @@ function closeUnread(req, res) {
   return { connection: 'close' };
 }
 
-/** 본문을 상한까지 읽는다. 넘으면 413 — 다 읽지 않고 끊는다. */
-function readBody(req, limit) {
+/**
+ * 본문을 상한까지 읽는다. 넘으면 413 — 다 읽지 않고 끊는다. keepOpen(12단계 T3 데모 올리기)이면 끊지 않고 읽기만 멈춘다 — 부른 쪽이
+ * closeUnread 로 답을 보낸 뒤 닫는다(브라우저가 413 답을 읽게).
+ */
+function readBody(req, limit, { keepOpen = false } = {}) {
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > limit) return reject(new HttpError(413, 'too-large', `본문이 상한 ${limit}바이트를 넘는다`, { limit }));
     const chunks = [];
     let size = 0;
-    req.on('data', (chunk) => {
+    const onData = (chunk) => {
       size += chunk.length;
       if (size > limit) {
+        req.removeListener('data', onData);
         reject(new HttpError(413, 'too-large', `본문이 상한 ${limit}바이트를 넘는다`, { limit }));
-        req.destroy();
+        if (!keepOpen) req.destroy();
         return;
       }
       chunks.push(chunk);
-    });
+    };
+    req.on('data', onData);
     req.on('end', () => resolve(Buffer.concat(chunks)));
     req.on('error', reject);
   });
@@ -177,12 +187,18 @@ const EMBED_ONLY_PAGE = `<!doctype html><html lang="ko"><head><meta charset="utf
 @media (prefers-color-scheme:dark){body{background:#14171c;color:#e6e9ef}}main{max-width:520px;padding:24px 16px;text-align:center}</style></head>
 <body><main><h1 style="font-size:20px">이 편집기는 연결된 시스템 안에서만 열 수 있습니다</h1><p>문서를 연 시스템의 화면으로 돌아가 다시 열어 주세요.</p></main></body></html>`;
 
+/** 12단계 T3: 데모 방 만들기 본문({sample}) 상한 */
+const DEMO_JSON_BYTES = 4 * 1024;
+
 /**
  * @param {object} opts
  * @param {null | { origins: string[] }} [opts.embedOnly] 6단계 S3 부품 전용 모드: 편집기 HTML 에 CSP frame-ancestors, 최상위
  *   탐색(Sec-Fetch-Dest: document)은 403 안내 페이지, 업로드 페이지 끔
+ * @param {null | { page: string, pageCsp: string|null, maxUploadBytes: number, info(): object,
+ *   before(req): Promise<{release(): void}>, createSample(req, body): Promise<object>, upload(req, body): Promise<object> }} [opts.demo]
+ *   12단계 T3 데모 꼴(server/demo.mjs) — 주면 데모 첫 화면과 /demo/… 끝점을 받고, 업로드 페이지(/upload)는 내주지 않는다
  */
-export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originAllowed, log, health = () => ({}), embedOnly = null, htmlCsp = null, uploadCsp = null, logPath = (p) => p }) {
+export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originAllowed, log, health = () => ({}), embedOnly = null, htmlCsp = null, uploadCsp = null, logPath = (p) => p, demo = null }) {
   // 9단계 P7: 편집기 HTML 의 정책(끼워 쓰기 출처 목록의 frame-ancestors, COLLAB_CSP). 주지 않으면 부품 전용 모드의 frame-ancestors 만
   const editorPolicy = htmlCsp ?? (embedOnly ? `frame-ancestors ${embedOnly.origins.join(' ')}` : null);
   const frameAncestors = editorPolicy ? { 'content-security-policy': editorPolicy } : {};
@@ -251,6 +267,29 @@ export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originA
         }
         return sendJson(res, 200, await api.deleteRoom(req, room));
       }
+      // 12단계 T3: 데모 방 만들기 — 본문을 읽기 전에 서버 상태·방 수·주소마다 묶음을 보고, 거절하면 본문을 읽지 않고 닫는다
+      if (demo && (pathname === '/demo/rooms' || pathname === '/demo/upload')) {
+        if (req.method !== 'POST') return sendJson(res, 405, { error: 'method' }, { allow: 'POST' });
+        if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' }, closeUnread(req, res));
+        const upload = pathname === '/demo/upload';
+        let ticket;
+        try {
+          ticket = await demo.before(req);
+        } catch (error) {
+          return sendError(res, error, closeUnread(req, res));
+        }
+        try {
+          let body;
+          try {
+            body = await readBody(req, upload ? demo.maxUploadBytes : DEMO_JSON_BYTES, { keepOpen: true });
+          } catch (error) {
+            return sendError(res, error, closeUnread(req, res));
+          }
+          return sendJson(res, 201, upload ? await demo.upload(req, body) : await demo.createSample(req, body));
+        } finally {
+          ticket.release();
+        }
+      }
       if (pathname === '/rooms') {
         if (req.method !== 'POST') return sendJson(res, 405, { error: 'method' }, { allow: 'POST' });
         if (!originAllowed(req)) return sendJson(res, 403, { error: 'origin' }, closeUnread(req, res));
@@ -297,7 +336,13 @@ export function createHttpHandler({ api, staticDir = null, maxBodyBytes, originA
       // 서버 상태와 설정 요약(비밀이 아닌 것만) — studio 의 공동편집 시작 메뉴가 메뉴를 보일지·토큰이 필요한지 정한다
       // 비밀이 아니므로 다른 출처(개발용 편집기 서버 등)에서도 읽게 둔다 — 쿠키 없이, 읽기만
       if (pathname === '/healthz') return sendJson(res, 200, { ok: true, ...health() }, { 'access-control-allow-origin': '*' });
-      if ((pathname === '/upload' || pathname === '/upload.html') && !embedOnly) {
+      // 12단계 T3: 데모 첫 화면 — /demo, 그리고 편집기 링크(?collab)가 아닌 / (주소만 치고 들어온 사람)
+      if (demo && (pathname === '/demo' || (pathname === '/' && !url.searchParams.has('collab')))) {
+        const stat = await fs.stat(demo.page);
+        return serveFile(req, res, { file: demo.page, stat }, { headers: demo.pageCsp ? { 'content-security-policy': demo.pageCsp } : {} });
+      }
+      if (demo && pathname === '/demo/info') return sendJson(res, 200, demo.info(), { 'cache-control': 'no-store' });
+      if ((pathname === '/upload' || pathname === '/upload.html') && !embedOnly && !demo) {
         const stat = await fs.stat(UPLOAD_PAGE);
         return serveFile(req, res, { file: UPLOAD_PAGE, stat }, { headers: uploadCsp ? { 'content-security-policy': uploadCsp } : {} });
       }

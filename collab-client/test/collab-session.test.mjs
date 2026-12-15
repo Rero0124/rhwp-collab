@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { loadWasm, blankBytes, paragraphs } from './support/harness.mjs';
-import { CollabSession, randomClientId, noticeTexts, leftBanner, resyncCauseText, contentLossText, CONTENT_LOSS_CLEARED_NOTICE } from '../src/session/index.ts';
+import { CollabSession, randomClientId, noticeTexts, leftBanner, resyncCauseText, contentLossText, CONTENT_LOSS_CLEARED_NOTICE, DEMO_NOTICE } from '../src/session/index.ts';
 import { utf8Length } from '../src/session/collab-session.ts';
 import { bytesToBase64 } from '../src/engine/codec.ts';
 import { ENGINE_FINGERPRINT } from '../src/engine/catalog.ts';
@@ -726,6 +726,36 @@ test('10단계 R10 잃음 보고로 저장본을 쓰지 않음: welcome·content
   await b.net.deliver({ type: 'content-loss', seq: 1, count: 0 });
   assert.equal(b.h.notices().filter((c) => c.startsWith('content-loss')).length, 0, '막힌 적이 없으면 풀림도 없다');
   b.s.dispose();
+});
+
+test('12단계 T3 데모 방: welcome 의 demo 로 "데모 서버입니다. 문서는 곧 지워집니다"를 한 번(재동기화·다시 붙어도 되풀이 않음), 방 참여자 한도 안내', async () => {
+  const net = new FakeNet();
+  const h = fakeHost();
+  const clock = new FakeClock();
+  const s = new CollabSession({ room: 'r', name: '참여자1', clientId: 'A', transport: net.factory, host: h.host, clock });
+  s.start();
+  await net.open();
+  const expiresAt = new Date(2027, 2, 2, 12, 5).toISOString();
+  const demo = { expiresAt, idleMs: 600_000 };
+  await net.deliver({ type: 'welcome', seq: 0, base: stateWith(), log: [], user: USER, demo });
+  await net.deliver({ type: 'welcome', seq: 0, base: stateWith(), log: [], user: USER, demo, resync: true });
+  const notes = h.events.filter((e) => e.type === 'notice' && e.notice.code === 'demo');
+  assert.equal(notes.length, 1, '한 번만');
+  assert.deepEqual(notes[0].notice, { code: 'demo', demo });
+  const [line] = noticeTexts(notes[0].notice);
+  assert.equal(line.kind, 'demo');
+  assert.equal(line.text, '데모 서버입니다. 문서는 곧 지워집니다(모두 나가고 10분이 지나면, 늦어도 12시 05분에 방과 문서를 지웁니다) — 개인정보가 든 문서를 올리지 말고, 고친 문서를 남기려면 내 컴퓨터로 저장하세요');
+  // 데모 방의 참여자 수 한도(limited connections scope room) — 다른 한도와 같이 안내하고 30초 뒤 다시 붙는다
+  await net.deliver({ type: 'limited', what: 'connections', scope: 'room', retryAfterMs: 30_000 });
+  const limited = h.events.filter((e) => e.type === 'notice' && e.notice.code === 'limited').at(-1).notice;
+  assert.equal(limited.scope, 'room');
+  assert.match(noticeTexts(limited)[0].text, /^이 방에 들어온 사람이 많아 .* 30초 뒤 다시 연결합니다$/);
+  s.dispose();
+  // 데모가 아닌 방은 알리지 않고, 시각·수명을 모르는 표시면 기본 문구
+  const b = await joined();
+  assert.equal(b.h.notices().filter((c) => c === 'demo').length, 0);
+  b.s.dispose();
+  assert.equal(noticeTexts({ code: 'demo', demo: {} })[0].text, DEMO_NOTICE);
 });
 
 test('기본 문구: 안내 코드마다 줄이 있고(joined 는 두 줄), clientId 대체 생성기', () => {

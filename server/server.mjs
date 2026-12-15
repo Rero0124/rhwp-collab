@@ -7,7 +7,9 @@
 //   POST /rooms        파일로 방 만들기 (scope create)
 //   GET  /rooms/{room}/document   방의 최신 문서 파일 (room 이 맞는 토큰)
 //   GET  /upload       업로드 페이지(server/public/upload.html)
-//   GET  /healthz      {ok, auth: 확인 방식, encryptedAllowed, distributionAllowed, hwp3Allowed}
+//   GET  /healthz      {ok, auth: 확인 방식, encryptedAllowed, distributionAllowed, hwp3Allowed, demo?}
+//   12단계 T3 데모 꼴(COLLAB_DEMO=1, server/demo.mjs): GET / 와 /demo 데모 첫 화면, GET /demo/info, POST /demo/rooms {sample},
+//   POST /demo/upload (본문 = 파일) — 방은 이것으로만 만든다(POST /rooms 는 404)
 //   GET  그 밖          COLLAB_STATIC_DIR 의 정적 파일(빌드한 studio)
 // 접속 인증(5단계 D1)은 hello 에서 `auth.verify(token, room)`(server/auth.mjs)로 하고, 실패하면 unauthorized 후 닫는다.
 // 권한(scope)이 view 인 연결은 편집(ops·base)을 보낼 수 없다 — forbidden 으로 거절하고 연결은 둔다. form·comment 연결은
@@ -47,6 +49,7 @@ import {
   MAX_QUEUED_BATCHES, RateWindow, checkLimits, clientAddress, cursorFields, limitsFromEnv, wsPathMatches,
 } from './limits.mjs';
 import { assertNodeVersion } from './node-version.mjs';
+import { DEMO_DEFAULTS, DEMO_PAGE, DEMO_SAMPLES, demoAuth, demoConfig, demoFromEnv, demoLinks, loadDemoSamples } from './demo.mjs';
 
 // 9단계 Q6: .ts 를 읽기 전에 Node 판을 본다(범위 밖이면 .ts import 의 알기 어려운 오류 대신 분명한 말로 멈춘다)
 assertNodeVersion();
@@ -306,24 +309,32 @@ function tlsFromEnv(env) {
 
 export function startServer({
   port = 8787, host = '127.0.0.1', log = console.log,
-  /** 9단계 P4: 운영 꼴 — development(기본, 지금 동작) | production(닫힌 쪽이 기본, 빠진 설정이 있으면 시작하지 않음) */
-  profile = process.env.COLLAB_PROFILE || 'development',
+  /**
+   * 12단계 T3 공개 데모 꼴(server/demo.mjs): null | true | {idleMs, maxAgeMs, maxRooms, maxUploadBytes, createLimit, createWindowMs,
+   * maxParticipants, sweepMs, clock?}. 주지 않으면 COLLAB_DEMO=1 과 COLLAB_DEMO_* 에서. 운영 꼴 위에 얹는다 — 아래 기본값 몇이 바뀐다
+   */
+  demo = demoFromEnv(process.env),
+  /** 9단계 P4: 운영 꼴 — development(기본, 지금 동작) | production(닫힌 쪽이 기본, 빠진 설정이 있으면 시작하지 않음). 데모 꼴은 production */
+  profile = process.env.COLLAB_PROFILE || (demo ? 'production' : 'development'),
   delayMs = Number(process.env.COLLAB_DELAY_MS ?? 0),
-  maxMessageBytes = Number(process.env.COLLAB_MAX_MESSAGE_BYTES ?? DEFAULT_MAX_MESSAGE_BYTES),
+  maxMessageBytes = Number(process.env.COLLAB_MAX_MESSAGE_BYTES ?? (demo ? DEMO_DEFAULTS.maxMessageBytes : DEFAULT_MAX_MESSAGE_BYTES)),
   canonical = process.env.COLLAB_CANONICAL !== '0',
   pkg = process.env.COLLAB_PKG ?? DEFAULT_PKG,
   canonicalTimeoutMs = Number(process.env.COLLAB_CANONICAL_TIMEOUT_MS ?? 30_000),
   // 정본을 켜면 서버 자신의 엔진이 방의 엔진이다(정본이 그 엔진으로 재생한다). 시험용으로 바꿀 수 있다.
   engine: serverEngine = ENGINE_FINGERPRINT,
   // S3-3 영속 저장. 디렉터리를 주면 로컬 디스크 저장소를 쓴다. 정본이 있어야 한다(저장본·세대 전환 = 정본 내보내기).
-  store = process.env.COLLAB_DATA_DIR ? new LocalDocStore(process.env.COLLAB_DATA_DIR) : null,
+  // 12단계 T3: 데모 꼴은 저장소를 쓰지 않는다(주면 아래에서 시작을 거절한다)
+  store = process.env.COLLAB_DATA_DIR && !demo ? new LocalDocStore(process.env.COLLAB_DATA_DIR) : null,
   docSaveIdleMs = Number(process.env.COLLAB_DOC_SAVE_IDLE_MS ?? 5000),
   generationIdleMs = Number(process.env.COLLAB_GENERATION_IDLE_MS ?? 600_000),
   // 5단계 D1 접속 인증: { mode, verify(token, room), issue? } (server/auth.mjs). 기본은 환경 변수(COLLAB_AUTH 등) —
   // HOST 가 루프백이면 none, 아니면 설정이 없을 때 시작을 거부한다. 'none' 문자열도 받는다.
-  auth = authFromEnv(process.env, { host, warn: log, profile }),
+  // 12단계 T3: 데모 꼴에서 COLLAB_AUTH 가 없으면 실행할 때 메모리에서 만든 비밀키의 hs256
+  auth = demo && !process.env.COLLAB_AUTH ? demoAuth() : authFromEnv(process.env, { host, warn: log, profile }),
   // WebSocket 업그레이드(와 POST /rooms)의 Origin 허용 목록. 같은 출처(Origin 의 호스트 = Host 헤더)는 언제나 허용.
-  allowedOrigins = process.env.COLLAB_ALLOWED_ORIGINS ? process.env.COLLAB_ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean) : null,
+  // 12단계 T3: 데모 꼴에서 주지 않으면 빈 목록 = 같은 출처만
+  allowedOrigins = process.env.COLLAB_ALLOWED_ORIGINS ? process.env.COLLAB_ALLOWED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean) : (demo ? [] : null),
   // 5단계 D2: 빌드한 studio 를 같은 출처로 내준다
   staticDir = process.env.COLLAB_STATIC_DIR || null,
   // 5단계 D2: { cert, key } (PEM 바이트 또는 문자열) 이면 HTTPS/wss 로 뜬다
@@ -393,9 +404,10 @@ export function startServer({
   // 6단계 S3 부품 전용 모드: 바깥 시스템의 iframe 안에서만 쓰인다(허용 출처 목록이 필요하다)
   embedOnly = process.env.COLLAB_EMBED_ONLY === '1',
   // 9단계 P7: 이 목록은 부품 전용이 아니어도 편집기 HTML 의 frame-ancestors 가 된다(self·none 도 받는다, 운영 꼴은 필수)
-  embedOrigins = process.env.COLLAB_EMBED_ORIGINS ? process.env.COLLAB_EMBED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean) : [],
-  /** 9단계 P7: 편집기 HTML 의 전체 Content-Security-Policy — null | 'recommended' | 정책 문자열(server/csp.mjs) */
-  csp = process.env.COLLAB_CSP || null,
+  // 12단계 T3: 데모 꼴에서 주지 않으면 self(같은 출처의 페이지만 편집기를 넣는다 — 인쇄 등 편집기 자신의 iframe)
+  embedOrigins = process.env.COLLAB_EMBED_ORIGINS ? process.env.COLLAB_EMBED_ORIGINS.split(',').map((s) => s.trim()).filter(Boolean) : (demo ? ['self'] : []),
+  /** 9단계 P7: 편집기 HTML 의 전체 Content-Security-Policy — null | 'recommended' | 정책 문자열(server/csp.mjs). 데모 꼴 기본은 recommended */
+  csp = process.env.COLLAB_CSP || (demo ? 'recommended' : null),
   /** 9단계 P5: 연결·재동기화 한도, 서버 핑, 웹소켓 경로(server/limits.mjs LIMIT_DEFAULTS). 준 키만 기본값을 덮는다 */
   limits = limitsFromEnv(process.env),
   /** 9단계 Q3: 메모 시각에 쓰는 서버 시계(ms). 시험이 바꿔 끼운다 */
@@ -413,9 +425,17 @@ export function startServer({
   logIds = undefined,
 } = {}) {
   const lim = checkLimits(limits);
+  // 12단계 T3 데모 꼴: 운영 꼴 위에 얹는다. 문서는 메모리에만, 링크 토큰은 서버가 만든다
+  const demoCfg = demo ? demoConfig(demo) : null;
+  if (demoCfg) {
+    if (profile !== 'production') throw new Error(`데모 꼴(COLLAB_DEMO=1)은 운영 꼴 위에서만 돈다 — COLLAB_PROFILE 을 비우거나 production 으로 둔다 (지금 ${profile})`);
+    if (store || process.env.COLLAB_DATA_DIR) throw new Error('데모 꼴(COLLAB_DEMO=1)은 문서를 메모리에만 둔다 — COLLAB_DATA_DIR(저장소)을 주지 않는다');
+    if (!canonical) throw new Error('데모 꼴(COLLAB_DEMO=1)에는 정본(COLLAB_CANONICAL)이 필요하다 — 올린 문서를 검사하고 방을 만든다');
+  }
   if (store && !canonical) throw new Error('영속 저장(store)에는 정본(canonical)이 필요하다');
   if (auth === 'none') auth = noneAuth();
   if (!auth || typeof auth.verify !== 'function') throw new Error('auth 에는 verify(token, room) 가 있어야 한다');
+  if (demoCfg && typeof auth.issue !== 'function') throw new Error(`데모 꼴(COLLAB_DEMO=1)에는 서버가 링크 토큰을 만드는 hs256 이 필요하다 — COLLAB_AUTH 를 비우면 실행할 때 비밀키를 만든다 (지금 ${auth.mode})`);
   const authOn = auth.mode !== 'none';
   if (typeof adminKey === 'string') adminKey = Buffer.from(adminKey, 'utf8');
   if (webhook === undefined) webhook = webhookFromEnv(process.env, { adminKey });
@@ -461,12 +481,25 @@ export function startServer({
   /** 권한·역할 없는 토큰·확인 답을 edit 로 보지 않는다(운영 꼴, 또는 strict 로 만든 확인 방식) — 끼운 검증 함수의 답에도 */
   const strictScope = production || auth.strict === true;
   {
-    const { errors, warnings } = checkProfile({ profile, auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode, roundtripSource, editorStart, allowHwp3 });
+    const { errors, warnings } = checkProfile({ profile, demo: Boolean(demoCfg), auth, allowedOrigins, roundtripMode, canonical, pkg, authRecheckSec, invites, allowEncrypted, allowDistribution, encryptedDownload, host, stored: Boolean(store), retentionDays, webhookUrl: webhook?.url ?? null, logIdsMode: ids.mode, embedOrigins, contentLossMode, roundtripSource, editorStart, allowHwp3 });
     if (errors.length) throw new Error(`운영 꼴(COLLAB_PROFILE=production): ${errors.join('; ')}`);
     if (warnings.length && production) log(`경고(운영 꼴): 위험을 받아들인 설정 — ${warnings.join(', ')}`);
     else if (warnings.length) log(`경고(개발 꼴): 열린 설정 — ${warnings.join(', ')}. 운영은 COLLAB_PROFILE=production 으로 띄운다`);
   }
   if (!adminKey) log('관리 API 꺼짐(COLLAB_ADMIN_KEY 없음) — /admin/… 는 받지 않는다');
+  // 12단계 T3: 데모 꼴의 견본·시계·주소마다 방 만들기 창
+  const demoSamples = demoCfg ? loadDemoSamples() : null;
+  const demoClock = demoCfg?.clock ?? (() => Date.now());
+  const demoCreateRate = demoCfg ? new KeyedRate(demoCfg.createLimit, demoCfg.createWindowMs, demoClock) : null;
+  /** 데모: 만들고 있는 방(본문을 받거나 점검하는 중) — 동시 방 수에 함께 센다 */
+  let demoPending = 0;
+  if (demoCfg) {
+    const minutes = (ms) => `${Math.round(ms / 60_000)}분`;
+    log(`데모 꼴: 문서는 메모리에만 — 빈 방은 ${minutes(demoCfg.idleMs)}, 만든 방은 ${minutes(demoCfg.maxAgeMs)} 뒤 지움. 방 ${demoCfg.maxRooms}개, 올리는 문서 ${demoCfg.maxUploadBytes}바이트, 주소마다 ${minutes(demoCfg.createWindowMs)}에 ${demoCfg.createLimit}개, 방마다 ${demoCfg.maxParticipants}명까지`);
+    if (auth.generated) log('데모 꼴: 인증 비밀키를 실행할 때 메모리에서 만들었다(밖에 내지 않음 — 서버를 다시 띄우면 모든 링크가 무효)');
+    if (!lim.trustProxy) log('알림(데모 꼴): COLLAB_TRUST_PROXY=0 — 앞단 터널·프록시 뒤라면 주소마다의 묶음(방 만들기·연결 수)이 모든 사람을 한 주소로 센다. 터널·프록시 하나 뒤에서는 1 로 둔다');
+    if (!staticDir) log('경고(데모 꼴): COLLAB_STATIC_DIR 이 없어 데모 링크의 편집기가 열리지 않는다(scripts/build-studio.sh 의 target/studio)');
+  }
   /** @type {Map<string, ReturnType<typeof createRoom>>} */
   const rooms = new Map();
   /** 닫는 중 — 그 뒤의 연결 끊김으로 저장본·세대 전환 타이머를 새로 만들지 않는다 */
@@ -525,7 +558,9 @@ export function startServer({
       // S2: 왕복 점검에 경고가 있거나 점검을 끝내지 못한 방이면 결과를 싣는다(참여자가 처음 들어올 때 한 번 알린다)
       ...(room.roundtrip && room.roundtrip.ok !== true ? { roundtrip: room.roundtrip } : {}), ...(base === null && allowEncrypted ? { allowEncrypted: true } : {}),
       // 10단계 R10: 잃음 보고로 저장본을 쓰지 않은 방이면 그 알림을 싣는다(뒤에 들어온 참여자가 한 번 받는다)
-      ...(room.lossNotice ? { contentLoss: room.lossNotice } : {}), ...extra });
+      ...(room.lossNotice ? { contentLoss: room.lossNotice } : {}),
+      // 12단계 T3: 데모 방 — 지우는 때를 싣는다(참여자에게 "데모 서버입니다. 문서는 곧 지워집니다"를 한 번)
+      ...(room.demo ? { demo: { expiresAt: new Date(room.demo.expiresAt).toISOString(), idleMs: demoCfg.idleMs } } : {}), ...extra });
     for (const chunk of chunks.slice(1)) send(ws, { type: 'catchup', seq: seqOf(chunk), log: chunk, cont: true, maxMessageBytes });
     log(`[${ids.room(room.name)}] welcome${extra.resync ? '(resync)' : ''} ${who(ws)} seq=${room.seq} base=${base === null ? 'null (담당)' : `${base.length}B64`} log=${logItems.length}${chunks.length > 1 ? ` (${chunks.length}조각)` : ''} 세대 ${room.generation} 참여자=${room.clients.size}`);
   };
@@ -897,6 +932,14 @@ export function startServer({
   };
 
   const joinRoom = (ws, msg, user) => {
+    // 12단계 T3: 데모 방은 데모 끝점으로만 생긴다 — 확인하는 사이 지운 방이면 새로 열지 않는다. 방마다 참여자 수 묶음(연결 수 한도처럼
+    // limited 로 알리고 닫는다 — 편집기는 30초 뒤 다시 붙는다)
+    if (demoCfg) {
+      const target = rooms.get(msg.room);
+      if (!target || target.deleted) return unauthorized(ws, 'no-room', '없는 방(데모 — 지운 방)');
+      const inRoom = target.clients.size + target.waiting.length;
+      if (inRoom >= demoCfg.maxParticipants) return limitConnection(ws, 'room', `방 참여자 ${inRoom}/${demoCfg.maxParticipants}`, msg.room);
+    }
     // P5: 사람(자기 sub 가 있는 토큰)마다 들어와 있는 연결 수 — 방을 열기 전에
     const person = authOn && !user.shared && user.sub ? user.sub : null;
     if (!userConns.add(person)) return limitConnection(ws, 'user', `sub=${ids.sub(person)}`, msg.room);
@@ -934,6 +977,7 @@ export function startServer({
     if (ws.readyState !== ws.OPEN) return;
     clearTimeout(room.generationTimer);
     room.generationTimer = null;
+    if (room.demo) room.demo.emptySince = null; // 12단계 T3: 들어온 사람이 있다 — 빈 방 수명은 다시 나갈 때부터
     if (room.broken) {
       send(ws, { type: 'error', error: `이 방을 열 수 없습니다: ${room.broken}` });
       setTimeout(() => ws.close(), delayMs + 50);
@@ -1551,6 +1595,8 @@ export function startServer({
       }
     }
     if (store && room.clients.size === 0 && room.waiting.length === 0) onRoomEmpty(room);
+    // 12단계 T3: 데모 방이 비었다 — 빈 방 수명을 잰다(sweepDemo)
+    if (room.demo && room.clients.size === 0 && room.waiting.length === 0 && room.demo.emptySince === null) room.demo.emptySince = demoClock();
   };
 
   // ── 5단계 D3: 파일로 방 열기 (HTTP API, server/http.mjs) ───────────────
@@ -1683,6 +1729,8 @@ export function startServer({
    * 읽는다(권한 없는 요청이 큰 본문으로 서버를 붙잡지 못하게).
    */
   const beforeCreateRoom = async (req) => {
+    // 12단계 T3: 데모 꼴은 데모 끝점으로만 방을 만든다(만들기 토큰을 밖에 주지 않는다)
+    if (demoCfg) throw new HttpError(404, 'not-found', '데모 서버는 /demo/rooms·/demo/upload 로만 방을 만든다');
     const user = await authorizeHttp(req, null, ['create']);
     // 10단계 R9: 편집기가 다시 쓴 바이트(편집기의 표시 — 정직한 클라이언트의 표시일 뿐, 원본 대조는 올린 바이트에 대해 한다)
     if (editorStart === 'off' && fromEditor(req)) throw new HttpError(422, 'editor-start', '편집기에서 다시 쓴 문서로는 방을 만들지 않는다 — 원본 파일을 올린다(서버 설정 COLLAB_EDITOR_START)', { reason: 'editor-start' });
@@ -1694,8 +1742,11 @@ export function startServer({
     return user;
   };
 
-  /** POST /rooms: 정본으로 열어 검사한 뒤 새 방(0세대 기준점 = 올린 바이트 그대로)을 만든다. user = beforeCreateRoom 의 답 */
-  const createRoomFromFile = async (req, raw, user) => {
+  /**
+   * POST /rooms: 정본으로 열어 검사한 뒤 새 방(0세대 기준점 = 올린 바이트 그대로)을 만든다. user = beforeCreateRoom 의 답.
+   * 12단계 T3: opts.demo 면 데모 방(수명을 잰다) — 데모 끝점이 부른다
+   */
+  const createRoomFromFile = async (req, raw, user, opts = {}) => {
     // 11단계 S1: 문서를 열기 전에 점검 표를 받는다(붐비면 열지도 않는다). 점검이 끝나면 돌려주고, warn 이면 뒤의 점검으로 넘긴다.
     // 그 전에 실패하면 여기서 돌려준다.
     const slot = { ticket: null };
@@ -1704,12 +1755,12 @@ export function startServer({
       if (!slot.ticket) throw roundtripBusy();
     }
     try {
-      return await createRoomFromFileWith(req, raw, user, slot);
+      return await createRoomFromFileWith(req, raw, user, slot, opts);
     } finally {
       slot.ticket?.release();
     }
   };
-  const createRoomFromFileWith = async (req, raw, user, slot) => {
+  const createRoomFromFileWith = async (req, raw, user, slot, opts = {}) => {
     if (closed) throw new HttpError(503, 'closing', '서버를 닫는 중이다');
     try { formatOf(raw); } catch { throw new HttpError(415, 'not-hwp', 'HWP·HWPX 파일이 아니다'); }
     // 10단계 R3: HWP3 는 rhwp 가 HWP5 로 저장해 올린 원본과 견주지 못한다 — 받지 않기로 했으면(운영 꼴 기본) 열기 전에 거절
@@ -1786,9 +1837,11 @@ export function startServer({
     room.baseSeq = 0;
     room.generationSeq = 0;
     keepCanonDigest(room, 0, res.digest);
+    // 12단계 T3: 데모 방 — 만든 때와 빈 때(아직 아무도 없다)부터 수명을 잰다
+    if (opts.demo) { const now = demoClock(); room.demo = { createdAt: now, expiresAt: now + demoCfg.maxAgeMs, emptySince: now }; }
     rooms.set(name, room);
     scheduleUnload(room);
-    log(`[${ids.room(name)}] 방 생성(파일 ${raw.length}B, ${formatOf(raw)})${user.sub ? ` by ${ids.sub(user.sub)}` : ''} 정본 ${res.digest.slice(0, 12)}${store ? ' (저장)' : ''}${room.encryptedSource ? ' — 경고: 원래 암호 문서, 암호 없이 보관' : ''}${fromEditor(req) ? ' — 편집기에서 시작(다시 쓴 바이트라 원본 대조 없음)' : ''}`);
+    log(`[${ids.room(name)}] 방 생성(파일 ${raw.length}B, ${formatOf(raw)})${opts.demo ? ` 데모(${opts.demo})` : ''}${user.sub ? ` by ${ids.sub(user.sub)}` : ''} 정본 ${res.digest.slice(0, 12)}${store ? ' (저장)' : ''}${room.encryptedSource ? ' — 경고: 원래 암호 문서, 암호 없이 보관' : ''}${fromEditor(req) ? ' — 편집기에서 시작(다시 쓴 바이트라 원본 대조 없음)' : ''}`);
     if (roundtripLater) {
       room.roundtripCheck = roundtripInBackground(room, packed, slot.ticket);
       slot.ticket = null;
@@ -1883,6 +1936,91 @@ export function startServer({
     return out;
   };
 
+  // ── 12단계 T3 데모 끝점(server/demo.mjs, 규약 §5 "데모 끝점") ─────────────────
+
+  /**
+   * 데모 방 만들기의 본문을 읽기 전: 서버 상태, 동시 방 수, 점검 붐빔, 주소마다 방 만들기 수를 본다. 통과하면 만들고 있는 방으로
+   * 세는 표 — 요청이 끝나면 release(만든 방은 그때 이미 방 목록에 있다).
+   */
+  const demoBefore = async (req) => {
+    if (closed) throw new HttpError(503, 'closing', '서버를 닫는 중이다');
+    if (draining) throw new HttpError(503, 'draining', '서버를 새 판으로 올리려고 새 방을 받지 않는다 — 잠시 뒤 다시 만든다');
+    if (rooms.size + demoPending >= demoCfg.maxRooms) {
+      log(`데모 방이 모두 참(${rooms.size}+${demoPending}/${demoCfg.maxRooms}) — 503`);
+      throw new HttpError(503, 'demo-full', `데모 방이 모두 찼다(${demoCfg.maxRooms}개) — 잠시 뒤 다시 만든다`, { reason: 'demo-full', retryAfter: 60 });
+    }
+    if (roundtripMode !== 'off' && checkSlots.full) throw roundtripBusy();
+    // 주소마다의 창은 다른 묶음을 지난 시도만 센다(실패한 만들기도 센다 — 점검 워커를 붙잡는 시도라서)
+    const wait = demoCreateRate.hit(clientAddress(req, lim.trustProxy));
+    if (wait > 0) {
+      log(`데모 방 만들기 거절: 주소마다 ${Math.round(demoCfg.createWindowMs / 60_000)}분에 ${demoCfg.createLimit}개를 넘음`);
+      throw new HttpError(429, 'rate-limited', `이 주소에서 방을 너무 자주 만들었다(${Math.round(demoCfg.createWindowMs / 60_000)}분에 ${demoCfg.createLimit}개) — 잠시 뒤 다시 만든다`, { reason: 'rate-limited', retryAfter: Math.max(1, Math.ceil(wait / 1000)) });
+    }
+    demoPending += 1;
+    let released = false;
+    return { release: () => { if (!released) { released = true; demoPending -= 1; } } };
+  };
+
+  /** 데모 방을 만들고 링크를 돌려준다 → {room, sample?, expiresAt, idleMs, links: {edit: [둘], view}, roundtrip?} */
+  const demoCreate = async (req, raw, label, extra = {}) => {
+    const out = await createRoomFromFile(req, raw, { sub: null }, { demo: label });
+    const room = rooms.get(out.room);
+    // 링크 토큰은 방 수명보다 조금 길게 — 방을 지울 때(no-room "방이 없습니다…")가 토큰 만료("인증이 만료되었습니다")보다 먼저 오게
+    const iat = Math.floor(Date.now() / 1000);
+    const exp = iat + Math.ceil(demoCfg.maxAgeMs / 1000) + Math.ceil(demoCfg.sweepMs / 1000) + 300;
+    const invite = { edit: auth.issue({ sub: 'demo', room: out.room, scope: 'edit', iat, exp }), view: auth.issue({ sub: 'demo', room: out.room, scope: 'view', iat, exp }) };
+    return {
+      room: out.room, ...extra,
+      expiresAt: new Date(room?.demo?.expiresAt ?? demoClock() + demoCfg.maxAgeMs).toISOString(), idleMs: demoCfg.idleMs,
+      links: demoLinks(out.room, invite),
+      ...(out.roundtrip ? { roundtrip: out.roundtrip } : {}),
+    };
+  };
+
+  /** POST /demo/rooms 본문 {sample} — 견본 문서로 방을 만든다 */
+  const demoCreateSample = async (req, raw) => {
+    let body;
+    try { body = JSON.parse(raw.toString('utf8')); } catch { throw new HttpError(400, 'bad-json', '본문이 JSON 이 아니다'); }
+    const sample = typeof body?.sample === 'string' ? demoSamples.get(body.sample) : undefined;
+    if (!sample) throw new HttpError(400, 'no-sample', `견본 문서가 없다(${DEMO_SAMPLES.map((s) => s.id).join(' | ')})`, { reason: 'no-sample' });
+    return demoCreate(req, sample.bytes, `견본 ${sample.id}`, { sample: sample.id });
+  };
+
+  /** POST /demo/upload 본문 = HWP/HWPX 파일 — 크기 상한은 본문을 읽을 때(http.mjs) */
+  const demoUpload = async (req, raw) => demoCreate(req, raw, '올린 파일');
+
+  /** GET /demo/info — 첫 화면이 견본 목록과 묶음을 보인다(비밀 없음) */
+  const demoInfo = () => ({
+    samples: [...demoSamples.values()].map(({ id, title, format }) => ({ id, title, format })),
+    maxUploadBytes: demoCfg.maxUploadBytes, idleMs: demoCfg.idleMs, maxAgeMs: demoCfg.maxAgeMs, maxParticipants: demoCfg.maxParticipants,
+  });
+
+  /**
+   * 데모 방 수명: 만든 지 maxAgeMs 가 지났거나, 비고 idleMs 가 지난 방을 지운다(들어와 있는 사람은 no-room 으로 끝난다) → 지운 방 이름들.
+   * sweepMs 마다 돈다. 시험은 시계(demo.clock)를 바꿔 끼우고 부른다.
+   */
+  let demoSweeping = Promise.resolve([]);
+  const sweepDemo = () => {
+    const next = demoSweeping.catch(() => []).then(async () => {
+      if (!demoCfg || closed) return [];
+      const now = demoClock();
+      const removed = [];
+      for (const room of [...rooms.values()]) {
+        if (!room.demo || room.deleted) continue;
+        const old = now >= room.demo.expiresAt;
+        const idle = room.clients.size === 0 && room.waiting.length === 0 && room.demo.emptySince !== null && now - room.demo.emptySince >= demoCfg.idleMs;
+        if (!old && !idle) continue;
+        const out = await deleteRoom(room.name, old ? `데모 방 수명 ${Math.round(demoCfg.maxAgeMs / 60_000)}분` : `데모 빈 방 ${Math.round(demoCfg.idleMs / 60_000)}분`);
+        if (out?.deleted) removed.push(room.name);
+      }
+      return removed;
+    });
+    demoSweeping = next;
+    return next;
+  };
+  const demoTimer = demoCfg ? setInterval(() => { sweepDemo().catch((error) => log(`데모 방 수명 훑기 실패: ${error?.message ?? error}`)); }, demoCfg.sweepMs) : null;
+  demoTimer?.unref?.();
+
   /** Origin 확인: 목록이 없으면 통과. 같은 출처(Origin 의 호스트 = Host 헤더)와 Origin 이 없는 요청(브라우저 밖)도 통과. */
   const originAllowed = (req) => {
     const origin = req.headers.origin;
@@ -1900,10 +2038,15 @@ export function startServer({
       deleteRoom: adminDeleteRoom, taken: adminTaken,
     },
     staticDir, maxBodyBytes: maxMessageBytes, originAllowed, log, logPath: ids.path,
-    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, hwp3Allowed: allowHwp3, editorStart, ...(draining ? { draining: true } : {}), ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}) }),
+    health: () => ({ auth: auth.mode, encryptedAllowed: allowEncrypted, distributionAllowed: allowDistribution, hwp3Allowed: allowHwp3, editorStart, ...(draining ? { draining: true } : {}), ...(lim.wsPath ? { wsPath: lim.wsPath } : {}), ...(embedOnly ? { embedOnly: true, embedOrigins } : {}), ...(demoCfg ? { demo: true } : {}) }),
     embedOnly: embedOnly ? { origins: embedOrigins } : null,
     // 9단계 P7: 편집기 HTML·업로드 페이지의 Content-Security-Policy
     htmlCsp, uploadCsp: uploadPageCsp,
+    // 12단계 T3: 데모 끝점과 첫 화면(같은 꼴의 CSP — 그 페이지의 인라인 해시)
+    demo: demoCfg ? {
+      page: DEMO_PAGE, pageCsp: uploadCsp(readFileSync(DEMO_PAGE, 'utf8'), { csp, sources: embedSrc }), maxUploadBytes: demoCfg.maxUploadBytes,
+      info: demoInfo, before: demoBefore, createSample: demoCreateSample, upload: demoUpload,
+    } : null,
   });
   const httpServer = tls ? https.createServer({ cert: tls.cert, key: tls.key }, onRequest) : http.createServer(onRequest);
   httpServer.on('upgrade', (req, socket, head) => {
@@ -2006,6 +2149,10 @@ export function startServer({
     webhookIdle: () => notifier?.idle() ?? Promise.resolve(),
     /** 9단계 P6: 보존 기한을 지금 훑는다 → 지운 방 이름들 */
     sweepRetention: () => sweepRetention(),
+    /** 12단계 T3: 데모 꼴 설정(아니면 null) */
+    demo: demoCfg,
+    /** 12단계 T3: 데모 방 수명을 지금 훑는다 → 지운 방 이름들 */
+    sweepDemo: () => sweepDemo(),
     ready,
     /** 서버를 닫는다. 저장소가 있으면 모든 방의 저장본을 쓴 뒤 닫는다(기록은 비우지 않는다 — 다시 붙는 참여자의 계보). */
     close: async () => {
@@ -2013,6 +2160,7 @@ export function startServer({
       if (pingTimer) clearInterval(pingTimer);
       for (const ws of wss.clients) ws.terminate();
       clearInterval(retentionTimer);
+      clearInterval(demoTimer);
       if (store) await Promise.all([...rooms.values()].map((room) => enqueue(room, async () => { await saveDoc(room, '서버 종료'); await touchRoom(room); })));
       for (const room of rooms.values()) { clearTimeout(room.docTimer); clearTimeout(room.generationTimer); await room.canonical?.terminate(); }
       // 9단계 Q1: 다시 보내기는 멈추고 지금 보내는 것만 기다린다
@@ -2054,7 +2202,8 @@ if (import.meta.url === pathToFileURL(process.argv[1] ?? '').href) {
     () => {
       const shown = host.includes(':') ? `[${host}]` : host;
       const [h, w] = server.secure ? ['https', 'wss'] : ['http', 'ws'];
-      console.log(`cc-rhwp collab server: ${w}://${shown}:${server.port} (${server.profile === 'production' ? '운영 꼴, ' : ''}인증 ${server.authMode}${process.env.COLLAB_STATIC_DIR ? `, 편집기 ${h}://${shown}:${server.port}/` : ''}, 업로드 ${h}://${shown}:${server.port}/upload)`);
+      const entry = server.demo ? `, 데모 첫 화면 ${h}://${shown}:${server.port}/` : `${process.env.COLLAB_STATIC_DIR ? `, 편집기 ${h}://${shown}:${server.port}/` : ''}, 업로드 ${h}://${shown}:${server.port}/upload`;
+      console.log(`cc-rhwp collab server: ${w}://${shown}:${server.port} (${server.demo ? '데모 꼴, ' : server.profile === 'production' ? '운영 꼴, ' : ''}인증 ${server.authMode}${entry})`);
     },
     (error) => { console.error(error.message); process.exit(1); },
   );

@@ -1,0 +1,233 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>한글 문서 공동편집 데모</title>
+<!--
+  rhwp-collab 공개 데모 첫 화면 (12단계 T3, docs/collab-stage12.md, 규약 docs/collab-protocol.md §5 "데모 끝점").
+  데모 꼴(COLLAB_DEMO=1) 서버가 / 와 /demo 로 내준다. 바깥 출처(CDN·웹폰트)를 쓰지 않는다 — 인라인 스크립트·스타일은 서버가 해시로
+  CSP 를 건다(인라인 style 속성은 쓰지 않는다). 견본 문서 또는 올린 파일로 POST /demo/rooms·/demo/upload 를 불러 방을 만들고,
+  서버가 돌려준 상대 링크(편집 둘 — 다른 이름, 보기 하나)를 이 페이지의 출처로 풀어 보인다.
+-->
+<style>
+  :root {
+    --bg: #f6f7f9; --panel: #fff; --text: #1d2330; --muted: #5d6677; --line: #d9dee7;
+    --accent: #2f6fdb; --accent-text: #fff; --ok: #1f7a4d; --err: #b3261e; --code: #eef1f6;
+    --warn-bg: #fff6e0; --warn-line: #e8c46a; --badge: #b3261e;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg: #14171c; --panel: #1c2027; --text: #e6e9ef; --muted: #9aa3b2; --line: #2e3440;
+      --accent: #6a9cf0; --accent-text: #0e1116; --ok: #5cc28f; --err: #f2867d; --code: #252a33;
+      --warn-bg: #2c2615; --warn-line: #7a6326; --badge: #f2867d; }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 15px/1.6 system-ui, -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif; }
+  main { max-width: 760px; margin: 0 auto; padding: 24px 16px 64px; }
+  header.top { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 4px; }
+  .badge { display: inline-block; padding: 2px 10px; border-radius: 999px; background: var(--badge); color: #fff; font-weight: 700; font-size: 13px; letter-spacing: .05em; }
+  h1 { font-size: 22px; margin: 0; }
+  nav.links { margin: 6px 0 18px; display: flex; gap: 14px; flex-wrap: wrap; font-size: 14px; }
+  a { color: var(--accent); }
+  p.lead { margin: 0 0 16px; color: var(--muted); }
+  .warn { background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: 10px; padding: 12px 14px; margin-bottom: 16px; }
+  .warn b { display: block; margin-bottom: 2px; }
+  .warn ul { margin: 4px 0 0; padding-left: 20px; }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 10px; padding: 18px; margin-bottom: 16px; }
+  h2 { font-size: 16px; margin: 0 0 8px; }
+  .hint { color: var(--muted); font-size: 13px; margin: 4px 0 0; }
+  .samples { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
+  button { font: inherit; padding: 8px 14px; border-radius: 6px; border: 1px solid var(--accent); background: var(--accent); color: var(--accent-text); cursor: pointer; }
+  button.secondary { background: transparent; color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  input[type=file] { font: inherit; max-width: 100%; margin-top: 8px; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 10px; }
+  .status { margin-top: 10px; min-height: 1.6em; }
+  .status.err { color: var(--err); }
+  .status.ok { color: var(--ok); }
+  .link { border-top: 1px solid var(--line); padding: 12px 0 4px; }
+  .link:first-of-type { border-top: 0; padding-top: 4px; }
+  .link b { display: block; }
+  .link code { display: block; overflow-wrap: anywhere; background: var(--code); padding: 6px 8px; border-radius: 6px; font-size: 12px; margin: 6px 0; }
+  .two { font-weight: 600; }
+  .lost { color: var(--err); }
+  footer { color: var(--muted); font-size: 13px; text-align: center; margin-top: 24px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<main>
+  <header class="top"><span class="badge">데모</span><h1>한글 문서 공동편집 해 보기</h1></header>
+  <nav class="links">
+    <a href="https://github.com/Rero0124/rhwp-collab" target="_blank" rel="noopener noreferrer">프로젝트 저장소</a>
+    <a href="https://github.com/Rero0124/rhwp-collab#빠른-시작" target="_blank" rel="noopener noreferrer">내 컴퓨터에 설치하기(안내)</a>
+  </nav>
+  <p class="lead">한글 문서(HWP·HWPX)를 여러 사람이 웹 브라우저에서 함께 고칩니다. 설치 없이 이 페이지에서 바로 해 볼 수 있습니다.</p>
+
+  <div class="warn" role="note">
+    <b>데모 서버입니다. 문서는 곧 지워집니다.</b>
+    <ul>
+      <li>개인정보(이름, 연락처, 주민등록번호 등)가 든 문서를 올리지 마세요. 누구나 들어올 수 있는 시험용 서버입니다.</li>
+      <li id="lifetime">방과 문서는 모두 나가고 잠시 뒤, 늦어도 만든 지 몇 시간 뒤에 지워집니다. 서버는 문서를 디스크에 남기지 않습니다.</li>
+      <li>고친 문서를 남기려면 편집기의 파일 메뉴에서 내 컴퓨터로 저장하세요.</li>
+    </ul>
+  </div>
+
+  <section>
+    <h2>견본 문서로 바로 해 보기</h2>
+    <p class="hint">학교 문서 양식처럼 표가 있는 견본으로 방을 만듭니다. 고를 견본을 누르세요.</p>
+    <div id="samples" class="samples"></div>
+    <div id="sample-status" class="status" role="status" aria-live="polite"></div>
+  </section>
+
+  <section>
+    <h2>내 파일로 해 보기</h2>
+    <p class="hint"><span id="upload-limit">크기가 작은</span> HWP·HWPX 파일로 방을 만듭니다. <b>개인정보가 든 문서는 올리지 마세요.</b> 올린 문서도 곧 지워집니다.</p>
+    <input id="file" type="file" accept=".hwp,.hwpx">
+    <div class="row"><button id="upload" type="button" disabled>이 파일로 방 만들기</button></div>
+    <div id="upload-status" class="status" role="status" aria-live="polite"></div>
+  </section>
+
+  <section id="result" hidden>
+    <h2>방을 만들었습니다</h2>
+    <p class="two">창 두 개로 열어 보세요. 한 창에서 고친 것이 다른 창에 바로 보입니다.</p>
+    <p id="expires" class="hint"></p>
+    <p id="roundtrip" class="hint" hidden></p>
+    <div id="links"></div>
+    <p class="hint">링크를 다른 사람에게 보내면 그 사람도 같은 방에 들어옵니다. 방마다 들어올 수 있는 사람 수에 한도가 있습니다.</p>
+  </section>
+
+  <footer>rhwp-collab — 문서를 읽고 그리는 일은 <a href="https://github.com/edwardkim/rhwp" target="_blank" rel="noopener noreferrer">rhwp</a>가 합니다.</footer>
+</main>
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const status = (el, text, kind = '') => { el.textContent = text; el.className = `status ${kind}`; };
+  const mb = (bytes) => `${Math.round((bytes / 1024 / 1024) * 10) / 10}MB`;
+  const minutes = (ms) => Math.max(1, Math.round(ms / 60000));
+  const hours = (ms) => Math.round((ms / 3600000) * 10) / 10;
+  const clock = (iso) => { const d = new Date(iso); return `${d.getHours()}시 ${String(d.getMinutes()).padStart(2, '0')}분`; };
+  let info = null;
+
+  // 서버가 거절한 까닭(error) → 읽는 사람이 알아들을 말
+  const REASONS = {
+    'rate-limited': (b) => `방을 너무 자주 만들었습니다. ${b.retryAfter ? `${Math.ceil(b.retryAfter / 60)}분쯤 ` : '잠시 '}뒤 다시 해 보세요`,
+    'demo-full': () => '지금은 데모 방이 모두 차 있습니다. 잠시 뒤 다시 해 보세요',
+    busy: () => '서버가 붐빕니다. 잠시 뒤 다시 해 보세요',
+    draining: () => '곧 서버를 새 판으로 올립니다. 잠시 뒤 다시 해 보세요',
+    closing: () => '서버를 다시 시작하는 중입니다. 잠시 뒤 다시 해 보세요',
+    'too-large': () => `파일이 너무 큽니다${info ? `(${mb(info.maxUploadBytes)}까지)` : ''}. 더 작은 문서로 해 보세요`,
+    'not-hwp': () => '한글 파일(HWP·HWPX)이 아닙니다',
+    encrypted: () => '암호가 걸린 문서는 데모에서 열 수 없습니다',
+    'wrong-password': () => '암호가 걸린 문서는 데모에서 열 수 없습니다',
+    distribution: () => '배포용(복사·인쇄 제한) 문서는 공동편집할 수 없습니다',
+    hwp3: () => 'HWP 3.0 문서는 열 수 없습니다. 한글에서 HWP 나 HWPX 로 다시 저장한 파일을 올려 주세요',
+    roundtrip: () => '이 문서에는 공동편집에서 다루지 못해 사라질 수 있는 부분이 있어 방을 만들지 않았습니다. 다른 문서로 해 보세요',
+    'too-slow': () => '문서가 커서 여는 데 너무 오래 걸립니다. 더 작은 문서로 해 보세요',
+    'invalid-document': () => '문서를 열지 못했습니다. 파일이 망가졌거나 지원하지 않는 형식일 수 있습니다',
+    'no-sample': () => '견본 문서를 찾지 못했습니다. 페이지를 새로고침해 주세요',
+    origin: () => '이 페이지에서만 방을 만들 수 있습니다',
+  };
+  const reasonText = (res, body) => {
+    const make = REASONS[body?.error];
+    return make ? make(body) : `방을 만들지 못했습니다(${res.status}${body?.error ? ` ${body.error}` : ''})`;
+  };
+
+  fetch('/demo/info', { cache: 'no-store' }).then((r) => r.json()).then((body) => {
+    info = body;
+    $('lifetime').textContent = `방과 문서는 모두 나가고 ${minutes(info.idleMs)}분이 지나면, 늦어도 만든 지 ${hours(info.maxAgeMs)}시간 뒤에 지워집니다. 서버는 문서를 디스크에 남기지 않습니다.`;
+    $('upload-limit').textContent = `${mb(info.maxUploadBytes)} 이하의`;
+    const box = $('samples');
+    box.replaceChildren();
+    for (const s of info.samples ?? []) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = s.title;
+      b.addEventListener('click', () => create('sample', s, b));
+      box.append(b);
+    }
+  }).catch(() => status($('sample-status'), '데모 서버 정보를 받지 못했습니다. 새로고침해 주세요', 'err'));
+
+  const file = $('file');
+  file.addEventListener('change', () => {
+    const f = file.files?.[0];
+    $('upload').disabled = !f;
+    if (f && info && f.size > info.maxUploadBytes) status($('upload-status'), REASONS['too-large'](), 'err');
+    else status($('upload-status'), '');
+  });
+  $('upload').addEventListener('click', () => { const f = file.files?.[0]; if (f) create('upload', f, $('upload')); });
+
+  const copy = async (text, button) => {
+    try { await navigator.clipboard.writeText(text); button.textContent = '복사함'; }
+    catch { button.textContent = '직접 복사하세요'; }
+    setTimeout(() => { button.textContent = '복사'; }, 1500);
+  };
+
+  const linkRow = (title, hint, href) => {
+    const url = new URL(href, location.origin).href;
+    const div = document.createElement('div');
+    div.className = 'link';
+    const b = document.createElement('b');
+    b.textContent = title;
+    const h = document.createElement('span');
+    h.className = 'hint';
+    h.textContent = hint;
+    const code = document.createElement('code');
+    code.textContent = url;
+    const row = document.createElement('div');
+    row.className = 'row';
+    const open = document.createElement('a');
+    open.href = url; open.target = '_blank'; open.rel = 'noopener noreferrer'; open.textContent = '새 창에서 열기';
+    const c = document.createElement('button');
+    c.type = 'button'; c.className = 'secondary'; c.textContent = '복사';
+    c.addEventListener('click', () => copy(url, c));
+    row.append(open, c);
+    div.append(b, h, code, row);
+    return div;
+  };
+
+  const show = (body) => {
+    const box = $('links');
+    box.replaceChildren(
+      linkRow('편집 링크 1', ' — "참여자1" 이름으로 들어갑니다', body.links.edit[0]),
+      linkRow('편집 링크 2', ' — "참여자2" 이름으로 들어갑니다. 첫 창과 나란히 열어 보세요', body.links.edit[1]),
+      linkRow('보기 링크', ' — 고치지 못하고 보기만 합니다', body.links.view),
+    );
+    $('expires').textContent = `이 방은 늦어도 ${clock(body.expiresAt)}에 지워지고, 모두 나가고 ${minutes(body.idleMs)}분이 지나도 지워집니다.`;
+    // 6단계 S2 왕복 점검: 통과가 아니면 짧게 알린다(자세한 것은 편집기에 들어가면 보인다)
+    const rt = $('roundtrip');
+    rt.hidden = !(body.roundtrip && body.roundtrip.ok !== true);
+    rt.textContent = rt.hidden ? '' : '이 문서는 공동편집에서 모양이 조금 달라질 수 있습니다. 자세한 안내는 편집기에 들어가면 보입니다.';
+    rt.className = rt.hidden ? 'hint' : 'hint lost';
+    $('result').hidden = false;
+    $('result').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
+  let busy = false;
+  const create = async (kind, what, button) => {
+    if (busy) return;
+    const out = kind === 'sample' ? $('sample-status') : $('upload-status');
+    if (kind === 'upload' && info && what.size > info.maxUploadBytes) { status(out, REASONS['too-large'](), 'err'); return; }
+    busy = true;
+    button.disabled = true;
+    status(out, kind === 'sample' ? '방을 만드는 중…' : `올리는 중… (${mb(what.size)})`);
+    try {
+      const res = kind === 'sample'
+        ? await fetch('/demo/rooms', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ sample: what.id }) })
+        : await fetch('/demo/upload', { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: what });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok) { status(out, reasonText(res, body), 'err'); return; }
+      status(out, kind === 'sample' ? `"${what.title}" 견본으로 방을 만들었습니다` : `"${what.name}" 파일로 방을 만들었습니다`, 'ok');
+      show(body);
+    } catch {
+      status(out, '서버에 닿지 못했습니다. 잠시 뒤 다시 해 보세요', 'err');
+    } finally {
+      busy = false;
+      button.disabled = kind === 'upload' ? !file.files?.length : false;
+    }
+  };
+})();
+</script>
+</body>
+</html>

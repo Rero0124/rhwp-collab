@@ -4,6 +4,7 @@
 //
 //   node scripts/make-bundle.mjs [--target windows-x64,macos-arm64,linux-x64] [--node 24] [--version v0.12.0]
 //                                [--out target/bundles] [--cache target/node-cache] [--allow-missing-start]
+//                                [--allow-engine-mismatch]
 //
 // 입력(먼저 빌드해 둔다)
 //   - upstream/rhwp/pkg        공동편집 WASM(scripts/build-wasm.sh). 왕복 점검이 든 빌드인지 본다(운영 꼴이 요구)
@@ -26,6 +27,10 @@
 // 결과: --out 에 windows-x64 는 zip, macos-arm64 는 zip(Finder 가 바로 푼다), linux-x64 는 tar.gz. SHA256SUMS.txt 도 쓴다.
 // 묶는 것은 이 스크립트가 한다(zip·tar 쓰기, 받은 Node 압축 풀기) — 바깥 도구(zip, tar)의 판·플랫폼 차이 없이 어디서나 같다.
 // 시작 파일과 실행 파일의 실행 권한(zip 은 유닉스 속성, tar 는 mode)을 싣고, 파일 이름은 UTF-8 로 적는다.
+//
+// 편집기가 묶은 WASM(target/studio/assets/rhwp_bg-*.wasm)이 서버의 것(upstream/rhwp/pkg/rhwp_bg.wasm)과 다르면 멈춘다 — WASM 을
+// 다시 빌드한 뒤 편집기를 다시 빌드하지 않은 것이고, 그 꾸러미는 편집기와 서버의 엔진이 갈린다. --allow-engine-mismatch 는 그때도
+// 만들되 bundle.json 에 engineMatch: false 를 적는다(로컬 시험용 — 릴리스는 쓰지 않는다).
 //
 // server/start.mjs 가 없으면(또는 git 이 추적하지 않으면) 멈춘다 — 시작 파일이 부를 것이 없는 꾸러미다. --allow-missing-start 는
 // 그때도 만든다(태그가 아닌 시험 빌드용).
@@ -132,6 +137,7 @@ const { values: opts } = parseArgs({
     out: { type: 'string', default: 'target/bundles' },
     cache: { type: 'string', default: 'target/node-cache' },
     'allow-missing-start': { type: 'boolean', default: false },
+    'allow-engine-mismatch': { type: 'boolean', default: false },
     help: { type: 'boolean', short: 'h', default: false },
   },
 });
@@ -342,6 +348,14 @@ function studioFiles() {
   return walk(realpathSync(dir), 'target/studio', []);
 }
 
+/** 편집기가 묶은 WASM 이 서버의 WASM 과 같은 바이트인가(vite 는 @wasm(../pkg)의 rhwp_bg.wasm 을 assets/ 에 해시 이름으로 낸다) */
+function engineMatches() {
+  const assets = path.join(root, 'target/studio/assets');
+  const found = existsSync(assets) ? readdirSync(assets).filter((f) => /^rhwp_bg-[^/]*\.wasm$/.test(f)) : [];
+  if (found.length !== 1) die(`편집기 빌드의 rhwp WASM(target/studio/assets/rhwp_bg-*.wasm)이 ${found.length}개다`);
+  return sha256(readFileSync(path.join(assets, found[0]))) === sha256(readFileSync(path.join(root, 'upstream/rhwp/pkg/rhwp_bg.wasm')));
+}
+
 // ── 묶기 ──────────────────────────────────────────────────────────────
 const read = (e) => (e.data ? Promise.resolve(e.data) : readFile(e.file));
 
@@ -488,6 +502,12 @@ const sums = new Map(
     .map((l) => /^([0-9a-f]{64})\s+(\S+)$/.exec(l.trim())).filter(Boolean).map((m) => [m[2], m[1]]),
 );
 const common = [...tracked, ...serverModules(), ...engineFiles(), ...studioFiles()];
+const engineMatch = engineMatches();
+if (!engineMatch) {
+  const why = '편집기의 WASM 이 upstream/rhwp/pkg 의 것과 다르다(WASM 을 다시 빌드한 뒤 scripts/build-studio.sh 를 돌리지 않았다)';
+  if (!opts['allow-engine-mismatch']) die(`${why} — 편집기와 서버의 엔진이 갈린다`);
+  log(`경고: ${why} — 로컬 시험용 꾸러미다(bundle.json engineMatch: false)`);
+}
 const commit = git('rev-parse', 'HEAD').trim();
 const upstreamRev = /^rev=(\S+)$/m.exec(readFileSync(path.join(root, 'upstream.lock'), 'utf8'))?.[1] ?? null;
 const mtime = process.env.SOURCE_DATE_EPOCH ? new Date(Number(process.env.SOURCE_DATE_EPOCH) * 1000) : new Date();
@@ -499,7 +519,7 @@ for (const target of targets) {
   const name = `rhwp-collab-${version}-${target}`;
   const { exe, license } = await nodeFiles(target, nodeVersion, sums);
   const startText = (t.start === 'start.bat' ? START_BAT : START_SH).join(t.eol);
-  const info = { name: 'rhwp-collab', version, target, node: nodeVersion, commit, upstream: upstreamRev, start: START };
+  const info = { name: 'rhwp-collab', version, target, node: nodeVersion, commit, upstream: upstreamRev, start: START, ...(engineMatch ? {} : { engineMatch }) };
   const entries = [
     ...common,
     { path: `node/${t.exe}`, mode: 0o755, data: exe },

@@ -11,7 +11,11 @@
 
 - CI 가 서버, 빌드한 편집기(`target/studio`), 공동편집 WASM(`upstream/rhwp/pkg`)을 묶어 GitHub 릴리스에 올린다. 운영체제마다 하나씩
   (Windows x64, macOS arm64, Linux x64)이고, 그 운영체제의 Node.js 실행 파일을 함께 넣어 따로 설치할 것이 없게 한다.
-- 꾸러미의 시작 파일(`시작.bat`·`start.command`·`start.sh`)은 T2 의 설정 시작점을 부른다.
+- 꾸러미의 시작 파일(`start.bat`·`start.command`·`start.sh`)은 꾸러미의 node 로 T2 의 설정 시작점(`server/start.mjs`)을
+  부른다. Windows 시작 파일은 이름도 내용도 ASCII 다 — 한글 이름(`시작.bat`)은 zip 을 푸는 도구에 따라 깨질 수 있고, cmd 는
+  배치 파일을 콘솔 코드 페이지(CP949)로 읽어 UTF-8 한글이 깨진다. 한글 안내는 node 가 찍는다.
+- 꾸러미 안은 저장소와 같은 배치다(`server/`, `collab-client/src/engine/`, `upstream/rhwp/pkg/`, `target/studio/`, 그리고
+  `node/`). 서버의 기본 경로가 그대로 맞고, `server/start.mjs` 는 저장소에서도 꾸러미에서도 `../target/studio` 로 편집기를 찾는다.
 - 서버가 Windows 에서 도는지 CI 의 Windows 러너에서 서버 시험으로 확인하고, 안 되는 곳(경로, 파일 바꿔치기, 신호 등)을 고친다.
 - README 에 "미리 빌드한 꾸러미로 설치" 절을 둔다. 직접 빌드하는 길은 그대로 둔다.
 

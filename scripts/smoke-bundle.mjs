@@ -69,10 +69,15 @@ try {
   const page = await fetch(`${base}/`);
   const html = await page.text();
   if (page.status !== 200 || !/<html/i.test(html)) fail(`편집기(/) ${page.status}`);
-  const wasm = await fetch(`${base}/rhwp_bg.wasm`);
-  if (wasm.status !== 200 || wasm.headers.get('content-type') !== 'application/wasm') fail(`/rhwp_bg.wasm ${wasm.status} ${wasm.headers.get('content-type')}`);
-  await wasm.arrayBuffer();
-  ok('편집기·WASM 을 내준다');
+  // 편집기가 묶은 WASM(vite 가 assets/ 에 해시 이름으로 낸다)은 서버의 WASM 과 같은 바이트여야 한다
+  const wasmName = readdirSync(path.join(dir, 'target', 'studio', 'assets')).find((f) => /^rhwp_bg-.*\.wasm$/.test(f));
+  if (!wasmName) fail('편집기 빌드에 rhwp WASM(target/studio/assets/rhwp_bg-*.wasm)이 없다');
+  const wasm = await fetch(`${base}/assets/${wasmName}`);
+  if (wasm.status !== 200 || wasm.headers.get('content-type') !== 'application/wasm') fail(`/assets/${wasmName} ${wasm.status} ${wasm.headers.get('content-type')}`);
+  const served = Buffer.from(await wasm.arrayBuffer());
+  const identical = served.equals(readFileSync(path.join(dir, 'upstream', 'rhwp', 'pkg', 'rhwp_bg.wasm')));
+  if (!identical && info.engineMatch !== false) fail('편집기의 WASM 이 서버(upstream/rhwp/pkg)의 것과 다르다');
+  ok(`편집기·WASM 을 내준다${identical ? '(서버와 같은 엔진)' : ' — 경고: 서버와 다른 엔진(engineMatch: false 로 만든 시험 꾸러미)'}`);
 
   // 꾸러미의 견본 문서 중 가장 작은 HWP
   const samples = path.join(dir, 'target', 'studio', 'samples');

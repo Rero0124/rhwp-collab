@@ -9,5 +9,7 @@ node_modules/
 # 개인 비밀값(토큰 등) — 커밋하지 않음
 .env
 .env.*
+# 설정 화면(server/start.mjs)의 기본 설정 폴더 — 서명 키·터널 토큰·인증서 키·문서
+/data/
 # 하위 에이전트 작업 폴더
 /.claude/worktrees/

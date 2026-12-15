@@ -21,3 +21,11 @@ test('package.json 의 engines 가 같은 범위다(서버·클라이언트)', (
     assert.equal(JSON.parse(readFileSync(new URL(p, import.meta.url), 'utf8')).engines.node, NODE_RANGE, p);
   }
 });
+
+test('판이 맞아도 TypeScript 벗기기를 뺀 빌드(배포판 패키지)는 분명한 말로 멈춘다', () => {
+  assert.doesNotThrow(() => assertNodeVersion('22.22.1', { typescript: 'strip' }));
+  assert.doesNotThrow(() => assertNodeVersion('24.1.0', { typescript: 'transform' }));
+  assert.doesNotThrow(() => assertNodeVersion('22.18.0', {})); // 기능 값이 없는 판은 판 검사에 맡긴다
+  assert.throws(() => assertNodeVersion('22.22.1', { typescript: false }), /TypeScript 파일을 읽는 기능을 빼고 지은 빌드.*공식 빌드/);
+  assert.throws(() => assertNodeVersion('22.17.1', { typescript: 'strip' }), /\^22\.18\.0/);
+});

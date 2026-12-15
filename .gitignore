@@ -5,3 +5,7 @@
 /.tools/
 node_modules/
 .DS_Store
+
+# 개인 비밀값(토큰 등) — 커밋하지 않음
+.env
+.env.*

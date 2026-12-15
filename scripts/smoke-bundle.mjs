@@ -1,0 +1,99 @@
+#!/usr/bin/env node
+// 풀어 놓은 배포 꾸러미가 이 운영체제에서 도는가(12단계 T1 — release.yml 이 운영체제마다 돌린다).
+//
+//   <꾸러미>/node/node(.exe) scripts/smoke-bundle.mjs <꾸러미 폴더>
+//
+// 꾸러미의 node 로 돌린다(그 node 가 이 운영체제에서 뜨는지도 본다). 확인하는 것:
+//   - 시작 파일이 있고 꾸러미의 node 로 server/start.mjs 를 부른다. 맥·리눅스는 시작 파일과 node 에 실행 권한이 있다
+//   - 꾸러미의 server/server.mjs 를 편집기와 함께 띄우면(루프백, 개발 꼴) /healthz·편집기(/)·WASM 이 나오고, 꾸러미의 견본
+//     문서로 방을 만들어(정본 워커 = 꾸러미의 WASM + TypeScript 엔진) 문서를 다시 받을 수 있다
+// server/start.mjs(12단계 T2)의 동작은 여기서 보지 않는다 — 설정 화면을 여는 시작점이라 따로 시험한다.
+import { spawn } from 'node:child_process';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync } from 'node:fs';
+import { once } from 'node:events';
+import os from 'node:os';
+import path from 'node:path';
+
+const dir = path.resolve(process.argv[2] ?? '');
+const fail = (message) => { console.error(`smoke-bundle: 실패 — ${message}`); process.exit(1); };
+const ok = (message) => console.log(`smoke-bundle: ${message}`);
+
+const info = JSON.parse(readFileSync(path.join(dir, 'bundle.json'), 'utf8'));
+const windows = info.target.startsWith('windows');
+if (windows !== (process.platform === 'win32')) fail(`${info.target} 꾸러미를 ${process.platform} 에서 돌렸다`);
+const node = path.join(dir, 'node', windows ? 'node.exe' : 'node');
+const same = (a, b) => (windows ? a.toLowerCase() === b.toLowerCase() : a === b);
+if (!existsSync(node) || !same(realpathSync(process.execPath), realpathSync(node))) fail(`꾸러미의 node 로 돌린다: ${node} (지금 ${process.execPath})`);
+ok(`${info.name} ${info.version} ${info.target}, Node.js ${process.version}`);
+
+// 시작 파일
+const startFile = { 'windows-x64': 'start.bat', 'macos-arm64': 'start.command', 'linux-x64': 'start.sh' }[info.target];
+if (!startFile) fail(`모르는 대상 ${info.target}`);
+const start = readFileSync(path.join(dir, startFile), 'utf8');
+const calls = windows ? /"%~dp0node\\node\.exe" "%~dp0server\\start\.mjs"/ : /\.\/node\/node server\/start\.mjs/;
+if (!calls.test(start)) fail(`${startFile} 가 꾸러미의 node 로 server/start.mjs 를 부르지 않는다`);
+if (windows && /[^\x00-\x7f]/.test(start)) fail(`${startFile} 에 ASCII 가 아닌 글자가 있다(cmd 가 콘솔 코드 페이지로 읽는다)`);
+if (!windows) {
+  for (const f of [startFile, 'node/node']) if (!(statSync(path.join(dir, f)).mode & 0o100)) fail(`${f} 에 실행 권한이 없다`);
+}
+ok(`${startFile} → node → ${info.start}${existsSync(path.join(dir, info.start)) ? '' : ' (아직 없음 — 12단계 T2)'}`);
+
+// 서버
+const data = mkdtempSync(path.join(os.tmpdir(), 'rhwp-collab-smoke-'));
+const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('COLLAB_') && k !== 'HOST' && k !== 'PORT'));
+const child = spawn(node, [path.join(dir, 'server', 'server.mjs')], {
+  cwd: dir,
+  env: { ...env, HOST: '127.0.0.1', PORT: '0', COLLAB_STATIC_DIR: path.join(dir, 'target', 'studio'), COLLAB_DATA_DIR: data },
+  stdio: ['ignore', 'pipe', 'pipe'],
+});
+let out = '';
+child.stdout.on('data', (d) => { out += d; });
+child.stderr.on('data', (d) => { out += d; });
+const stop = () => { if (child.exitCode === null && child.signalCode === null) child.kill(); };
+// Windows 는 서버가 끝나기 전에 연 파일을 지우지 못한다(EBUSY) — 지우기는 끝난 뒤에, 실패해도 결과를 바꾸지 않는다
+const clean = () => { try { rmSync(data, { recursive: true, force: true }); } catch { /* 임시 폴더 */ } };
+process.on('exit', () => { stop(); clean(); });
+const timer = setTimeout(() => fail(`시간 넘김. 서버 출력:\n${out}`), 120_000);
+
+try {
+  const port = await new Promise((resolve, reject) => {
+    const look = () => { const m = /ws:\/\/127\.0\.0\.1:(\d+)/.exec(out); if (m) resolve(Number(m[1])); };
+    child.stdout.on('data', look);
+    child.once('exit', (code) => reject(new Error(`서버가 일찍 끝남(${code})`)));
+  });
+  const base = `http://127.0.0.1:${port}`;
+  ok(`서버: ${base}`);
+
+  const health = await fetch(`${base}/healthz`);
+  if (health.status !== 200 || !(await health.json()).ok) fail(`/healthz ${health.status}`);
+  const page = await fetch(`${base}/`);
+  const html = await page.text();
+  if (page.status !== 200 || !/<html/i.test(html)) fail(`편집기(/) ${page.status}`);
+  const wasm = await fetch(`${base}/rhwp_bg.wasm`);
+  if (wasm.status !== 200 || wasm.headers.get('content-type') !== 'application/wasm') fail(`/rhwp_bg.wasm ${wasm.status} ${wasm.headers.get('content-type')}`);
+  await wasm.arrayBuffer();
+  ok('편집기·WASM 을 내준다');
+
+  // 꾸러미의 견본 문서 중 가장 작은 HWP
+  const samples = path.join(dir, 'target', 'studio', 'samples');
+  const sample = readdirSync(samples).filter((f) => f.endsWith('.hwp')).map((f) => path.join(samples, f)).sort((a, b) => statSync(a).size - statSync(b).size)[0];
+  if (!sample) fail('견본 문서(target/studio/samples/*.hwp)가 없다');
+  const created = await fetch(`${base}/rooms`, { method: 'POST', body: readFileSync(sample), headers: { 'content-type': 'application/octet-stream' } });
+  const body = await created.json();
+  if (created.status !== 201 || !body.room) fail(`방 만들기 ${created.status} ${JSON.stringify(body)}`);
+  const doc = await fetch(`${base}/rooms/${encodeURIComponent(body.room)}/document`);
+  const bytes = Buffer.from(await doc.arrayBuffer());
+  if (doc.status !== 200 || bytes.length === 0) fail(`문서 받기 ${doc.status}`);
+  ok(`방 만들기·문서 받기(${path.basename(sample)} → ${bytes.length} 바이트)`);
+  ok('통과');
+} catch (error) {
+  fail(`${error.message}\n서버 출력:\n${out}`);
+} finally {
+  clearTimeout(timer);
+  if (child.exitCode === null && child.signalCode === null) {
+    const exited = once(child, 'exit');
+    stop();
+    await exited;
+  }
+  clean();
+}

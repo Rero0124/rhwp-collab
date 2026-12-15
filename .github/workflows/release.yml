@@ -1,0 +1,125 @@
+# 12단계 T1: 미리 빌드한 배포 꾸러미(docs/collab-stage12.md T1).
+#
+#   build    업스트림 + 패치 → WASM(ci.yml 과 같은 동작·캐시 — .github/actions/wasm) → 편집기(scripts/build-studio.sh) →
+#            꾸러미 셋(scripts/make-bundle.mjs: Windows x64 zip, macOS arm64 zip, Linux x64 tar.gz — 그 운영체제의 Node.js
+#            공식 실행 파일을 SHASUMS256 으로 확인해 넣는다)
+#   smoke    꾸러미를 그 운영체제의 러너에서 풀어(사람이 푸는 도구로) 꾸러미의 node 로 서버·편집기·방 만들기를 확인한다
+#   release  v* 태그일 때만: 그 태그의 GitHub 릴리스에 꾸러미와 SHA256SUMS.txt 를 올린다(contents: write 는 이 일에만)
+#
+# 수동 실행(workflow_dispatch)은 릴리스를 만들지 않고 아티팩트(bundles)로만 남긴다. 태그가 아닌 빌드는 server/start.mjs(12단계 T2)가
+# 없어도 만든다(--allow-missing-start) — 태그 빌드는 없으면 멈춘다.
+#
+# 공개 저장소다 — 비밀값을 쓰지 않는다(릴리스는 이 실행의 GITHUB_TOKEN). 동작(actions)은 커밋 SHA 로 고정한다.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # ci.yml 과 같은 판 — 꾸러미에 넣는 Node.js 의 주 판(그 줄의 가장 새 판)
+  NODE_VERSION: '24'
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: '0'
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+      - name: 업스트림 체크아웃 + 패치
+        run: scripts/bootstrap.sh
+      - name: WASM 빌드(캐시)
+        uses: ./.github/actions/wasm
+      - name: 편집기 빌드
+        run: |
+          (cd upstream/rhwp/rhwp-studio && npm ci)
+          scripts/build-studio.sh
+      - name: 꾸러미
+        run: |
+          if [ "${GITHUB_REF_TYPE}" = tag ]; then version="${GITHUB_REF_NAME}"; extra=(); else version="dev-${GITHUB_SHA::7}"; extra=(--allow-missing-start); fi
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" node scripts/make-bundle.mjs --node "${NODE_VERSION}" --version "${version}" --out dist "${extra[@]}"
+          ls -l dist
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: bundles
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+          # 이미 압축한 파일이다
+          compression-level: 0
+
+  smoke:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, target: windows-x64 }
+          - { os: macos-latest, target: macos-arm64 }
+          - { os: ubuntu-24.04, target: linux-x64 }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    name: smoke (${{ matrix.target }})
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          sparse-checkout: scripts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bundles
+          path: dist
+      # 사람이 푸는 것과 가까운 도구로 푼다: Windows 는 Expand-Archive, macOS 는 ditto(Finder 의 아카이브 유틸리티와 같은 방식 —
+      # 실행 권한을 따른다), Linux 는 tar
+      - name: 풀기(Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $zip = Get-ChildItem dist -Filter '*-${{ matrix.target }}.zip' | Select-Object -First 1
+          Expand-Archive -Path $zip.FullName -DestinationPath unpacked
+      - name: 풀기(macOS)
+        if: runner.os == 'macOS'
+        run: ditto -x -k dist/*-${{ matrix.target }}.zip unpacked
+      - name: 풀기(Linux)
+        if: runner.os == 'Linux'
+        run: mkdir unpacked && tar -xzf dist/*-${{ matrix.target }}.tar.gz -C unpacked
+      - name: 꾸러미의 node 로 확인
+        shell: bash
+        run: |
+          dir="$(ls -d unpacked/*/)"
+          if [ "${RUNNER_OS}" = Windows ]; then node="${dir}node/node.exe"; else node="${dir}node/node"; fi
+          "${node}" scripts/smoke-bundle.mjs "${dir}"
+
+  release:
+    needs: smoke
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: bundles
+          path: dist
+      - name: GitHub 릴리스
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          # v1.2.3-rc1 처럼 '-' 가 든 태그는 시험판으로 올린다
+          pre=(); case "${TAG}" in *-*) pre=(--prerelease) ;; esac
+          notes="미리 빌드한 꾸러미입니다. 운영체제에 맞는 파일을 받아 풀고 시작 파일(Windows: start.bat, macOS: start.command, Linux: start.sh)을 실행합니다. 자세한 것은 README 의 \"미리 빌드한 꾸러미로 설치\"를 봅니다. 파일의 sha256 은 SHA256SUMS.txt 에 있습니다."
+          gh release create "${TAG}" dist/* --repo "${GITHUB_REPOSITORY}" --verify-tag --title "${TAG}" --notes "${notes}" "${pre[@]}"

@@ -8,6 +8,7 @@
 #          캐시하고, 같으면 빌드를 건너뛴다. 다음 일에 pkg 를 넘긴다.
 #   rust   collab-core 시험(cargo test -p rhwp --lib collab::). 디버그 정보·증분 빌드를 꺼 캐시를 작게.
 #   node   collab-client·server 시험, 분류표 지문 확인, R5 무작위 동시 편집(짧게).
+#   windows  서버 시험을 Windows 에서(12단계 T1 — 미리 빌드한 꾸러미를 Windows PC 에서 띄운다). pkg 는 wasm 일의 것.
 #   e2e    브라우저 간 시험(s31-cross-browser — Linux Chromium·Firefox·WebKit + Node 정본, Playwright 컨테이너). 오래 걸려
 #          수동 실행(workflow_dispatch 의 e2e)에서만 돈다.
 name: ci
@@ -51,46 +52,9 @@ jobs:
           node-version: ${{ env.NODE_VERSION }}
       - name: 업스트림 체크아웃 + 패치
         run: scripts/bootstrap.sh
-      # 캐시는 빌드 바로 뒤에 저장한다(뒤 단계가 실패해도 다음 실행이 빌드를 건너뛰게)
-      - name: WASM 산출물 캐시(가져오기)
-        id: pkg
-        uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: upstream/rhwp/pkg
-          key: pkg-${{ hashFiles('upstream.lock', 'patches/rhwp/*.patch', 'collab-core/src/**', 'scripts/build-wasm.sh', 'upstream/rhwp/rust-toolchain.toml', 'upstream/rhwp/Cargo.lock') }}
-      - name: wasm-pack 캐시
-        if: steps.pkg.outputs.cache-hit != 'true'
-        id: tools
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            .tools/bin
-            ~/.cache/.wasm-pack
-          key: wasm-pack-0.15.0-${{ runner.os }}
-      - name: wasm-pack 설치
-        if: steps.pkg.outputs.cache-hit != 'true' && steps.tools.outputs.cache-hit != 'true'
-        run: cargo install wasm-pack --version 0.15.0 --locked --root .tools
-      - name: cargo 받은 것 캐시
-        if: steps.pkg.outputs.cache-hit != 'true'
-        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-          key: cargo-registry-${{ hashFiles('upstream/rhwp/Cargo.lock') }}
-          restore-keys: cargo-registry-
-      - name: WASM 빌드
-        if: steps.pkg.outputs.cache-hit != 'true'
-        run: |
-          (cd upstream/rhwp && rustup show active-toolchain)
-          scripts/build-wasm.sh
-      - name: WASM 산출물 캐시(저장)
-        if: steps.pkg.outputs.cache-hit != 'true'
-        uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
-        with:
-          path: upstream/rhwp/pkg
-          key: ${{ steps.pkg.outputs.cache-primary-key }}
+      # 캐시·빌드는 release.yml 과 같은 동작(.github/actions/wasm — 캐시 키가 같아야 서로의 캐시를 읽는다)
+      - name: WASM 빌드(캐시)
+        uses: ./.github/actions/wasm
       - name: 분류표 지문(올린 catalog.ts 가 지금 소스와 같은가)
         run: |
           node scripts/gen-catalog.mjs
@@ -195,6 +159,40 @@ jobs:
         run: node collab-client/test/sim.mjs --seeds 100 --ops 150 --clients 3
       - name: R5 무작위 동시 편집(짧게, 결과 다시 쓰기 + 범위 되돌리기 + 빠른 경로 검증)
         run: node collab-client/test/sim.mjs --seeds 40 --ops 150 --clients 3 --rewrite-state --range-undo --verify-fast
+
+  # 12단계 T1: 서버가 Windows 에서 도는가. 시험 샘플·studio 소스는 리눅스와 같이 bootstrap.sh 로(Git Bash), pkg 는 wasm 일의 것.
+  windows:
+    needs: wasm
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Windows 러너의 git 은 줄 끝을 CRLF 로 바꿔 꺼낸다(core.autocrlf=true) — 꾸러미(리눅스에서 만든다)와 같은 바이트로 시험하고,
+      # 업스트림에 패치가 맞게 끈다. 업스트림 경로가 길어 longpaths 를 켠다.
+      - name: git 설정(줄 끝 그대로, 긴 경로)
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: server/package-lock.json
+      - name: 업스트림 체크아웃 + 패치(시험 샘플)
+        run: scripts/bootstrap.sh
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: pkg
+          path: upstream/rhwp/pkg
+      - name: 서버 의존성
+        working-directory: server
+        run: npm ci
+      - name: 서버 시험
+        working-directory: server
+        run: npm test
 
   e2e:
     needs: wasm

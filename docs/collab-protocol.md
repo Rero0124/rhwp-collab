@@ -209,7 +209,7 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 
 | `type` | 필드 | 설명 |
 |---|---|---|
-| `welcome` | `seq`, `base`, `log`, `maxMessageBytes`, `generation?`, `user?`, `resync?`, `encryptedSource?`, `allowEncrypted?`, `roundtrip?`, `contentLoss?` | 방에 들어옴. `base` = 기준점(gzip 바이트의 base64) 또는 `null`(첫 참여자 — `base` 를 보내야 함). `log` = 기준점 뒤 묶음들. `generation` 은 0 이면 없다. `user` 는 인증을 켠 서버만 `{sub, name, scope}`. `encryptedSource: true` 는 원래 암호 문서였던 방(참여자에게 한 번 알린다), `roundtrip` 은 방을 열 때의 왕복 점검이 통과가 아니던(경고 또는 점검 못 함) 방의 결과(§5 — 참여자에게 한 번 알린다), `allowEncrypted: true` 는 `base: null` 일 때 서버가 암호 문서를 받는다는 뜻(§4.1). `contentLoss: {seq, count, codes}` 는 잃음 보고로 사용자 저장본을 쓰지 않고 있는 방(10단계 R10, 아래 `content-loss`·§5 `COLLAB_CONTENT_LOSS=block` — 참여자에게 한 번 알린다). 기록이 길면 나눠 보낸다(아래) |
+| `welcome` | `seq`, `base`, `log`, `maxMessageBytes`, `generation?`, `user?`, `resync?`, `encryptedSource?`, `allowEncrypted?`, `roundtrip?`, `contentLoss?`, `demo?` | 방에 들어옴. `base` = 기준점(gzip 바이트의 base64) 또는 `null`(첫 참여자 — `base` 를 보내야 함). `log` = 기준점 뒤 묶음들. `generation` 은 0 이면 없다. `user` 는 인증을 켠 서버만 `{sub, name, scope}`. `encryptedSource: true` 는 원래 암호 문서였던 방(참여자에게 한 번 알린다), `roundtrip` 은 방을 열 때의 왕복 점검이 통과가 아니던(경고 또는 점검 못 함) 방의 결과(§5 — 참여자에게 한 번 알린다), `allowEncrypted: true` 는 `base: null` 일 때 서버가 암호 문서를 받는다는 뜻(§4.1). `contentLoss: {seq, count, codes}` 는 잃음 보고로 사용자 저장본을 쓰지 않고 있는 방(10단계 R10, 아래 `content-loss`·§5 `COLLAB_CONTENT_LOSS=block` — 참여자에게 한 번 알린다). `demo: {expiresAt, idleMs}` 는 데모 서버의 방(12단계 T3, §5 "데모 끝점") — `expiresAt` 은 늦어도 방을 지우는 때, `idleMs` 는 모두 나간 뒤 지우기까지(참여자에게 "데모 서버입니다. 문서는 곧 지워집니다"를 한 번 알린다). 기록이 길면 나눠 보낸다(아래) |
 | `catchup` | `seq`, `log`, `maxMessageBytes`, `user?`, `cont?` | 다시 붙은 참여자에게 끊긴 동안의 묶음만(§4.6). `cont: true` 는 나눠 보낸 `welcome` 의 이어지는 조각 |
 | `ops` | `seq`, `clientId`, `entries`, `batchId?`, `sub?`, `replaced?` | 확정된 묶음. 모두에게 보낸다. 보낸 사람에게는 확정(ack)이다. `replaced: true` 면 서버가 묶음을 바꿨다 — 묶음 안의 `state` 를 다시 쓴 바이트로(§4.2), 또는 메모를 만드는 op 의 `ctx.memoTime` 을 서버 시각으로(§4.9). `replaced` 는 서버만 붙인다 |
 | `reject` | `seq`, `batchId?` | 묶음의 `base` 가 서버 seq 와 다르다. 보낸 사람에게만 |
@@ -219,7 +219,7 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 | `incompatible` | `engine` | 엔진 지문이 방과 다르다. 서버가 곧 닫는다. 서버를 새 판으로 다시 띄웠을 때 옛 편집기가 다시 붙으면 이것을 받는다 — 클라이언트는 다시 붙지 않고 나가며, 서버가 확정하지 않은 내 편집 수와 함께 "판이 바뀌었습니다. 새로고침하면 새 판으로 다시 들어옵니다 — …N건은 이 화면에만 있고 새로고침하면 사라집니다. 남기려면 먼저 파일로 저장하세요"를 보인다(9단계 Q7) |
 | `draining` | — | 9단계 Q7: 서버가 판 올리기를 준비한다(`POST /admin/drain`) — 새 입장·새 방을 막았다. 연결은 그대로이고 편집도 계속 확정된다. 그때 방에 있던 참여자에게 한 번. 클라이언트는 "곧 … 새 판으로 올립니다. 하던 편집을 마무리해 주세요"를 보인다 |
 | `too-large` | `what`, `bytes`, `limit` | 메시지가 상한을 넘었다. 그 메시지는 버린다. `base` 였으면 닫는다. **9단계 P5 앞의 서버만** 보낸다 — 지금 서버는 넘는 메시지를 받는 도중에 1009 로 끊는다(§3) |
-| `limited` | `what`, `retryAfterMs`, `scope?` | 서버 한도에 걸렸다(§3.4). `what: "connections"`(`scope`: `address` = 같은 주소, `user` = 같은 사람)면 서버가 곧 닫는다(4429) — `retryAfterMs` 뒤에 다시 붙는다. `what: "resync"` 면 그 `resync` 를 미룬 것이다(연결은 둔다) — `retryAfterMs` 뒤에 다시 청한다 |
+| `limited` | `what`, `retryAfterMs`, `scope?` | 서버 한도에 걸렸다(§3.4). `what: "connections"`(`scope`: `address` = 같은 주소, `user` = 같은 사람, `room` = 데모 방의 참여자 수 — 12단계 T3)면 서버가 곧 닫는다(4429) — `retryAfterMs` 뒤에 다시 붙는다. `what: "resync"` 면 그 `resync` 를 미룬 것이다(연결은 둔다) — `retryAfterMs` 뒤에 다시 청한다 |
 | `diverged` | `seq` | 그 seq 의 digest 가 정본과 다르다(정본이 없는 서버는 처음 보고와 다르면 방 전체에) |
 | `cursor` | `clientId`, `name`, `seq`, `caret` | 다른 참여자의 캐럿. `name` 은 서버가 정한 표시 이름 |
 | `cursor-leave` | `clientId` | 참여자가 나감 |
@@ -294,6 +294,7 @@ rhwp 가 메모 작성자를 저장하는 규칙과 같다: 앞뒤 공백을 자
 | 확정 전 묶음 | 연결마다 4개 | `error` 뒤 끊음(1008) | 해당 없음(확정을 받은 뒤 다음 묶음을 보낸다, §4.2) |
 | 주소마다 열린 연결 `COLLAB_MAX_CONNECTIONS_PER_ADDRESS` | 64 | `limited {what: "connections", scope: "address", retryAfterMs: 30000}` 뒤 끊음(4429) | 안내(`limited`)하고 `retryAfterMs` 뒤 다시 붙는다. 미확정은 그대로 두었다가 다시 붙으면 보낸다 |
 | 사람마다 들어온 연결 `COLLAB_MAX_CONNECTIONS_PER_USER` | 16 | `limited {what: "connections", scope: "user", …}` 뒤 끊음(4429) | 위와 같다. 사람 = 토큰의 `sub`(이름 없는 초대 토큰처럼 여럿이 나눠 쓰는 토큰은 사람 한도를 걸지 않는다), 인증을 끈 서버는 주소 한도만 |
+| 데모 방마다 들어온 연결 `COLLAB_DEMO_MAX_PARTICIPANTS` | 10(데모 꼴에서만) | `limited {what: "connections", scope: "room", …}` 뒤 끊음(4429) | 위와 같다(누가 나가면 들어온다). 12단계 T3 |
 | 주소마다 새 연결 `COLLAB_CONNECT_PER_MINUTE` | 1분 120회 | 업그레이드를 HTTP 429(`Retry-After`)로 거절 | 연결 실패와 같이 백오프로 다시 붙는다(§4.6) |
 | 서버 핑 `COLLAB_PING_INTERVAL_MS` | 30초 | 한 주기 동안 퐁이 없으면 끊음 | 해당 없음(브라우저·`ws` 는 퐁을 스스로 보낸다) |
 
@@ -779,10 +780,30 @@ rhwp 는 메모 작성자를 부르는 쪽이 넘긴 `{author}` 그대로 저장
   `meta.json` 의 `lastActive`(방을 메모리에서 내릴 때와 서버를 닫을 때 남긴다), 없으면 `savedAt`. 서버가 뜰 때 한 번, 그 뒤
   하루에 한 번 훑는다. 정하지 않으면 지우지 않는다. 운영 꼴에서 저장소를 쓰는데 없으면 시작할 때 경고한다(필수는 아니다).
 
+### 데모 끝점 (12단계 T3, `COLLAB_DEMO=1`)
+
+데모 꼴 서버(README "공개 데모")에만 있다. 운영 꼴 위에 얹는다 — 방은 이 끝점으로만 만들고(`POST /rooms` 는 404, `/upload` 없음),
+문서는 메모리에만 둔다. 인증 없이 부르고, 출처 확인(같은 출처만 — `COLLAB_ALLOWED_ORIGINS` 를 주면 그 목록도)을 받는다.
+
+- `GET /`(`?collab` 없이)·`GET /demo`: 데모 첫 화면(`server/public/demo.html` — 바깥 출처 없음, 그 페이지의 인라인 해시 CSP).
+  `?collab` 이 붙은 `/` 는 그대로 편집기다.
+- `GET /demo/info` → `{samples: [{id, title, format}], maxUploadBytes, idleMs, maxAgeMs, maxParticipants}`.
+- `POST /demo/rooms` 본문 `{sample}`(견본 id) · `POST /demo/upload` 본문 = HWP/HWPX 바이트(`maxUploadBytes` 까지) →
+  `201 {room, sample?, expiresAt, idleMs, links: {edit: [둘], view}, roundtrip?}`. 링크는 같은 출처 기준 상대 주소
+  `/?collab#token=…&room=…&name=…` 다(편집 둘은 같은 방에 다른 입장 이름 — 창 두 개로 열어 보게, 보기 하나). 토큰은 이름 없는 초대
+  토큰(`sub: "demo"`, 그 방, `edit`·`view`)이고 방 수명보다 조금 뒤에 끝난다. 방을 만드는 검사는 `POST /rooms` 와 같다(운영 꼴 기본
+  `COLLAB_ROUNDTRIP=block` — 실패 까닭도 같은 `error`).
+- 본문을 읽기 전에 거절하는 것(`Connection: close`): `503 demo-full`(동시 방 수 `COLLAB_DEMO_MAX_ROOMS`, `Retry-After`),
+  `503 busy`·`draining`·`closing`, `429 rate-limited`(주소마다 `COLLAB_DEMO_CREATE_WINDOW` 안에 `COLLAB_DEMO_CREATE_LIMIT` 개 —
+  만들지 못한 시도도 센다, `Retry-After`). 본문이 크기 상한을 넘으면 `413 too-large`, 모르는 견본은 `400 no-sample`.
+- 방 수명: 참여자가 모두 나가고 `idleMs`(`COLLAB_DEMO_ROOM_IDLE`, 기본 10분)가 지나면, 또 만든 지 `maxAgeMs`
+  (`COLLAB_DEMO_ROOM_MAX_AGE`, 기본 3시간)가 지나면 서버가 방을 지운다. 들어와 있던 연결은 `unauthorized no-room` 으로 끝난다(편집기:
+  "방이 없습니다. 공동편집이 끝나 방이 정리되었거나…"). 방에 들어오면 `welcome.demo` 로 지우는 때를 알린다(§3.2).
+
 ### 그 밖
 
 - `GET /upload`: 업로드 페이지(`#token=<create 토큰>` 으로 연다). 방을 만들고 권한별 링크를 보여 준다.
-- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed, hwp3Allowed, editorStart, draining?}`(`draining: true` 는 판 올리기 준비 중 — 9단계 Q7). `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
+- `GET /healthz`: `{ok: true, auth, encryptedAllowed, distributionAllowed, hwp3Allowed, editorStart, draining?, demo?}`(`draining: true` 는 판 올리기 준비 중 — 9단계 Q7, `demo: true` 는 데모 꼴 — 12단계 T3). `auth` 는 확인 방식(`none`·`hs256`·`url`, 끼운 검증 함수면 그 이름), `encryptedAllowed` 는
   암호 문서를 받는지(`COLLAB_ALLOW_ENCRYPTED`), `distributionAllowed` 는 배포용 문서를 받는지(`COLLAB_ALLOW_DISTRIBUTION`, 9단계), `hwp3Allowed` 는 HWP 3.0 문서를 받는지(`COLLAB_ALLOW_HWP3`, 10단계 R3), `editorStart` 는 편집기에서 고친 문서로 방을 만들 수 있는지(`on`·`off` — `COLLAB_EDITOR_START`, 10단계 R9). 인증 없이 누구나 볼 수 있으므로 비밀이 아닌 설정만 싣는다. 편집기는 이것으로
   "공동편집 시작" 메뉴를 보일지, 토큰이 필요한지 정한다.
 - 그 밖의 `GET`: `COLLAB_STATIC_DIR` 의 정적 파일(빌드한 편집기). 같은 출처로 띄우면 편집기 주소는
@@ -1067,7 +1088,8 @@ JS 런타임이 없는 네이티브 클라이언트는 엔진을 옮기거나 �
 
 - **안내(`notice.code`):** `joined`, `resynced`, `resume-fallback`, `reconnected{received}`, `long-disconnect`,
   `dropped{count}`, `too-large`, `invalid`, `forbidden{reason}`, `denied{message}`(엔진 권한 문), `view-only`,
-  `encrypted-source`, `roundtrip{result}`, `limited{scope, retryAfterMs}`(서버 연결 수 한도 — 곧 다시 붙는다).
+  `encrypted-source`, `roundtrip{result}`, `limited{scope, retryAfterMs}`(서버 연결 수 한도 — 곧 다시 붙는다, `scope` 는
+  `address`·`user`·`room`), `demo{demo}`(12단계 T3 데모 서버의 방 — 처음 들어올 때 한 번, `demo` = `welcome.demo`).
 - **재동기화 까닭(`ResyncCause`):** `seq-gap{expected, got, during}`, `apply-failed{error, during}`, `diverged{seq}`,
   `invalid{reason}`, `forbidden{reason}`, `too-large{limit, side}`, `error{error}`, `limit{limit, last}`(1분 3회를 넘음 —
   `desynced` 에서만).

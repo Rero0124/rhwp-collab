@@ -11,13 +11,21 @@ import type { RoundtripResult } from './roundtrip.ts';
  */
 export type ContentLossNotice = { seq: number; count: number; codes?: string[] };
 export type LogItem = { seq: number; clientId: string; entries: Entry[]; batchId?: string; replaced?: boolean };
+/**
+ * 12단계 T3: 데모 서버의 방(COLLAB_DEMO=1) — expiresAt 은 늦어도 방을 지우는 때(ISO 8601), idleMs 는 모두 나간 뒤 지우기까지.
+ * 참여자에게 "데모 서버입니다. 문서는 곧 지워집니다"를 한 번 알린다
+ */
+export type DemoInfo = { expiresAt?: string; idleMs?: number };
 export type WelcomeMessage = {
   type: 'welcome'; seq: number; base: string | null; log: LogItem[]; resync?: boolean; maxMessageBytes?: number;
   generation?: number; user?: SessionUser; allowEncrypted?: boolean; encryptedSource?: boolean; roundtrip?: RoundtripResult;
   /** 10단계 R10: 저장본을 쓰지 않은 방(막힌 동안만) */
   contentLoss?: ContentLossNotice;
+  /** 12단계 T3: 데모 서버의 방 */
+  demo?: DemoInfo;
 };
-export type LimitedMessage = { type: 'limited'; what: 'connections' | 'resync'; scope?: 'address' | 'user'; retryAfterMs: number };
+/** 12단계 T3: scope room — 데모 서버의 방마다 참여자 수 한도 */
+export type LimitedMessage = { type: 'limited'; what: 'connections' | 'resync'; scope?: 'address' | 'user' | 'room'; retryAfterMs: number };
 export type ServerMessage =
   | WelcomeMessage
   // 6단계 S1: `replaced` 면 서버가 그 묶음의 state 를 모델에서 다시 쓴 바이트로 바꿔 기록했다(entries 가 바뀐 것)

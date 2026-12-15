@@ -9,6 +9,10 @@ rhwp-collab은 한글(HWP/HWPX) 문서를 여러 사람이 웹 브라우저에�
 
 > 실험 단계의 프로젝트입니다. 다른 기기에서 쓰려면 HTTPS 와 접속 인증을 켜야 합니다([다른 기기에서 쓰기](#다른-기기에서-쓰기)).
 
+**공개 데모:** (주소 준비 중) — 설치 없이 견본 문서나 내 파일로 방을 만들어 창 두 개로 함께 편집해 볼 수 있습니다. 데모 서버의
+문서는 곧 지워지므로(모두 나가고 10분, 늦어도 3시간 뒤) 개인정보가 든 문서를 올리지 마세요. 같은 데모를 직접 띄우려면 아래 서버
+설정의 `COLLAB_DEMO` 를 봅니다.
+
 ## 주요 기능
 
 - 같은 방에 들어온 사람들이 하나의 문서를 실시간으로 함께 편집하고, 서로의 커서 위치를 봅니다.
@@ -236,6 +240,8 @@ cd upstream/rhwp/rhwp-studio && COLLAB_DEV_SERVER=http://127.0.0.1:8787 npx vite
   메모 링크로는 메모만 달 수 있습니다(자기가 만든 메모만 고치고 지웁니다 — 이름이 같아도 다른 사람이 만든 메모는 고칠 수
   없습니다).
 - `http://` 주소(이 컴퓨터가 아닌 곳)로 열면 "공동편집은 HTTPS 에서만 쓸 수 있습니다"가 뜨고 들어가지 않습니다.
+- 데모 서버(`COLLAB_DEMO=1`)의 방에 들어오면 "데모 서버입니다. 문서는 곧 지워집니다"와 지우는 때가 한 번 뜹니다. 방이 지워지면
+  "방이 없습니다…" 안내와 함께 공동편집이 끝납니다.
 
 ### 문서 저장
 
@@ -260,6 +266,13 @@ COLLAB_DATA_DIR=./data node server/server.mjs
 |---|---|---|
 | `PORT` | `8787` | 서버 포트. HTTP(S) 와 WebSocket 을 함께 받습니다 |
 | `COLLAB_PROFILE` | `development` | `production` 이면 운영 꼴: 인증·출처 목록이 없으면 시작하지 않고, 권한 없는 토큰을 거절하며, 모든 방 토큰은 방 만들기에만 받고, 초대 토큰을 만들지 않습니다(위 "실행 (배포)") |
+| `COLLAB_DEMO` | 없음 | `1` 이면 공개 데모 꼴: 운영 꼴 위에서 돌고, 첫 화면(`/`)에서 누구나 견본 문서나 올린 파일로 방을 만들어 편집 링크 둘·보기 링크를 받습니다. 문서는 메모리에만 두고(`COLLAB_DATA_DIR` 를 주면 시작하지 않음), 방은 아래 수명이 지나면 지웁니다. 방은 데모 화면으로만 만들고(`POST /rooms`·업로드 페이지 없음), `COLLAB_AUTH` 를 비우면 링크 토큰의 비밀키를 실행할 때 메모리에서 만듭니다. 출처 목록·끼워 쓰기 출처·CSP·메시지 상한을 주지 않으면 같은 출처만·`self`·`recommended`·16MB 입니다. 예: `COLLAB_DEMO=1 COLLAB_STATIC_DIR=target/studio COLLAB_TRUST_PROXY=1 node server/server.mjs`(터널·프록시 하나 뒤 — 주소마다의 묶음을 사용자 주소로 셉니다) |
+| `COLLAB_DEMO_ROOM_IDLE` | `10m` | 데모 방에서 모두 나간 뒤 방과 문서를 지우기까지 |
+| `COLLAB_DEMO_ROOM_MAX_AGE` | `3h` | 데모 방을 만든 뒤 지우기까지(들어와 있어도 지우고 "방이 없습니다…" 안내로 끝냅니다) |
+| `COLLAB_DEMO_MAX_ROOMS` | `30` | 데모 방을 동시에 몇 개까지 둘지. 넘으면 "데모 방이 모두 차 있습니다"(503). 방마다 rhwp 작업자가 떠 메모리를 쓰므로 작은 서버는 줄입니다 |
+| `COLLAB_DEMO_MAX_UPLOAD_BYTES` | `3145728`(3MB) | 데모에 올릴 수 있는 문서 크기. 넘으면 413 |
+| `COLLAB_DEMO_CREATE_LIMIT`, `COLLAB_DEMO_CREATE_WINDOW` | `5`, `10m` | 한 주소에서 그 시간 안에 만들 수 있는 데모 방 수(만들지 못한 시도도 셉니다). 넘으면 429 |
+| `COLLAB_DEMO_MAX_PARTICIPANTS` | `10` | 데모 방마다 동시에 들어와 있을 수 있는 창 수. 넘으면 그 창은 안내 뒤 30초 뒤 다시 연결합니다 |
 | `HOST` | `127.0.0.1` | 서버가 받을 주소. 루프백이 아니면 `COLLAB_AUTH` 를 정해야 시작합니다 |
 | `COLLAB_AUTH` | 루프백이면 `none` | 접속 확인 방식: `hs256`(JWT 공유 비밀키), `url`(바깥 인증 서버), `none`(확인 안 함). 루프백이 아닌 주소에 `none` 을 주면 경고를 남기고 뜹니다 |
 | `COLLAB_AUTH_SECRET` | 없음 | `hs256` 비밀키(32바이트 이상). `COLLAB_AUTH_SECRET_FILE` 로 파일에서 읽을 수도 있습니다 |
@@ -411,7 +424,7 @@ location / {
 | `patches/rhwp/` | rhwp에 적용하는 패치 |
 | `collab-core/` | rhwp와 함께 빌드되는 Rust 코드 (스냅샷, 위치 보정, 문서 비교) |
 | `collab-client/` | 편집 기록 엔진, 플랫폼 중립 세션 계층(`src/session/`), rhwp-studio 플러그인 |
-| `server/` | 공동편집 서버 (인증 `auth.mjs`, HTTP API·정적 파일 `http.mjs`, 업로드 페이지 `public/`, 토큰 도구 `token.mjs`) |
+| `server/` | 공동편집 서버 (인증 `auth.mjs`, HTTP API·정적 파일 `http.mjs`, 업로드 페이지·데모 첫 화면 `public/`, 토큰 도구 `token.mjs`, 공개 데모 꼴 `demo.mjs`·견본 문서 `demo/samples/` — `scripts/make-demo-samples.mjs` 로 만듦) |
 | `scripts/` | 설치, 빌드, rhwp 업데이트용 스크립트 |
 | `docs/` | 단계별 설계와 검증 기록 |
 

@@ -16,8 +16,23 @@ export function nodeVersionOk(version = process.versions.node) {
   return major >= 24;
 }
 
-/** 범위 밖이면 까닭을 담은 Error 를 던진다 */
-export function assertNodeVersion(version = process.versions.node) {
-  if (nodeVersionOk(version)) return;
-  throw new Error(`이 서버는 Node.js ${NODE_RANGE} 에서 돈다(TypeScript 파일을 그대로 읽는 판) — 지금 v${String(version).replace(/^v/, '')}. Node.js 를 올린 뒤 다시 띄운다`);
+/**
+ * 판이 맞아도 TypeScript 벗기기를 빼고 지은 Node 가 있다(배포판 꾸러미 — 예: Ubuntu 의 apt nodejs 는
+ * `process.features.typescript` 가 false). 그 Node 도 .ts import 에서 ERR_UNKNOWN_FILE_EXTENSION 으로 멈추므로 기능을 직접 본다.
+ * 이 값이 없는 옛 판은 판 검사에 맡긴다.
+ */
+export function nodeTypeScriptOk(features = process.features) {
+  const ts = features?.typescript;
+  return ts === undefined || (ts !== false && ts !== null);
+}
+
+/** 범위 밖이거나 TypeScript 를 읽지 못하는 빌드면 까닭을 담은 Error 를 던진다 */
+export function assertNodeVersion(version = process.versions.node, features = process.features) {
+  const shown = `v${String(version).replace(/^v/, '')}`;
+  if (!nodeVersionOk(version)) {
+    throw new Error(`이 서버는 Node.js ${NODE_RANGE} 에서 돈다(TypeScript 파일을 그대로 읽는 판) — 지금 ${shown}. Node.js 를 올린 뒤 다시 띄운다`);
+  }
+  if (!nodeTypeScriptOk(features)) {
+    throw new Error(`이 Node.js(${shown})는 TypeScript 파일을 읽는 기능을 빼고 지은 빌드다(process.features.typescript 가 false — 배포판 패키지에 흔함). nodejs.org 의 공식 빌드로 띄운다`);
+  }
 }

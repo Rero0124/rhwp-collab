@@ -35,7 +35,8 @@ rhwp-collab은 한글(HWP/HWPX) 문서를 여러 사람이 웹 브라우저에�
 ### 필요한 것
 
 - [rustup](https://rustup.rs). Rust 버전과 WebAssembly 타깃은 rhwp가 지정한 것을 자동으로 씁니다.
-- Node.js 22.18 이상(22 판) 또는 23.6 이상 — 서버가 TypeScript 파일을 그대로 읽는 판입니다. 범위 밖이면 서버가 시작하지 않고 그렇게 알립니다
+- Node.js 22.18 이상(22 판) 또는 23.6 이상 — 서버가 TypeScript 파일을 그대로 읽는 판입니다. 범위 밖이면 서버가 시작하지 않고 그렇게 알립니다.
+  배포판 패키지 가운데는 그 기능을 빼고 지은 것이 있습니다(예: Ubuntu 의 apt `nodejs`). 그때도 서버가 그렇게 알리니 nodejs.org 의 공식 빌드를 씁니다
 - git
 
 ### 설치

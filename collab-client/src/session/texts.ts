@@ -41,12 +41,26 @@ export const FORBIDDEN_NOTICE: Record<string, string> = {
   author: '내가 만든 메모만 고치거나 지울 수 있어 서버가 거절했습니다. 서버 문서로 되돌립니다',
 };
 
-/** 9단계 P5: 서버의 연결 수 한도에 걸렸을 때 — 미확정 편집은 다시 연결되면 보내진다 */
-export function limitedText(scope: 'address' | 'user', retryAfterMs: number): string {
+/** 9단계 P5: 서버의 연결 수 한도에 걸렸을 때 — 미확정 편집은 다시 연결되면 보내진다. 12단계 T3: room — 데모 방의 참여자 수 */
+export function limitedText(scope: 'address' | 'user' | 'room', retryAfterMs: number): string {
   const sec = Math.max(1, Math.round(retryAfterMs / 1000));
+  if (scope === 'room') return `이 방에 들어온 사람이 많아 서버가 이 창의 연결을 받지 않았습니다. 누가 나가면 들어올 수 있습니다 — ${sec}초 뒤 다시 연결합니다`;
   return scope === 'user'
     ? `같은 계정으로 연 공동편집 창이 너무 많아 서버가 이 창의 연결을 받지 않았습니다. 다른 창을 닫으면 ${sec}초 뒤 다시 연결합니다`
     : `이 네트워크에서 연 공동편집 연결이 너무 많아 서버가 이 창의 연결을 받지 않았습니다. ${sec}초 뒤 다시 연결합니다`;
+}
+
+/**
+ * 12단계 T3: 데모 서버의 방에 들어왔다 — 문서는 곧 지워진다(모두 나가고 idleMs 뒤, 늦어도 expiresAt). 시각은 이 기기의 시간대로
+ * 시:분만 보인다(같은 날 안의 몇 시간이다).
+ */
+export const DEMO_NOTICE = '데모 서버입니다. 문서는 곧 지워집니다 — 개인정보가 든 문서를 올리지 말고, 고친 문서를 남기려면 내 컴퓨터로 저장하세요';
+export function demoText(demo: { expiresAt?: string; idleMs?: number }): string {
+  const when: string[] = [];
+  if (Number.isFinite(demo.idleMs) && (demo.idleMs as number) > 0) when.push(`모두 나가고 ${Math.max(1, Math.round((demo.idleMs as number) / 60_000))}분이 지나면`);
+  const at = typeof demo.expiresAt === 'string' ? new Date(demo.expiresAt) : null;
+  if (at && Number.isFinite(at.getTime())) when.push(`늦어도 ${at.getHours()}시 ${String(at.getMinutes()).padStart(2, '0')}분에`);
+  return when.length ? `데모 서버입니다. 문서는 곧 지워집니다(${when.join(', ')} 방과 문서를 지웁니다) — 개인정보가 든 문서를 올리지 말고, 고친 문서를 남기려면 내 컴퓨터로 저장하세요` : DEMO_NOTICE;
 }
 
 export interface NoticeLine { text: string; kind: string }
@@ -68,6 +82,7 @@ export function noticeTexts(n: Notice): NoticeLine[] {
     case 'encrypted-source': return [{ text: ENCRYPTED_NOTICE, kind: 'encrypted-source' }];
     case 'roundtrip': return [{ text: roundtripText(n.result), kind: 'roundtrip' }];
     case 'limited': return [{ text: limitedText(n.scope, n.retryAfterMs), kind: 'limited' }];
+    case 'demo': return [{ text: demoText(n.demo), kind: 'demo' }];
     case 'draining': return [{ text: DRAINING_NOTICE, kind: 'draining' }];
     case 'content-loss': return [{ text: contentLossText(n.count), kind: 'content-loss' }];
     case 'content-loss-cleared': return [{ text: CONTENT_LOSS_CLEARED_NOTICE, kind: 'content-loss' }];

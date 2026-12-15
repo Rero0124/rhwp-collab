@@ -40,6 +40,8 @@ const ENCRYPTED_ROOM_OPEN_OPTIONS = {
   },
 } as const;
 const NOTICE_MS = 8000;
+/** 12단계 T3: 데모 서버 안내는 길어 더 오래 둔다(처음 들어올 때 한 번) */
+const LONG_NOTICE_MS: Record<string, number> = { demo: 20_000 };
 const CURSOR_COLORS = ['#e53935', '#1e88e5', '#43a047', '#fb8c00', '#8e24aa', '#00897b', '#6d4c41', '#3949ab'];
 
 /**
@@ -488,7 +490,7 @@ export const collabPlugin = {
       line.style.cssText = 'margin-top:4px;opacity:.85';
       line.textContent = text;
       panel.appendChild(line);
-      const t = setTimeout(() => { line.remove(); noticeTimers.delete(t); }, NOTICE_MS);
+      const t = setTimeout(() => { line.remove(); noticeTimers.delete(t); }, LONG_NOTICE_MS[kind] ?? NOTICE_MS);
       noticeTimers.add(t);
       console.info(`[collab ${session.name}] ${text}`);
     };

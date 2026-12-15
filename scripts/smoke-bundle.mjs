@@ -15,7 +15,8 @@ import os from 'node:os';
 import path from 'node:path';
 
 const dir = path.resolve(process.argv[2] ?? '');
-const fail = (message) => { console.error(`smoke-bundle: 실패 — ${message}`); process.exit(1); };
+let out = ''; // 서버 출력(실패하면 함께 보인다)
+const fail = (message) => { console.error(`smoke-bundle: 실패 — ${message}${out ? `\n서버 출력:\n${out}` : ''}`); process.exit(1); };
 const ok = (message) => console.log(`smoke-bundle: ${message}`);
 
 const info = JSON.parse(readFileSync(path.join(dir, 'bundle.json'), 'utf8'));
@@ -46,14 +47,13 @@ const child = spawn(node, [path.join(dir, 'server', 'server.mjs')], {
   env: { ...env, HOST: '127.0.0.1', PORT: '0', COLLAB_STATIC_DIR: path.join(dir, 'target', 'studio'), COLLAB_DATA_DIR: data },
   stdio: ['ignore', 'pipe', 'pipe'],
 });
-let out = '';
 child.stdout.on('data', (d) => { out += d; });
 child.stderr.on('data', (d) => { out += d; });
 const stop = () => { if (child.exitCode === null && child.signalCode === null) child.kill(); };
 // Windows 는 서버가 끝나기 전에 연 파일을 지우지 못한다(EBUSY) — 지우기는 끝난 뒤에, 실패해도 결과를 바꾸지 않는다
 const clean = () => { try { rmSync(data, { recursive: true, force: true }); } catch { /* 임시 폴더 */ } };
 process.on('exit', () => { stop(); clean(); });
-const timer = setTimeout(() => fail(`시간 넘김. 서버 출력:\n${out}`), 120_000);
+const timer = setTimeout(() => fail('시간 넘김'), 120_000);
 
 try {
   const port = await new Promise((resolve, reject) => {
@@ -92,7 +92,7 @@ try {
   ok(`방 만들기·문서 받기(${path.basename(sample)} → ${bytes.length} 바이트)`);
   ok('통과');
 } catch (error) {
-  fail(`${error.message}\n서버 출력:\n${out}`);
+  fail(error.message);
 } finally {
   clearTimeout(timer);
   if (child.exitCode === null && child.signalCode === null) {

@@ -89,13 +89,19 @@ function closeUnread(req, res) {
   if (req.complete) return {};
   res.once('finish', () => {
     const socket = req.socket;
-    const stop = () => { clearTimeout(timer); socket.destroy(); };
+    // 12단계 T1: Node 는 `Connection: close` 답을 다 보내면 소켓을 곧 닫는다(destroySoon — 끝(FIN)을 보내고 다 나가면 destroy).
+    // 그러면 아래 기다림 없이 RST 가 나가, Windows 클라이언트는 이미 온 답까지 버린다(Windows 러너의 시험에서 빈 답). 끝(FIN)은
+    // 그대로 두고 그 destroy 만 거둬, 닫는 때는 아래 상한이 정한다.
+    socket.removeListener('finish', socket.destroy);
+    // 답을 보낸 뒤의 본문은 req 의 data 로 오지 않는다(파서가 소켓에서 바로 읽어 버린다) — 바이트 상한은 소켓이 읽은 양으로 본다
+    const start = socket.bytesRead;
+    const stop = () => { clearTimeout(timer); clearInterval(check); socket.destroy(); };
     const timer = setTimeout(stop, LINGER_MS);
+    const check = setInterval(() => { if (socket.bytesRead - start > LINGER_BYTES) stop(); }, 20);
     timer.unref?.();
-    let seen = 0;
-    req.on('data', (chunk) => { seen += chunk.length; if (seen > LINGER_BYTES) stop(); });
+    check.unref?.();
     req.on('error', () => {});
-    socket.once('close', () => clearTimeout(timer));
+    socket.once('close', () => { clearTimeout(timer); clearInterval(check); });
     req.resume();
   });
   return { connection: 'close' };

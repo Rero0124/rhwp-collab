@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// 12단계 T2: 꾸러미의 시작 파일(시작.bat·start.command·start.sh)이 부르는 시작점.
+// 12단계 T2: 꾸러미의 시작 파일(start.bat·start.command·start.sh)이 부르는 시작점.
 //
 //   node server/start.mjs [--data <설정 폴더>] [--setup-port <포트>] [--no-browser]
 //

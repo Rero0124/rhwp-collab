@@ -479,6 +479,19 @@ export const collabPlugin = {
     const panelLine = document.createElement('div');
     panel.appendChild(panelLine);
     document.body.appendChild(panel);
+    // 상태 표시가 studio 아래 상태 바(#status-bar — 쪽 이동·확대 단추)를 가리지 않게 그 바로 위에 둔다. 상태 바가 없거나
+    // 숨었으면(부품 화면 등) 화면 아래에서 12px. 상태 바 높이가 바뀌거나 창 크기가 바뀌면 다시 잰다.
+    const placePanel = () => {
+      const bar = document.getElementById('status-bar');
+      const top = bar && bar.getClientRects().length ? bar.getBoundingClientRect().top : NaN;
+      const above = Number.isFinite(top) && top < window.innerHeight ? window.innerHeight - top : 0;
+      panel.style.bottom = `${above > 0 ? Math.round(above) + 6 : 12}px`;
+    };
+    placePanel();
+    const statusBar = document.getElementById('status-bar');
+    const panelPlacer = typeof ResizeObserver === 'function' && statusBar ? new ResizeObserver(placePanel) : null;
+    panelPlacer?.observe(statusBar!);
+    window.addEventListener('resize', placePanel);
     let banner: HTMLDivElement | null = null;
     const noticeTimers = new Set<ReturnType<typeof setTimeout>>();
 
@@ -626,6 +639,8 @@ export const collabPlugin = {
       for (const v of cursorViews.values()) v.el?.remove();
       for (const t of noticeTimers) clearTimeout(t);
       releaseStudio();
+      panelPlacer?.disconnect();
+      window.removeEventListener('resize', placePanel);
       panel.remove();
       banner?.remove();
       delete (window as unknown as { __collab?: unknown }).__collab;

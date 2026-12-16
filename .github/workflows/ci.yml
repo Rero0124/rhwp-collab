@@ -169,8 +169,8 @@ jobs:
       run:
         shell: bash
     steps:
-      # Windows 러너의 git 은 줄 끝을 CRLF 로 바꿔 꺼낸다(core.autocrlf=true) — 꾸러미(리눅스에서 만든다)와 같은 바이트로 시험하고,
-      # 업스트림에 패치가 맞게 끈다. 업스트림 경로가 길어 longpaths 를 켠다.
+      # Windows 러너의 git 은 줄 끝을 CRLF 로 바꿔 꺼낸다(core.autocrlf=true) — 꾸러미(리눅스에서 만든다)와 같은 바이트로 시험하고
+      # 업스트림 패치(LF)를 리눅스와 같은 파일에 적용하게 끈다. 업스트림 경로가 길어 longpaths 를 켠다.
       - name: git 설정(줄 끝 그대로, 긴 경로)
         run: |
           git config --global core.autocrlf false

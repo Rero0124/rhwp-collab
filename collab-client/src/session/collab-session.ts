@@ -9,7 +9,7 @@
  * 문서 호출을 가로채고 되돌리기를 붙인다.
  */
 import { CollabEngine, type EngineDoc, type FastStats, type ReceiveResult, type TextCaret, type Entry } from '../engine/engine.ts';
-import { ENGINE_FINGERPRINT } from '../engine/catalog.ts';
+import { CATALOG, ENGINE_FINGERPRINT } from '../engine/catalog.ts';
 import { base64ToBytes, bytesToBase64 } from '../engine/codec.ts';
 import { AuthSession, buildHello, classifyUnauthorized, editLevel, type SessionUser, type TokenProvider, type UnauthorizedReason } from './auth.ts';
 import type { RoundtripResult } from './roundtrip.ts';
@@ -78,6 +78,11 @@ export interface CollabHost {
   layoutPolicyHolds(doc: EngineDoc): boolean;
   /** 원격 반영 구역: fn 안의 문서 변경은 사용자 편집이 아니다(기록·되돌리기·자동 저장 밖). 끝나면 화면 갱신 */
   applyExternal<T>(kind: 'resync' | 'replay' | 'remote' | 'replaced', fn: () => T): T;
+  /**
+   * 12단계: 원격 반영이 미뤄 둔 쪽 나누기를 끝내고 화면을 다시 그린다(문서 내용은 그대로 — digest 불변). 세션이 원격 반영 뒤
+   * 잠잠할 때 한 번 부른다. 문서 호출이 `CollabSession.intercept` 를 지나야 세션이 미룬 것을 안다. 없으면 부르지 않는다.
+   */
+  flushLayout?(): void;
   /** null = 캐럿 없음 */
   captureCaret(): CaretSnapshot | null;
   /** 원격 반영 뒤 캐럿을 놓는다. moved 가 null 이면 snap 자리로 */
@@ -194,6 +199,8 @@ export interface SessionStatus {
   stateHints: { hinted: number; plain: number; reasons: Record<string, number> };
   /** 8단계 E4: 원래 암호 문서였던 방인가 */
   encryptedSource: boolean;
+  /** 12단계: 원격 반영이 미룬 쪽 나누기를 끝낸 횟수, 지금 끝낼 것이 남았나 */
+  layout: { flushes: number; stale: boolean };
 }
 
 export interface CollabSessionOptions {
@@ -229,6 +236,35 @@ const LONG_DISCONNECT_PENDING = 2000;
 const CURSOR_INTERVAL_MS = 150;
 /** 5단계 D4: 권한 문 안내를 다시 띄우기까지(같은 문구) */
 const DENIED_NOTICE_MS = 3000;
+/**
+ * 12단계: 원격 반영이 미뤄 둔 쪽 나누기를 끝내는 때 — 마지막으로 미룬 반영 뒤 LAYOUT_QUIET_MS 잠잠하면(studio 의 idle flush
+ * 120ms 와 같다), 원격 입력이 쉬지 않고 이어져도 처음 미룬 때부터 LAYOUT_MAX_WAIT_MS 안에 한 번. 원격 글자마다 하지 않는다.
+ */
+const LAYOUT_QUIET_MS = 120;
+const LAYOUT_MAX_WAIT_MS = 1000;
+
+/**
+ * 12단계: 쪽 나누기를 미루는 op — studio 는 표 칸 입력을 이것으로 하고, 잠잠해지면 자기 InputHandler 가 몰아서 끝낸다
+ * (`flushDeferredPagination`). 원격 반영으로 적용하면 받는 쪽 InputHandler 는 미룬 줄 모르므로 세션이 끝낸다. 이름 규칙은
+ * 업스트림(`*DeferredPagination`)과 보정(collab-core ot.rs)이 쓰는 것과 같고, 기록하는 op 만 본다(begin·step·flush·cancel 은
+ * 기록하지 않는 none).
+ */
+export const DEFERRED_PAGINATION_OPS: ReadonlySet<string> = new Set(
+  Object.keys(CATALOG).filter((m) => m.endsWith('DeferredPagination') && CATALOG[m].sync === 'op'),
+);
+
+/**
+ * 12단계: 미룬 op 의 결과가 화면 배치를 옛 것으로 남기는가 — 칸 안 줄 흐름이 바뀌었다(결과 JSON 의 `cellFlowChanged`). 줄
+ * 흐름이 그대로면 표 높이·뒤 배치도 그대로다(studio 도 큰 문서에서는 그때 끝내지 않는다). 결과를 읽을 수 없으면 남긴다고 본다.
+ */
+export function leavesLayoutStale(result: unknown): boolean {
+  if (typeof result !== 'string') return true;
+  try {
+    return (JSON.parse(result) as { cellFlowChanged?: unknown } | null)?.cellFlowChanged !== false;
+  } catch {
+    return true;
+  }
+}
 
 const systemClock: Clock = {
   now: () => Date.now(),
@@ -351,6 +387,13 @@ export class CollabSession {
   private transport: Transport | null = null;
   /** 메시지는 줄을 세워 하나씩(welcome 의 비동기 문서 교체가 끝난 뒤 다음) */
   private queue: Promise<void> = Promise.resolve();
+  /** 12단계: 원격 반영 구역 안 — 그 안의 문서 호출은 내 편집이 아니다 */
+  private externalDepth = 0;
+  /** 12단계: 원격 반영이 쪽 나누기를 미룬 채 남겼다(끝낼 때까지). since = 처음 남긴 때 */
+  private layoutStale = false;
+  private layoutStaleSince = 0;
+  private layoutTimer: unknown = null;
+  private layoutFlushes = 0;
 
   constructor(opts: CollabSessionOptions) {
     this.room = opts.room;
@@ -426,11 +469,31 @@ export class CollabSession {
   }
   /** 문서 표시가 바뀌었다(studio document-changed): 보낸다 */
   changed(): void { this.flush(); }
-  /** 조합이 끝났다: 조합 중 보류한 원격 메시지를 순서대로 처리하고, 조합 중 쌓인 내 편집을 보낸다 */
+  /**
+   * 조합이 끝났다: 조합 중 보류한 원격 메시지를 순서대로 처리하고, 조합 중 쌓인 내 편집을 보낸다. 12단계: 조합 때문에 미룬
+   * 쪽 나누기도 다시 건다.
+   */
   compositionEnded(): void {
     const pending = this.held.splice(0);
     for (const msg of pending) this.enqueue(msg);
-    this.queue = this.queue.then(() => this.flush());
+    this.queue = this.queue.then(() => {
+      this.flush();
+      if (this.layoutStale && this.layoutTimer === null) this.scheduleLayoutFlush();
+    });
+  }
+
+  /**
+   * 감싼 문서 호출(studio 기록 훅 — `host.interceptDocumentCalls` 의 call): 엔진이 기록한다. 12단계: 원격 반영 구역 안에서
+   * 쪽 나누기를 미루는 op 가 칸 안 줄 흐름을 바꿨으면 표시해 둔다 — 구역이 끝나면 잠잠할 때 끝낸다(`host.flushLayout`).
+   * 되감고 다시 얹는 내 미확정도 이 구역 안에서 다시 불리므로 같이 잡힌다.
+   */
+  intercept(method: string, args: unknown[], invoke: () => unknown, target: unknown): unknown {
+    const result = this.engine.intercept(method, args, invoke, target);
+    if (this.externalDepth > 0 && DEFERRED_PAGINATION_OPS.has(method) && target === this.engine.attached && leavesLayoutStale(result)) {
+      if (!this.layoutStale) this.layoutStaleSince = this.clock.now();
+      this.layoutStale = true;
+    }
+    return result;
   }
   /** 편집기가 문서를 바꿨다: 세션이 일으킨 것(welcome·base 재열기)이 아니면 방을 나간다 */
   documentSwapped(): void {
@@ -456,6 +519,7 @@ export class CollabSession {
     this.engine.setMemoAuthor(null);
     if (this.digestTimer !== null) this.clock.clearTimeout(this.digestTimer);
     if (this.cursorTimer !== null) this.clock.clearInterval(this.cursorTimer);
+    this.cancelLayoutFlush();
     try { this.transport?.close(); } catch { /* noop */ }
     this.emit({ type: 'left', reason });
     this.log('info', `방을 나감: ${leaveText(reason)}`);
@@ -466,6 +530,7 @@ export class CollabSession {
   dispose(): void {
     if (this.cursorTimer !== null) this.clock.clearInterval(this.cursorTimer);
     if (this.digestTimer !== null) this.clock.clearTimeout(this.digestTimer);
+    this.cancelLayoutFlush();
     this.engine.detach();
     this.engine.setScope(null);
     this.engine.setMemoAuthor(null);
@@ -489,6 +554,7 @@ export class CollabSession {
       fast: { enabled: this.fast, ...fastStats, mismatches: mismatches.length },
       stateHints: { ...this.engine.stateHints, reasons: { ...this.engine.stateHints.reasons } },
       encryptedSource: this._encryptedSource,
+      layout: { flushes: this.layoutFlushes, stale: this.layoutStale },
     };
   }
 
@@ -503,6 +569,48 @@ export class CollabSession {
   private emit(e: SessionEvent): void { if (!this.disposed) this.host.event(e); }
   private notice(notice: Notice): void { this.emit({ type: 'notice', notice }); }
   private log(level: 'info' | 'warn', message: string): void { this.host.log?.(level, message); }
+
+  // ── 원격 반영 구역과 미룬 쪽 나누기 (12단계) ──
+  /** 호스트의 원격 반영 구역. 그 안에서 쪽 나누기를 미룬 op 가 남았으면 끝난 뒤 잠잠할 때 끝내도록 건다. */
+  private applyExternal<T>(kind: 'resync' | 'replay' | 'remote' | 'replaced', fn: () => T): T {
+    this.externalDepth += 1;
+    try {
+      return this.host.applyExternal(kind, fn);
+    } finally {
+      this.externalDepth -= 1;
+      if (this.externalDepth === 0 && this.layoutStale) this.scheduleLayoutFlush();
+    }
+  }
+  /** 미룬 쪽 나누기를 잠잠할 때 한 번 끝내도록 건다. 다시 부르면 뒤로 미룬다 — 처음 미룬 때부터 상한까지. */
+  private scheduleLayoutFlush(): void {
+    if (!this.host.flushLayout || this.disposed || this.left) return;
+    const now = this.clock.now();
+    const due = Math.min(now + LAYOUT_QUIET_MS, this.layoutStaleSince + LAYOUT_MAX_WAIT_MS);
+    if (this.layoutTimer !== null) this.clock.clearTimeout(this.layoutTimer);
+    this.layoutTimer = this.clock.setTimeout(() => {
+      this.layoutTimer = null;
+      this.flushLayout();
+    }, Math.max(0, due - now));
+  }
+  private cancelLayoutFlush(): void {
+    if (this.layoutTimer !== null) this.clock.clearTimeout(this.layoutTimer);
+    this.layoutTimer = null;
+  }
+  /**
+   * 미룬 쪽 나누기를 끝내고 다시 그린다(호스트). 조합 중이면 조합이 끝난 뒤로 미룬다(compositionEnded) — 원격 메시지도 그때까지
+   * 보류된다. 그사이 내 InputHandler 가 먼저 끝냈어도 다시 끝내는 것은 값싸다(미룬 것이 없으면 바뀐 구역만 다시 나눈다).
+   */
+  private flushLayout(): void {
+    if (!this.layoutStale || this.disposed || this.left || !this.host.flushLayout || !this.host.doc()) return;
+    if (this.host.isComposing()) return;
+    this.layoutStale = false;
+    this.layoutFlushes += 1;
+    try {
+      this.host.flushLayout();
+    } catch (error) {
+      this.log('warn', `미룬 쪽 나누기를 끝내지 못함: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
 
   private send(msg: Record<string, unknown>): void {
     if (this.transport?.isOpen) this.transport.send(JSON.stringify(msg));
@@ -618,7 +726,7 @@ export class CollabSession {
     if (!doc || msg.base === null) throw new Error('재동기화할 문서가 없습니다');
     const base = msg.base;
     this.engine.attach(doc);
-    this.host.applyExternal('resync', () => {
+    this.applyExternal('resync', () => {
       doc.collabLoadState(base64ToBytes(base));
       this.engine.replayAll(msg.log);
     });
@@ -679,7 +787,7 @@ export class CollabSession {
         if (!doc) throw new Error('문서를 열지 못했습니다');
         if (!this.host.layoutPolicyHolds(doc)) { this.leave({ code: 'font-policy' }); return; }
         this.engine.attach(doc);
-        if (msg.log.length > 0) this.host.applyExternal('replay', () => this.engine.replayAll(msg.log));
+        if (msg.log.length > 0) this.applyExternal('replay', () => this.engine.replayAll(msg.log));
         this.log('info', `welcome seq=${msg.seq}, 기준점 뒤 ${msg.log.length}건 재생`);
       }
       this._lastSeq = msg.seq;
@@ -722,7 +830,7 @@ export class CollabSession {
   private applyRemote(msg: { seq: number; entries: Entry[] }): boolean {
     if (!this.host.doc()) return false;
     const snap = this.host.captureCaret();
-    const result = this.host.applyExternal('remote', () => this.engine.receiveRemote(msg.entries, snap?.text ?? null));
+    const result = this.applyExternal('remote', () => this.engine.receiveRemote(msg.entries, snap?.text ?? null));
     this._lastSeq = msg.seq;
     if (!result.ok) {
       this.requestResync({ code: 'apply-failed', error: String(result.error), during: 'remote' });
@@ -750,7 +858,7 @@ export class CollabSession {
   private applyReplaced(msg: { seq: number; entries: Entry[] }): boolean {
     if (!this.host.doc()) return false;
     const snap = this.host.captureCaret();
-    const result = this.host.applyExternal('replaced', () => this.engine.ackReplaced(msg.entries, snap?.text ?? null));
+    const result = this.applyExternal('replaced', () => this.engine.ackReplaced(msg.entries, snap?.text ?? null));
     this.replacedAcks += 1;
     if (!result.ok) {
       this.requestResync({ code: 'apply-failed', error: String(result.error), during: 'replaced' });

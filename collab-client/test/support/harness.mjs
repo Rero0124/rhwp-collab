@@ -17,6 +17,10 @@ export const PKG = resolve(process.env.COLLAB_PKG ?? resolve(here, '../../../ups
 let wasm = null;
 /** 문서 객체 → 그 문서를 공유 문서로 쥔 엔진. 훅은 prototype 하나에 한 번만 건다. */
 const engines = new Map();
+/** 문서 객체 → 그 문서의 호출을 받을 함수(세션 시험: studio 플러그인처럼 `session.intercept` 로). 엔진보다 먼저 본다. */
+const routes = new Map();
+/** 문서 `doc` 의 감싼 호출을 `call(name, args, invoke, target)` 로 보낸다(studio 의 interceptDocumentCalls 와 같은 모양) */
+export function routeCalls(doc, call) { routes.set(doc, call); }
 
 export async function loadWasm(pkg = PKG) {
   if (wasm) return wasm;
@@ -27,6 +31,8 @@ export async function loadWasm(pkg = PKG) {
   }
   const names = methodsToIntercept([], (n) => typeof wasm.HwpDocument.prototype[n] === 'function');
   interceptPrototype(wasm.HwpDocument.prototype, names, (name, args, invoke, target) => {
+    const route = routes.get(target);
+    if (route) return route(name, args, invoke, target);
     const engine = engines.get(target);
     return engine ? engine.intercept(name, args, invoke, target) : invoke();
   });

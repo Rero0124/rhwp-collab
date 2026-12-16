@@ -1058,6 +1058,7 @@ JS 런타임이 없는 네이티브 클라이언트는 엔진을 옮기거나 �
   | `openDoc(bytes)` | 받은 바이트로 문서를 연다(gzip 이면 풀어서, 확인 창 없이) |
   | `layoutPolicyHolds(doc)` | 모두 같은 조판 규칙(글꼴 정책)이 걸렸나 — 아니면 세션이 나간다 |
   | `applyExternal(kind, fn)` | 원격 반영 구역(`resync`·`replay`·`remote`·`replaced`). 그 안의 변경은 사용자 편집이 아니다(기록·되돌리기·자동 저장 밖), 끝나면 화면을 갱신한다 |
+  | `flushLayout()` | (선택, 12단계) 원격 반영이 미뤄 둔 쪽 나누기(표 칸 입력의 `*DeferredPagination`)를 끝내고 화면을 다시 그린다 — 문서 내용은 그대로. 세션이 원격 반영 뒤 잠잠할 때(120ms, 이어지면 1초 상한) 한 번, 조합 중이면 조합 뒤에 부른다 |
   | `captureCaret()` / `restoreCaret(snap, moved)` | 캐럿 스냅숏. `text` 는 엔진 좌표(못 바꾸면 null), 나머지는 편집기 좌표. 원격 반영 뒤 `moved`(없으면 원래 자리)에 놓는다. 스냅숏이 null 이면 캐럿 없음 |
   | `isComposing()` | 입력기 조합 중인가(조합 중에는 원격을 보류하고 보내지 않는다) |
   | `event(e)` | 세션이 알리는 일(§9.2) |
@@ -1066,7 +1067,8 @@ JS 런타임이 없는 네이티브 클라이언트는 엔진을 옮기거나 �
 - **`TokenProvider`:** §2.1 그대로(`connect`·`reconnect`·`expired`). 세션 안의 `AuthSession` 이 부른다.
 - **`Clock`:** `now`·`setTimeout`·`clearTimeout`·`setInterval`·`clearInterval`(기본 globalThis — 시험에서 바꿔 끼운다).
 
-편집기는 세션에 이런 일을 알린다: 문서 호출을 `session.engine.intercept(...)` 로 가로채 기록, 내 편집이 기록됨
+편집기는 세션에 이런 일을 알린다: 문서 호출을 `session.intercept(...)` 로 가로채 기록(엔진이 기록하고, 세션은 원격 반영 안에서
+쪽 나누기를 미룬 호출을 본다 — `engine.intercept` 를 바로 부르면 `flushLayout` 이 불리지 않는다), 내 편집이 기록됨
 `edited()`, 문서 표시가 바뀜 `changed()`, 조합 끝 `compositionEnded()`, 편집기가 문서를 바꿈 `documentSwapped()`(세션이 일으킨
 것이 아니면 방을 나간다). 되돌리기를 붙이면 `setUndo({ onRemote, clear })`(start 전). 이탈 확인은 `hasUnconfirmedEdits()`.
 권한 문(`engine.setScope`)과 메모 작성자(`engine.setMemoAuthor`)는 세션이 입장 때 건다 — 편집기가 하지 않는다.

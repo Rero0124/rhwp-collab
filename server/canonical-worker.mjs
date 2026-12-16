@@ -30,6 +30,7 @@
 //   replayAll {log}   기록 여러 묶음을 한 번에(복원·재생성 — 이미 받아 둔 기록이라 되돌림 없음, 쪽 배치는 끝에 한 번) → {digest}
 //   export {report?}  정본을 결과 전송 형식으로 → {data}. report(9단계 P2)면 rhwp 의 내용 손실 보고도 → {data, report:
 //                     {count, losses, known} | null(보고가 없는 빌드)}
+//                     12단계: 내보내기(export·exportReport·exportEncrypted) 전에 미룬 쪽 나누기를 끝낸다(settleLayout)
 //   exportReport {}   9단계 P2: 손실 보고만(바이트는 돌려주지 않는다) → {report}
 //   digest {}         → {digest}
 import { parentPort, workerData } from 'node:worker_threads';
@@ -198,6 +199,13 @@ function opArgsViolation(entries) {
   return null;
 }
 
+/**
+ * 12단계: 미룬 쪽 나누기를 끝낸다. 표 칸 입력 op(`*DeferredPagination`)는 쪽 나누기를 미루고, 정본은 기록을 적용만 하므로
+ * 끝내는 이가 없다 — 그대로 내보내면 저장본에 옛 표 크기(HWPX `hp:sz`, HWP 개체 높이)가 실린다. studio 가 저장·인쇄 전에
+ * 끝내는 것과 같다. digest(모델)는 바뀌지 않고, 미룬 것이 없으면 바뀐 구역만 다시 나눈다(값싸다).
+ */
+const settleLayout = () => doc.collabFlushLayout();
+
 /** 9단계 P2: 바로 앞 보고 붙은 내보내기의 손실 보고 */
 const takeReport = () => { const r = doc.collabTakeExportReport?.(); return r ? JSON.parse(r) : null; };
 
@@ -338,6 +346,7 @@ parentPort.on('message', ({ id, op, ...p }) => {
         return reply({ ok: true, digest: doc.collabDigest() });
       }
       case 'export': {
+        settleLayout();
         // 9단계 P2: 보고를 바라면 같은 바이트를 보고 붙은 길로(collab-core export_state_with_report — 바이트는 같다)
         if (p.report && typeof doc.collabExportStateWithReport === 'function') {
           const data = Buffer.from(doc.collabExportStateWithReport()).toString('base64');
@@ -348,6 +357,7 @@ parentPort.on('message', ({ id, op, ...p }) => {
       case 'exportReport': {
         if (!doc) return reply({ ok: false, reason: '정본 문서가 없다' });
         if (typeof doc.collabExportStateWithReport !== 'function') return reply({ ok: true, report: null });
+        settleLayout();
         doc.collabExportStateWithReport();
         return reply({ ok: true, report: takeReport() });
       }
@@ -356,6 +366,7 @@ parentPort.on('message', ({ id, op, ...p }) => {
         // 9단계 P2: report 면 손실 보고도(같은 저장 길의 보고판)
         if (!doc) return reply({ ok: false, reason: '정본 문서가 없다' });
         const password = String(p.password ?? '');
+        settleLayout();
         if (p.report && typeof doc.collabExportEncryptedWithReport === 'function') {
           const bytes = doc.collabExportEncryptedWithReport(password);
           return reply({ ok: true, data: Buffer.from(bytes).toString('base64'), format: docFormat, report: takeReport() });

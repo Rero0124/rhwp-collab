@@ -14,8 +14,9 @@
 //                         lastActive?(9단계 P6: 방을 메모리에서 내린 때·서버를 닫은 때 — 보존 기한의 기준), savedAt}
 //
 // 쓰기 규칙: 기록은 매 묶음 덧붙이고 fsync 한 뒤에 돌아온다(방송은 그다음). 파일은 임시 파일에 쓰고 fsync →
-// rename(원자적) → 디렉터리 fsync. 세대 전환은 base → meta → 기록 비우기 순서라, 어느 단계에서 죽어도 다시 열면
-// (meta 의 baseSeq 와 기록의 seq 로) 일관된 상태가 나온다 — 기록 중 baseSeq 이하인 줄은 건너뛴다.
+// rename(원자적) → 디렉터리 fsync(Windows 는 바꾼 파일 fsync — 아래 syncRename). 세대 전환은 base → meta → 기록 비우기
+// 순서라, 어느 단계에서 죽어도 다시 열면 (meta 의 baseSeq 와 기록의 seq 로) 일관된 상태가 나온다 — 기록 중 baseSeq
+// 이하인 줄은 건너뛴다.
 import { promises as fs, constants as FS } from 'node:fs';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
@@ -64,7 +65,40 @@ async function fsyncPath(p, flags = FS.O_RDONLY) {
   try { await fh.sync(); } finally { await fh.close(); }
 }
 
-/** 임시 파일에 쓰고 fsync → rename → 디렉터리 fsync. */
+// 12단계 T1: Windows 에서도 같은 약속(돌아오면 바꾼 것이 디스크에 남고, 중간 상태는 보이지 않는다)을 지킨다.
+//  - Windows 는 디렉터리를 fsync 할 수 없다(EPERM). NTFS 는 이름 바꾸기를 메타데이터 저널에 쓰고, 파일을 fsync(FlushFileBuffers)
+//    하면 그 파일의 메타데이터를 저널과 함께 디스크로 보낸다 — 그래서 바꾼 파일을 쓰기로 열어(읽기 핸들은 fsync 가 거절된다)
+//    fsync 한다. 방 폴더를 지운 뒤에는 굳힐 파일이 없다 — 디렉터리 fsync 를 건너뛴다.
+//  - Windows 는 바꿔칠 대상을 누가 열고 있으면(같은 때 내려받기·불러오기가 읽는 중) rename 을 EPERM·EACCES·EBUSY 로 거절한다.
+//    읽기는 곧 끝나므로 잠깐씩 기다리며 다시 한다. POSIX 는 열려 있어도 바꾼다 — 다시 하지 않는다(그 오류는 진짜 권한 오류다).
+const RENAME_RETRY_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+const RENAME_WAITS_MS = [10, 20, 40, 80, 160, 320, 500, 1000];
+
+/** 이름 바꾸기(file 로 바꾼 것)를 디스크에 굳힌다 */
+export async function syncRename(file, { platform = process.platform, fsync = fsyncPath } = {}) {
+  if (platform === 'win32') return fsync(file, FS.O_RDWR);
+  return fsync(path.dirname(file));
+}
+
+/** 디렉터리 안의 지우기를 디스크에 굳힌다(Windows 는 할 수 없다 — 건너뜀) */
+export async function syncDir(dir, { platform = process.platform, fsync = fsyncPath } = {}) {
+  if (platform === 'win32') return undefined;
+  return fsync(dir);
+}
+
+/** 대상을 바꿔치는 rename — Windows 에서 대상이 잠깐 열려 있으면 기다렸다 다시(모두 합쳐 약 2초) */
+export async function renameReplacing(from, to, { platform = process.platform, rename = fs.rename, waits = RENAME_WAITS_MS } = {}) {
+  for (let i = 0; ; i += 1) {
+    try {
+      return await rename(from, to);
+    } catch (error) {
+      if (platform !== 'win32' || !RENAME_RETRY_CODES.has(error?.code) || i >= waits.length) throw error;
+      await new Promise((r) => setTimeout(r, waits[i]));
+    }
+  }
+}
+
+/** 임시 파일에 쓰고 fsync → rename → 디렉터리 fsync(Windows 는 바꾼 파일 fsync). */
 async function writeAtomic(file, data) {
   const tmp = `${file}.tmp`;
   const fh = await fs.open(tmp, 'w');
@@ -74,8 +108,8 @@ async function writeAtomic(file, data) {
   } finally {
     await fh.close();
   }
-  await fs.rename(tmp, file);
-  await fsyncPath(path.dirname(file));
+  await renameReplacing(tmp, file);
+  await syncRename(file);
 }
 
 /** @implements {DocStore} */
@@ -246,8 +280,9 @@ export class LocalDocStore {
   async remove(room) {
     const dir = this.dir(room);
     try { await fs.access(dir); } catch { return false; }
-    await fs.rm(dir, { recursive: true, force: true });
-    await fsyncPath(this.root);
+    // Windows 는 안의 파일을 누가 열고 있으면 EBUSY·EPERM — 잠깐씩 다시(POSIX 는 그럴 일이 없다)
+    await fs.rm(dir, { recursive: true, force: true, maxRetries: 5 });
+    await syncDir(this.root);
     return true;
   }
 

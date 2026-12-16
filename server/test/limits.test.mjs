@@ -176,6 +176,37 @@ test('POST /rooms: 토큰이 없거나 틀리면 본문을 읽기 전에 401 로
   });
 });
 
+// 12단계 T1: 답한 뒤 곧바로 끊으면(Node 의 Connection: close 처리) 받지 않은 본문 때문에 RST 가 나가고, Windows 클라이언트는 이미
+// 받은 답까지 버린다(Windows 러너에서 위 시험의 답이 비었다). 서버 쪽에서 본다 — 운영체제와 관계없이, 답한 뒤에도 오고 있는
+// 본문을 상한(1MiB)을 넘을 때까지 읽다가 닫고, 상한(2초)보다 오래 붙잡지 않는다.
+test('POST /rooms: 본문을 읽기 전에 답한 연결은 곧바로 끊지 않고 오는 본문을 상한(1MiB·2초)까지 버리다 닫는다', async () => {
+  const auth = hs256Auth(randomBytes(32).toString('base64url'));
+  await withServer({ auth }, async (server) => {
+    const closed = new Promise((resolve) => {
+      server.httpServer.once('connection', (s) => {
+        const t0 = Date.now();
+        s.once('close', () => resolve({ bytesRead: s.bytesRead, ms: Date.now() - t0 }));
+      });
+    });
+    const sock = net.connect({ port: server.port, host: '127.0.0.1', allowHalfOpen: true });
+    let text = '';
+    sock.on('data', (d) => { text += d; });
+    sock.on('error', () => {});
+    sock.write(`POST /rooms HTTP/1.1\r\nHost: x\r\nContent-Length: ${50 * 1024 * 1024}\r\n\r\n`);
+    sock.write(Buffer.alloc(1024));
+    const pump = setInterval(() => { if (sock.writable) sock.write(Buffer.alloc(64 * 1024)); }, 5);
+    try {
+      const { bytesRead, ms } = await closed;
+      assert.match(text, /^HTTP\/1\.1 401/);
+      assert.ok(bytesRead > 1024 * 1024, `답한 뒤에도 본문을 읽다가 닫는다(읽은 것 ${bytesRead}바이트)`);
+      assert.ok(ms < 4000, `상한보다 오래 붙잡지 않는다(${ms}ms)`);
+    } finally {
+      clearInterval(pump);
+      sock.destroy();
+    }
+  });
+});
+
 test('연결 수: 주소마다 한도 — 넘으면 limited(connections, address) 뒤 4429 로 닫고, 하나가 나가면 다시 받는다', () => withServer({ limits: { connectionsPerAddress: 2 } }, async (server, url) => {
   const a = await raw(url);
   const b = await raw(url);

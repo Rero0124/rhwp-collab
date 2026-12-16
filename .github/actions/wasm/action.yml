@@ -1,0 +1,55 @@
+# 공동편집 WASM(upstream/rhwp/pkg)을 빌드한다 — ci.yml 의 wasm 일과 release.yml 이 같이 쓴다(12단계 T1).
+#
+# 먼저 scripts/bootstrap.sh 로 업스트림을 받아 둔다. 산출물(pkg)은 입력(업스트림 rev·패치·collab-core·빌드 스크립트) 해시로
+# 캐시하고, 같으면 빌드를 건너뛴다. 캐시는 빌드 바로 뒤에 저장한다(뒤 단계가 실패해도 다음 실행이 빌드를 건너뛰게). GitHub 캐시는
+# ref 범위라 다른 가지·태그는 기본 가지(collab/poc)가 만든 캐시를 읽는다 — 키가 같아야 하므로 두 워크플로가 이 동작 하나를 쓴다.
+name: wasm
+description: 공동편집 WASM 빌드(캐시)
+outputs:
+  cache-hit:
+    description: pkg 를 캐시에서 가져왔으면 'true'
+    value: ${{ steps.pkg.outputs.cache-hit }}
+runs:
+  using: composite
+  steps:
+    - name: WASM 산출물 캐시(가져오기)
+      id: pkg
+      uses: actions/cache/restore@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: upstream/rhwp/pkg
+        key: pkg-${{ hashFiles('upstream.lock', 'patches/rhwp/*.patch', 'collab-core/src/**', 'scripts/build-wasm.sh', 'upstream/rhwp/rust-toolchain.toml', 'upstream/rhwp/Cargo.lock') }}
+    - name: wasm-pack 캐시
+      if: steps.pkg.outputs.cache-hit != 'true'
+      id: tools
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: |
+          .tools/bin
+          ~/.cache/.wasm-pack
+        key: wasm-pack-0.15.0-${{ runner.os }}
+    - name: wasm-pack 설치
+      if: steps.pkg.outputs.cache-hit != 'true' && steps.tools.outputs.cache-hit != 'true'
+      shell: bash
+      run: cargo install wasm-pack --version 0.15.0 --locked --root .tools
+    - name: cargo 받은 것 캐시
+      if: steps.pkg.outputs.cache-hit != 'true'
+      uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-${{ hashFiles('upstream/rhwp/Cargo.lock') }}
+        restore-keys: cargo-registry-
+    - name: WASM 빌드
+      if: steps.pkg.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        (cd upstream/rhwp && rustup show active-toolchain)
+        scripts/build-wasm.sh
+    - name: WASM 산출물 캐시(저장)
+      if: steps.pkg.outputs.cache-hit != 'true'
+      uses: actions/cache/save@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+      with:
+        path: upstream/rhwp/pkg
+        key: ${{ steps.pkg.outputs.cache-primary-key }}

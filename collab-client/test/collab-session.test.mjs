@@ -4,8 +4,8 @@ import { test, before } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
-import { loadWasm, blankBytes, paragraphs } from './support/harness.mjs';
-import { CollabSession, randomClientId, noticeTexts, leftBanner, resyncCauseText, contentLossText, CONTENT_LOSS_CLEARED_NOTICE, DEMO_NOTICE } from '../src/session/index.ts';
+import { loadWasm, blankBytes, paragraphs, routeCalls } from './support/harness.mjs';
+import { CollabSession, randomClientId, noticeTexts, leftBanner, resyncCauseText, contentLossText, CONTENT_LOSS_CLEARED_NOTICE, DEMO_NOTICE, DEFERRED_PAGINATION_OPS, leavesLayoutStale } from '../src/session/index.ts';
 import { utf8Length } from '../src/session/collab-session.ts';
 import { bytesToBase64 } from '../src/engine/codec.ts';
 import { ENGINE_FINGERPRINT } from '../src/engine/catalog.ts';
@@ -77,7 +77,7 @@ function fakeHost() {
     ensureDoc: async () => { if (!h.doc) h.doc = new wasm.HwpDocument(blankBytes()); },
     isEncrypted: () => h.encrypted,
     exportState: () => h.doc.collabExportState(),
-    openDoc: async (bytes, info) => { h.opened.push(info); h.doc = new wasm.HwpDocument(bytes[0] === 0x1f ? gunzipSync(bytes) : bytes); },
+    openDoc: async (bytes, info) => { h.opened.push(info); h.doc = new wasm.HwpDocument(bytes[0] === 0x1f ? gunzipSync(bytes) : bytes); h.onDoc?.(h.doc); },
     layoutPolicyHolds: () => true,
     applyExternal: (kind, fn) => { h.external.push(kind); return fn(); },
     captureCaret: () => (h.caret ? { text: h.caret } : null),
@@ -102,16 +102,24 @@ const op = (text) => ({ kind: 'op', m: 'insertText', a: [0, 0, 0, text] });
 const shape = (entries) => entries.map((e) => (e.kind === 'op' ? { kind: e.kind, m: e.m, a: e.a } : e));
 const USER = { sub: 'u-a', name: 'A', scope: ['edit'] };
 
-/** 세션을 띄우고 방에 들어간 상태까지 */
-async function joined({ generation = 1, user = USER, getToken, maxMessageBytes = 1_000_000, base = stateWith() } = {}) {
+/**
+ * 세션을 띄우고 방에 들어간 상태까지. `layout`(12단계): 호스트가 미룬 쪽 나누기를 끝낼 줄 알고(flushLayout — 부른 횟수
+ * h.layoutFlushes), 문서 호출이 studio 플러그인처럼 `session.intercept` 를 지난다.
+ */
+async function joined({ generation = 1, user = USER, getToken, maxMessageBytes = 1_000_000, base = stateWith(), layout = false, fast } = {}) {
   const clock = new FakeClock();
   const net = new FakeNet();
   const h = fakeHost();
   const tokens = [];
   const s = new CollabSession({
-    room: 'r', name: 'anon', clientId: 'A', transport: net.factory, host: h.host, clock,
+    room: 'r', name: 'anon', clientId: 'A', transport: net.factory, host: h.host, clock, ...(fast === undefined ? {} : { fast }),
     getToken: getToken ?? (({ reason }) => { tokens.push(reason); return `t-${reason}`; }),
   });
+  if (layout) {
+    h.layoutFlushes = 0;
+    h.host.flushLayout = () => { h.layoutFlushes += 1; h.doc.collabFlushLayout(); };
+    h.onDoc = (doc) => routeCalls(doc, (name, args, invoke, target) => s.intercept(name, args, invoke, target));
+  }
   s.start();
   await net.open();
   await net.deliver({ type: 'welcome', seq: 0, base, log: [], generation, user, maxMessageBytes });
@@ -780,4 +788,118 @@ test('플랫폼 중립: session/ 아래에서 window·document·location·localS
     const hit = code.split('\n').find((line) => banned.test(line));
     assert.equal(hit, undefined, `${f}: ${hit}`);
   }
+});
+
+// ── 12단계: 원격 반영이 미룬 쪽 나누기(표 칸 입력) ─────────────────────────────────────────────────
+// 문서: server/demo/samples/school-duties.hwpx(이 저장소가 만든 견본) — 구역 0 문단 6 에 6행 4열 표, 칸 5 는 좁은 칸.
+const TABLE_DOC = readFileSync(new URL('../../server/demo/samples/school-duties.hwpx', import.meta.url));
+const tableBase = () => {
+  const d = new wasm.HwpDocument(TABLE_DOC);
+  const b = bytesToBase64(d.collabExportState());
+  d.free();
+  return b;
+};
+const WRAP = 'cell text that wraps across several lines';
+const cellOp = (cell, offset, text) => ({ kind: 'op', m: 'insertTextInCellDeferredPagination', a: [0, 6, 0, cell, 0, offset, text] });
+const tableHeight = (doc) => JSON.parse(doc.getTableBBox(0, 6, 0)).height;
+/** 쪽 나누기를 곧바로 하는 길(insertTextInCell)로 같은 글을 넣은 표 높이 — 기대값 */
+const settledHeight = (edits) => {
+  const d = new wasm.HwpDocument(TABLE_DOC);
+  for (const [cell, offset, text] of edits) d.insertTextInCell(0, 6, 0, cell, 0, offset, text);
+  const height = tableHeight(d);
+  d.free();
+  return height;
+};
+
+test('12단계 미룸 op 목록: 분류표의 *DeferredPagination 중 기록하는 op 셋, 결과의 cellFlowChanged 로 판정', () => {
+  assert.deepEqual([...DEFERRED_PAGINATION_OPS].sort(), ['deleteTextInCellDeferredPagination', 'insertTextInCellDeferredPagination', 'replaceTextInCellDeferredPagination']);
+  assert.equal(leavesLayoutStale('{"ok":true,"charOffset":3,"cellFlowChanged":false}'), false);
+  assert.equal(leavesLayoutStale('{"ok":true,"charOffset":3,"cellFlowChanged":true}'), true);
+  assert.equal(leavesLayoutStale('{"ok":true}'), true, '모르면 남긴다고 본다');
+  assert.equal(leavesLayoutStale(undefined), true);
+});
+
+test('12단계 받는 쪽: 원격 묶음의 칸 글이 줄을 바꾸면 쪽 나누기를 미룬 채 두지 않고, 잠잠할 때 몰아서 한 번 끝낸다', async () => {
+  const { s, clock, net, h } = await joined({ base: tableBase(), layout: true });
+  const h0 = tableHeight(h.doc);
+  const expected = settledHeight([[5, 0, WRAP], [5, WRAP.length, ' more'], [5, WRAP.length + 5, ' and more']]);
+  assert.ok(expected > h0, `글이 칸에서 줄을 바꿔 표가 커진다 (${h0} → ${expected})`);
+  await net.deliver({ type: 'ops', seq: 1, clientId: 'B', entries: [cellOp(5, 0, WRAP)] });
+  assert.equal(tableHeight(h.doc), h0, '원격 반영 직후: 미룸 op 라 표 배치는 아직 옛 것(고치기 전에는 이대로 남았다)');
+  assert.equal(h.layoutFlushes, 0, '원격 글자마다 끝내지 않는다');
+  // 잠잠해지기 전에 더 온 묶음은 함께 몬다
+  await clock.advance(60);
+  await net.deliver({ type: 'ops', seq: 2, clientId: 'B', entries: [cellOp(5, WRAP.length, ' more')] });
+  await clock.advance(60);
+  await net.deliver({ type: 'ops', seq: 3, clientId: 'B', entries: [cellOp(5, WRAP.length + 5, ' and more')] });
+  await clock.advance(100);
+  assert.equal(h.layoutFlushes, 0, '마지막 묶음 뒤 120ms 가 지나기 전');
+  await clock.advance(30);
+  assert.equal(h.layoutFlushes, 1, '잠잠해지면 한 번');
+  assert.equal(tableHeight(h.doc), expected, '끝낸 표 = 곧바로 나눈 표');
+  await clock.advance(2000);
+  assert.equal(h.layoutFlushes, 1, '더 할 것이 없으면 다시 하지 않는다');
+  assert.deepEqual(s.status().layout, { flushes: 1, stale: false });
+  s.dispose();
+});
+
+test('12단계 받는 쪽: 칸 안 줄 흐름이 그대로인 원격 글(cellFlowChanged false)과 미룸 op 가 아닌 원격 글은 끝낼 것이 없다', async () => {
+  const { s, clock, net, h } = await joined({ base: tableBase(), layout: true });
+  await net.deliver({ type: 'ops', seq: 1, clientId: 'B', entries: [cellOp(5, 0, 'ab')] });
+  await net.deliver({ type: 'ops', seq: 2, clientId: 'B', entries: [{ kind: 'op', m: 'insertText', a: [0, 0, 0, 'X'] }] });
+  await clock.advance(2000);
+  assert.equal(h.layoutFlushes, 0);
+  s.dispose();
+});
+
+test('12단계 받는 쪽: 원격 입력이 쉬지 않고 이어져도 처음 미룬 때부터 1초 안에 한 번 끝낸다', async () => {
+  const { s, clock, net, h } = await joined({ base: tableBase(), layout: true });
+  await net.deliver({ type: 'ops', seq: 1, clientId: 'B', entries: [cellOp(5, 0, WRAP)] });
+  // 100ms 마다(잠잠함 120ms 보다 짧게) 다른 칸에 한 글자씩
+  for (let i = 0; i < 9; i += 1) {
+    await clock.advance(100);
+    await net.deliver({ type: 'ops', seq: i + 2, clientId: 'B', entries: [cellOp(6, i, 'x')] });
+  }
+  assert.equal(h.layoutFlushes, 0, '900ms: 아직 잠잠한 적이 없다');
+  await clock.advance(100);
+  assert.equal(h.layoutFlushes, 1, '1초 상한');
+  assert.equal(tableHeight(h.doc), settledHeight([[5, 0, WRAP], [6, 0, 'xxxxxxxxx']]));
+  s.dispose();
+});
+
+test('12단계 받는 쪽: 내가 조합 중이면 끝내기를 조합이 끝난 뒤로 미룬다', async () => {
+  const { s, clock, net, h } = await joined({ base: tableBase(), layout: true });
+  await net.deliver({ type: 'ops', seq: 1, clientId: 'B', entries: [cellOp(5, 0, WRAP)] });
+  h.composing = true;
+  await clock.advance(500);
+  assert.equal(h.layoutFlushes, 0, '조합 중');
+  h.composing = false;
+  s.compositionEnded();
+  await settle();
+  await clock.advance(120);
+  assert.equal(h.layoutFlushes, 1, '조합이 끝난 뒤');
+  assert.equal(tableHeight(h.doc), settledHeight([[5, 0, WRAP]]));
+  s.dispose();
+});
+
+test('12단계 보내는 쪽: 내 InputHandler 가 끝낸 뒤 남의 묶음을 받아 내 칸 글을 되감고 다시 얹으면 그것도 끝낸다, 내 입력만으로는 세션이 끝내지 않는다', async () => {
+  const { s, clock, net, h } = await joined({ base: tableBase(), layout: true, fast: false });
+  const h0 = tableHeight(h.doc);
+  const expected = settledHeight([[5, 0, WRAP]]);
+  // 내 입력(studio 기록 훅과 같은 길) — 쪽 나누기는 내 InputHandler 가 끝낸다(여기서는 직접)
+  h.doc.insertTextInCellDeferredPagination(0, 6, 0, 5, 0, 0, WRAP);
+  await settle();
+  await clock.advance(500);
+  assert.equal(h.layoutFlushes, 0, '내 입력의 미룸은 내 InputHandler 몫');
+  h.doc.collabFlushLayout();
+  assert.equal(tableHeight(h.doc), expected);
+  assert.equal(net.sentOf('ops').length, 1, '내 묶음을 보냄(확정 전)');
+  // 내 묶음이 확정되기 전에 남의 묶음 — 되감기(빠른 경로 끔): 스냅샷 → 남의 것 → 내 미확정(미룸 op)을 다시 얹음
+  await net.deliver({ type: 'ops', seq: 1, clientId: 'B', entries: [{ kind: 'op', m: 'insertText', a: [0, 0, 0, 'X'] }] });
+  assert.equal(s.status().fast.slow, 1, '되감았다');
+  assert.equal(tableHeight(h.doc), h0, '다시 얹은 미룸 op 가 표 배치를 옛 것으로 남겼다(고치기 전에는 이대로 남았다)');
+  await clock.advance(120);
+  assert.equal(h.layoutFlushes, 1);
+  assert.equal(tableHeight(h.doc), expected);
+  s.dispose();
 });

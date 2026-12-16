@@ -381,6 +381,9 @@ export const collabPlugin = {
       },
       layoutPolicyHolds: fontPolicyHolds,
       applyExternal: (kind, fn) => host.applyExternal(`collab:${kind}`, fn),
+      // 12단계: 원격 반영이 미룬 쪽 나누기(표 칸 입력의 *DeferredPagination)를 끝낸다. 원격 반영과 같은 구역이라 studio 가
+      // 편집 뒤 갱신(조판·렌더·캐럿)을 하고, 내 InputHandler 가 미뤄 둔 것이 있으면 그것도 그 자리에서 함께 끝낸다.
+      flushLayout: () => { host.applyExternal('collab:layout', (d) => (d as unknown as EngineDoc).collabFlushLayout()); },
       captureCaret: () => {
         const before = host.getCaret();
         if (!before) return null;
@@ -440,7 +443,8 @@ export const collabPlugin = {
     const releaseIntercept = host.interceptDocumentCalls({
       methods: Object.keys(CATALOG),
       includeMutatingRegistry: true,
-      call: (method, args, invoke, target) => engine.intercept(method, args, invoke, target),
+      // 세션을 거친다 — 엔진이 기록하고, 세션은 원격 반영 안에서 쪽 나누기를 미룬 호출을 본다(12단계)
+      call: (method, args, invoke, target) => session.intercept(method, args, invoke, target),
     });
     /**
      * 8단계 E5: 보기 권한(edit·form·comment 가 없음)이면 studio 를 읽기 전용 화면으로 — 입력이 권한 문(엔진)에 닿기 전에
